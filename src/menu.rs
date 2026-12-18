@@ -224,6 +224,8 @@ pub enum MenuAction {
     FpsUp,
     ScaleDown,
     ScaleUp,
+    /// Fase 1 shaders opcionales: ciclar Clásico ↔ Mejorado.
+    GraphicsCycle,
     /// Mejora 2 (wiki Difficulty): ciclar Pacífico → Fácil → Normal → Difícil.
     DifficultyCycle,
     /// Corrección A1: el jugador confirmó en `Screen::ConfirmOverwrite`
@@ -368,6 +370,10 @@ pub fn buttons_for(screen: Screen, save_exists: bool) -> Vec<MenuButton> {
                 action: MenuAction::ScaleUp,
             },
             MenuButton {
+                label: "Gráficos: Clásico",
+                action: MenuAction::GraphicsCycle,
+            },
+            MenuButton {
                 label: "Dificultad: Normal",
                 action: MenuAction::DifficultyCycle,
             },
@@ -462,16 +468,38 @@ pub fn fps_limit_label(limit: u32) -> String {
 
 /// Rectángulo del botón `i` de `n` centrados verticalmente en la pantalla.
 /// En ventanas bajas (p. ej. 1024×600, pantalla completa en portátiles o
-/// ventana redimensionada) con muchos botones (Opciones: 10) el reparto
-/// normal dejaría el título cortado por arriba: se compactan alto y
-/// separación para que título, subtítulo, botones y ayuda sigan cabiendo.
+/// ventana redimensionada) con muchos botones (Opciones: 11) el reparto
+/// normal dejaría el título cortado por arriba: si el bloque cabe desplazado
+/// debajo del título se conserva el alto normal; si no, se compactan alto y
+/// separación dinámicamente para que título, subtítulo, botones y ayuda
+/// sigan cabiendo.
 pub fn button_rect(i: usize, n: usize, sw: f32, sh: f32) -> Rect {
     let total = n as f32 * BTN_H + (n.saturating_sub(1)) as f32 * BTN_GAP;
     let normal_y0 = (sh - total) / 2.0 + 20.0;
     let (h, gap, y0) = if normal_y0 < 108.0 && n > 0 {
-        let h = 36.0f32;
-        let gap = 8.0f32;
-        (h, gap, 112.0f32)
+        // Margen inferior para que la línea de ayuda (baseline sh-24) no
+        // quede pegada al último botón.
+        let bottom_limit = sh - 42.0;
+        let avail = (bottom_limit - 108.0).max(1.0);
+        if n as f32 * BTN_H <= avail {
+            // Caben todos con alto normal: se reparte el hueco restante
+            // como separación (sin superar BTN_GAP).
+            let gap = if n > 1 {
+                ((avail - n as f32 * BTN_H) / (n.saturating_sub(1)) as f32)
+                    .min(BTN_GAP)
+                    .max(2.0)
+            } else {
+                0.0
+            };
+            (BTN_H, gap, 108.0f32)
+        } else {
+            let gap = 8.0f32;
+            let avail_compact = (bottom_limit - 112.0).max(1.0);
+            let h = ((avail_compact - (n.saturating_sub(1)) as f32 * gap) / n as f32)
+                .floor()
+                .clamp(28.0, 36.0);
+            (h, gap, 112.0f32)
+        }
     } else {
         (BTN_H, BTN_GAP, normal_y0)
     };
@@ -1214,11 +1242,12 @@ pub fn draw_menu(boot: &crate::Boot) {
         ),
         Screen::Options => (
             Some(format!(
-                "Sens: x{:.2}  ·  FOV: {:.0}°  ·  FPS: {}  ·  Escala: {}%  ·  Dificultad: {}",
+                "Sens: x{:.2}  ·  FOV: {:.0}°  ·  FPS: {}  ·  Escala: {}%  ·  Graf: {}  ·  Dificultad: {}",
                 boot.sens_mult,
                 boot.fov_deg,
                 fps_limit_label(boot.fps_limit),
                 boot.render_scale_pct,
+                boot.graphics_quality.label(),
                 boot.player.difficulty.label()
             )),
             18,
@@ -1267,10 +1296,14 @@ pub fn draw_menu(boot: &crate::Boot) {
         if selected {
             draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, WHITE);
         }
-        let dyn_label = if b.action == MenuAction::DifficultyCycle {
-            format!("Dificultad: {}", boot.player.difficulty.label())
-        } else {
-            b.label.to_string()
+        let dyn_label = match b.action {
+            MenuAction::DifficultyCycle => {
+                format!("Dificultad: {}", boot.player.difficulty.label())
+            }
+            MenuAction::GraphicsCycle => {
+                format!("Gráficos: {}", boot.graphics_quality.label())
+            }
+            _ => b.label.to_string(),
         };
         let tw = measure_text(&dyn_label, None, 20, 1.0).width;
         // Fase 17A (wiki Hardcore trivia): los labels hardcore van en
@@ -1799,6 +1832,9 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
         MenuAction::ScaleUp => {
             boot.render_scale_pct = render_scale_step(boot.render_scale_pct, true)
         }
+        MenuAction::GraphicsCycle => {
+            boot.graphics_quality = boot.graphics_quality.next();
+        }
         MenuAction::DifficultyCycle => {
             boot.player.difficulty = boot.player.difficulty.next();
         }
@@ -1953,7 +1989,7 @@ mod tests {
             (Screen::MainMenu, 7usize, false),
             (Screen::MainMenu, 8, true),
             (Screen::Paused, 7, true),
-            (Screen::Options, 10, true),
+            (Screen::Options, 11, true),
             (Screen::ConfirmOverwrite, 2, true),
             (Screen::GameOver, 1, true),
         ] {
@@ -2016,9 +2052,16 @@ mod tests {
         ] {
             assert!(opts.contains(&a), "falta acción {:?} en Opciones", a);
         }
-        // 10 botones (4 de sens/FOV + 4 de rendimiento + Dificultad + Volver) caben.
-        assert_eq!(opts.len(), 10);
+        // 11 botones (4 de sens/FOV + 4 de rendimiento + Gráficos + Dificultad + Volver) caben.
+        assert_eq!(opts.len(), 11);
         assert!(opts.contains(&MenuAction::DifficultyCycle));
+        assert!(opts.contains(&MenuAction::GraphicsCycle));
+        assert!(
+            buttons_for(Screen::Options, false)
+                .iter()
+                .any(|b| b.label.starts_with("Gráficos:")),
+            "falta el botón de calidad gráfica en Opciones"
+        );
     }
 
     /// Optimización: en 1024×600 (ventana escalable / pantalla completa
@@ -2039,11 +2082,13 @@ mod tests {
             let b = button_rect(i, n, sw, sh);
             assert!(b.y >= a.y + a.h, "solape entre {} y {}", i - 1, i);
         }
-        // A 1280×720 sigue el reparto original (alto 42, y0 de siempre).
+        // A 1280×720 con 11 botones se conserva el alto normal (42) y el
+        // bloque se desplaza a y0=108 para no pisar título/subtítulo.
         let r = button_rect(0, n, 1280.0, 720.0);
         assert_eq!(r.h, BTN_H);
-        let total = n as f32 * BTN_H + (n - 1) as f32 * BTN_GAP;
-        assert!((r.y - ((720.0 - total) / 2.0 + 20.0)).abs() < 0.01);
+        assert_eq!(r.y, 108.0);
+        let last720 = button_rect(n - 1, n, 1280.0, 720.0);
+        assert!(last720.y + last720.h <= 720.0 - 24.0);
     }
 
     /// Corrección B1/C6: ninguna etiqueta, ayuda o subtítulo visible de

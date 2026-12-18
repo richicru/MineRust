@@ -76,8 +76,12 @@ incluye ningún recurso de Mojang/Microsoft.
     a `draw_mesh` / material por defecto si el driver no compila los shaders;
   - **herramientas y armas en la mano con modelo 3D** procedural, antorchas como
     palo con llama, puertas como panel fino (cerradas y abiertas) y mobs 3D;
-  - opciones de **límite de FPS** (30/60/120/Ilimitado) y **escala de render**
-    (50/75/100 %), **F11** pantalla completa y ventana escalable;
+  - opciones de **límite de FPS** (30/60/120/Ilimitado), **escala de render**
+    (50/75/100 %) y **calidad gráfica opcional** (`Gráficos: Clásico/Mejorado`:
+    niebla atmosférica por dimensión/hora/clima, gradación de color suave,
+    viñeta y agua con ondulación/niebla subacuática en GLSL 100; Clásico es el
+    render original y Mejorado cae con elegancia si el driver no compila),
+    **F11** pantalla completa y ventana escalable;
   - overlay de datos «dev» con **F3** (FPS/ms, posición, chunk, dimensión, hora,
     luz, apuntado, renderizador y chunks visibles).
 - **Varios mundos con nombre y versión**: desde el menú principal
@@ -92,9 +96,9 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (18-dic-2026): `cargo test` **702/702**
-> (697 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
-> **888/888** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
+> Estado de pruebas en el último cierre (18-dic-2026): `cargo test` **707/707**
+> (702 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
+> **890/890** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
 > pueden variar al añadir tests.
 
 ## Controles
@@ -135,11 +139,16 @@ incluye ningún recurso de Mojang/Microsoft.
 ## Opciones y rendimiento
 
 En **Opciones** (menú principal o pausa) se ajustan sensibilidad, FOV, límite de
-FPS (30/60/120/Ilimitado), escala de render (50/75/100 %) y **dificultad**
+FPS (30/60/120/Ilimitado), escala de render (50/75/100 %), **calidad gráfica**
+(`Gráficos: Clásico` por defecto / `Gráficos: Mejorado`) y **dificultad**
 (Pacífico → Fácil → Normal → Difícil). La escala se dibuja en un render target
-con profundidad y se escala antes del HUD; al 100 % se dibuja directo. La
-ventana es escalable y los botones se compactan en alturas pequeñas (por
-ejemplo 1024×600).
+con profundidad y se escala antes del HUD; al 100 % con Clásico se dibuja
+directo. **Mejorado** aplica niebla en el shader del mundo y un postproceso 2D
+sobre ese render target (tinte de dimensión/hora/clima, gradación suave,
+viñeta y velo/ondulación bajo el agua), nunca sobre el HUD ni los menús; el
+preset Clásico mantiene el camino directo y el fallback `draw_mesh` sin
+cambios. La ventana es escalable y los botones se compactan en alturas
+pequeñas (por ejemplo 1024×600).
 
 Mediciones de referencia en una NVIDIA RTX 5060 Ti (release, `DISPLAY=:0`,
 `MC_BENCH_FRAMES=180` y CPU de un núcleo):
@@ -298,7 +307,8 @@ src/
   main.rs          bucle principal, render, HUD, mano, interacción, opciones
   world.rs         almacenamiento de chunks, variantes, luz, fluidos
   meshing.rs       mallado por chunk, geometrías especiales (antorcha, puerta…)
-  world_gpu.rs     renderizador VBO/IB estáticos + pipeline GLSL 100 con fallback
+  world_gpu.rs     renderizador VBO/IB estáticos + pipeline GLSL 100 con fallback y niebla
+  graphics.rs      preset de calidad (Clásico/Mejorado), atmósfera y postproceso 2D
   textures.rs      atlas procedural (tiles 16×16) e iconos de ítems
   creative.rs      catálogo creativo, categorías, búsqueda y pick block
   biome.rs         biomas deterministas del Overworld
@@ -329,7 +339,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (702 en el último cierre)
+cargo test                 # tests unitarios (707 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 

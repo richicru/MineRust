@@ -62,6 +62,7 @@ mod enchant;
 mod food;
 mod fluids;
 mod fire;
+mod graphics;
 /// Fase 18C: pesca (wiki Fishing_Rod_2011) — máquina de estados del
 /// bobber. Lógica pura; el acumulador de 20 Hz y los efectos viven en
 /// main.rs (`tick_fishing` / `player_fish_step`).
@@ -103,6 +104,7 @@ use std::io::Write;
 use crate::ai::AiCtx;
 use crate::drops::DropManager;
 use crate::food::FoodState;
+use crate::graphics::GraphicsQuality;
 use crate::inventory::{Inventory, Slot};
 use crate::meshing::{mesh_chunk, mesh_fluids};
 // Fase 12B (wiki Minecart): tipos de la física de vagonetas.
@@ -314,6 +316,112 @@ pub fn build_hand_item_material() -> Option<Material> {
         Err(e) => {
             eprintln!(
                 "[gpu] material del ítem en la mano no disponible ({}); se usa el material por defecto",
+                e
+            );
+            None
+        }
+    }
+}
+
+/// Fase 1 de shaders opcionales: vertex shader 2D estándar de macroquad
+/// para el pase de postproceso (misma convención posición/UV/color que el
+/// material por defecto). Se usa con `gl_use_material` al dibujar el render
+/// target del mundo en pantalla.
+pub const POSTPROCESS_VERTEX_SHADER: &str = r#"#version 100
+attribute vec3 position;
+attribute vec2 texcoord;
+attribute vec4 color0;
+
+varying lowp vec2 uv;
+varying lowp vec4 color;
+
+uniform mat4 Model;
+uniform mat4 Projection;
+
+void main() {
+    gl_Position = Projection * Model * vec4(position, 1);
+    uv = texcoord;
+    color = color0 / 255.0;
+}"#;
+
+/// Fragment shader 2D de postproceso (GLSL 100): gradación de color
+/// (tinte, saturación, contraste, brillo), viñeta y velo/ondulación
+/// subacuática. Solo se aplica al mundo 3D (render target), nunca al HUD,
+/// a los menús ni a la mano en pantalla.
+pub const POSTPROCESS_FRAGMENT_SHADER: &str = r#"#version 100
+precision mediump float;
+varying lowp vec2 uv;
+varying lowp vec4 color;
+
+uniform sampler2D Texture;
+uniform vec4 GradeTint;
+uniform vec4 GradeAdjust;
+uniform vec4 WaterColor;
+uniform vec4 FxParams;
+
+void main() {
+    lowp vec2 p = uv;
+    lowp float wobble = FxParams.y;
+    p.x += sin(uv.y * 22.0 + FxParams.x * 2.7) * 0.0018 * wobble;
+    p.y += cos(uv.x * 19.0 + FxParams.x * 2.1) * 0.0018 * wobble;
+    lowp vec4 c = texture2D(Texture, p) * color;
+    lowp float luma = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+    c.rgb = mix(vec3(luma), c.rgb, GradeAdjust.x);
+    c.rgb = (c.rgb - vec3(0.5)) * GradeAdjust.y + vec3(0.5);
+    c.rgb *= GradeAdjust.z;
+    c.rgb *= mix(vec3(1.0), GradeTint.rgb, GradeTint.w);
+    c.rgb = mix(c.rgb, WaterColor.rgb, WaterColor.a);
+    lowp vec2 q = (uv - vec2(0.5)) * vec2(2.0);
+    lowp float d = length(q);
+    lowp float vig = 1.0 - smoothstep(0.55, 1.35, d);
+    c.rgb *= mix(1.0, vig, GradeAdjust.w);
+    gl_FragColor = vec4(clamp(c.rgb, 0.0, 1.0), 1.0);
+}"#;
+
+/// Nombres/orden de los uniforms `vec4` del material de postproceso;
+/// deben coincidir con `MaterialParams::uniforms` y el shader.
+pub const POSTPROCESS_UNIFORMS: [&str; 4] = [
+    "GradeTint",
+    "GradeAdjust",
+    "WaterColor",
+    "FxParams",
+];
+
+/// Construye el material 2D de postproceso (Mejorado). Devuelve `None` si
+/// el driver no compila el shader: el llamador dibuja el render target
+/// directamente y el juego sigue funcionando (fallback clásico).
+pub fn build_postprocess_material() -> Option<Material> {
+    use macroquad::miniquad::{
+        BlendFactor, BlendState, BlendValue, Equation, UniformDesc, UniformType,
+    };
+    let params = MaterialParams {
+        pipeline_params: PipelineParams {
+            color_blend: Some(BlendState::new(
+                Equation::Add,
+                BlendFactor::Value(BlendValue::SourceAlpha),
+                BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+            )),
+            depth_write: false,
+            depth_test: Comparison::Always,
+            ..Default::default()
+        },
+        uniforms: POSTPROCESS_UNIFORMS
+            .iter()
+            .map(|name| UniformDesc::new(name, UniformType::Float4))
+            .collect(),
+        ..Default::default()
+    };
+    match load_material(
+        ShaderSource::Glsl {
+            vertex: POSTPROCESS_VERTEX_SHADER,
+            fragment: POSTPROCESS_FRAGMENT_SHADER,
+        },
+        params,
+    ) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            eprintln!(
+                "[gpu] postproceso no disponible ({}); se usa el render clásico",
                 e
             );
             None
@@ -625,8 +733,12 @@ pub struct Boot {
     /// renderiza el mundo 3D (50/75/100 %) y se escala a la ventana.
     /// 100 = directo (sin render target, como siempre). NO se persiste.
     pub render_scale_pct: u32,
+    /// Fase 1 shaders opcionales: preset de calidad gráfica seleccionable
+    /// en Opciones (Clásico por defecto o Mejorado). NO se persiste.
+    pub graphics_quality: GraphicsQuality,
     /// Render target con profundidad reutilizado cuando `render_scale_pct
-    /// < 100` (se recrea solo si cambia el tamaño). NO se persiste.
+    /// < 100` o cuando el preset Mejorado necesita postproceso (se recrea
+    /// solo si cambia el tamaño). NO se persiste.
     pub world_rt: Option<RenderTarget>,
     /// Ruta del archivo de guardado del mundo (mundo clásico o mundo con
     /// nombre dentro de `mundos/`).
@@ -728,6 +840,10 @@ pub struct Boot {
     /// píxeles estaba más cerca (0.3..1.09) → la mitad del arma
     /// desaparecía tras el brazo. Carga perezosa en render. NO se persiste.
     pub hand_item_material: Option<Material>,
+    /// Fase 1 shaders opcionales: material 2D de postproceso del preset
+    /// Mejorado (gradación + viñeta + agua). Carga perezosa en render;
+    /// `None` si el driver no compila el shader (fallback clásico).
+    pub postprocess_material: Option<Material>,
 }
 
 impl Boot {
@@ -949,6 +1065,7 @@ impl Boot {
             fov_deg: 70.0,
             fps_limit: TARGET_FPS as u32,
             render_scale_pct: 100,
+            graphics_quality: GraphicsQuality::Classic,
             world_rt: None,
             save_path: save::SAVE_PATH.to_string(),
             world_name: "Mundo principal".to_string(),
@@ -977,6 +1094,7 @@ impl Boot {
             debug_hud: false,
             cutout_material: None,
             hand_item_material: None,
+            postprocess_material: None,
             world_gpu,
             materials_init: false,
         }
@@ -1003,6 +1121,17 @@ impl Boot {
             self.frame += 1;
             return (None, None);
         }
+        // Fase 1 shaders opcionales: inicializar una sola vez los materiales
+        // propios (cutout, ítem en mano y postproceso Mejorado). Se hace
+        // antes de crear el render target para saber si hay postproceso.
+        if !self.materials_init {
+            self.materials_init = true;
+            self.cutout_material = build_cutout_material();
+            self.hand_item_material = build_hand_item_material();
+            self.postprocess_material = build_postprocess_material();
+        }
+        let enhanced = self.graphics_quality == GraphicsQuality::Enhanced;
+        let postprocess_active = enhanced && self.postprocess_material.is_some();
         // Mejora 5: streaming de chunks — actualizar la ventana activa
         // alrededor del jugador antes de remallar/dibujar.
         self.sync_chunk_stream();
@@ -1064,6 +1193,7 @@ impl Boot {
         // deja ver el cielo; el color solo asoma por las cuevas).
         // Fase 14A (wiki The End): el cielo del End es oscuro y SIN
         // estrellas ("starless"): negro violáceo fijo.
+        let weather_fx = self.weather.fx(self.dim);
         let (sr, sg, sb) = match self.dim {
             Dim::Nether => (0.15, 0.02, 0.02),
             Dim::End => (0.012, 0.006, 0.025),
@@ -1073,9 +1203,8 @@ impl Boot {
                 // oscurece el cielo hacia un gris (lerp ~0.55; la
                 // tormenta más oscuro aún — ROADMAP 16F §5). El
                 // Nether y el End no tienen clima.
-                let fx = self.weather.fx(Dim::Overworld);
-                if fx.precip {
-                    let k = if fx.storm { 0.30 } else { 0.55 };
+                if weather_fx.precip {
+                    let k = if weather_fx.storm { 0.30 } else { 0.55 };
                     (r * k, g * k, b * k)
                 } else {
                     (r, g, b)
@@ -1083,15 +1212,39 @@ impl Boot {
             }
         };
         let sky_col = Color::new(sr, sg, sb, 1.0);
+        let underwater = self.player.eye_in_water(&self.world);
+        let visuals = if enhanced {
+            crate::graphics::VisualAtmosphere::enhanced(
+                self.dim,
+                self.time.tick,
+                weather_fx.precip,
+                weather_fx.storm,
+                underwater,
+            )
+        } else {
+            crate::graphics::VisualAtmosphere::classic()
+        };
+        let fog = if enhanced {
+            world_gpu::FogSettings {
+                color: visuals.fog_color,
+                start: visuals.fog_start,
+                end: visuals.fog_end,
+                strength: visuals.fog_strength,
+            }
+        } else {
+            world_gpu::FogSettings::default()
+        };
         // Optimización (escala de render, Opciones): con <100 % el mundo 3D
         // se dibuja en un render target con profundidad de tamaño reducido y
         // se escala a la ventana antes del HUD (menos relleno en iGPU /
-        // software). Al 100 % se dibuja directo al framebuffer, como siempre.
+        // software). Al 100 % con Clásico se dibuja directo al framebuffer,
+        // como siempre; Mejorado usa el render target también al 100 % para
+        // aplicar el postproceso 2D sobre el mundo (nunca sobre el HUD).
         let sw_px = screen_width();
         let sh_px = screen_height();
         let scale_pct = self.render_scale_pct.clamp(50, 100);
         let mut rt_pass: Option<macroquad::miniquad::RenderPass> = None;
-        if scale_pct < 100 && sw_px >= 32.0 && sh_px >= 32.0 {
+        if (scale_pct < 100 || postprocess_active) && sw_px >= 32.0 && sh_px >= 32.0 {
             let rw = ((sw_px * scale_pct as f32) / 100.0).round().max(8.0) as u32;
             let rh = ((sh_px * scale_pct as f32) / 100.0).round().max(8.0) as u32;
             let need_new = match &self.world_rt {
@@ -1144,14 +1297,6 @@ impl Boot {
         };
         let mut drawn = 0usize;
         // Pase 1: TODA la geometría opaca del mundo.
-        // Materiales propios (shaders alpha-test «cutout»): se intentan una
-        // sola vez; si el driver no los compila se sigue con el material
-        // por defecto (juego estable en vez de panic).
-        if !self.materials_init {
-            self.materials_init = true;
-            self.cutout_material = build_cutout_material();
-            self.hand_item_material = build_hand_item_material();
-        }
         // Camino rápido GPU (optimización): VBO/IB estáticos por chunk y
         // pipeline propio (world_gpu.rs) — sin reenviar ~25 MB/frame por el
         // batcher de macroquad. Si el pipeline no está disponible (driver
@@ -1162,6 +1307,8 @@ impl Boot {
             &self.atlas,
             frustum.as_ref(),
             self.cam.matrix(),
+            eye,
+            fog,
             rt_pass.map(|pass| (pass, (sr, sg, sb))),
             &self.chunk_stream.active,
             self.world.chunk_positions(),
@@ -1374,22 +1521,43 @@ impl Boot {
         // Escala de render: volcar el mundo 3D del render target a la
         // ventana; el HUD/menús se dibujan después a resolución nativa.
         if let Some(rt) = &self.world_rt {
-            draw_texture_ex(
-                &rt.texture,
-                0.0,
-                0.0,
-                WHITE,
-                DrawTextureParams {
-                    dest_size: Some(vec2(screen_width(), screen_height())),
-                    flip_y: true,
-                    ..Default::default()
-                },
-            );
+            let draw_rt = || {
+                draw_texture_ex(
+                    &rt.texture,
+                    0.0,
+                    0.0,
+                    WHITE,
+                    DrawTextureParams {
+                        dest_size: Some(vec2(screen_width(), screen_height())),
+                        flip_y: true,
+                        ..Default::default()
+                    },
+                );
+            };
+            if postprocess_active {
+                if let Some(mat) = &self.postprocess_material {
+                    let u = visuals.postprocess_uniforms(self.frame as f32 / 60.0);
+                    mat.set_uniform("GradeTint", u.grade_tint);
+                    mat.set_uniform("GradeAdjust", u.grade_adjust);
+                    mat.set_uniform("WaterColor", u.water_color);
+                    mat.set_uniform("FxParams", u.fx_params);
+                    gl_use_material(mat);
+                    draw_rt();
+                    gl_use_default_material();
+                } else {
+                    draw_rt();
+                }
+            } else {
+                draw_rt();
+            }
         }
         // Fase 11: overlays de inmersión — bajo el agua, velo azul
         // (wiki Water: la vista bajo el agua es azulada); ardiendo, velo
         // rojizo (wiki Fire). El velo NO tapa el HUD (se dibuja antes).
-        if self.player.eye_in_water(&self.world) {
+        // Con el postproceso Mejorado el velo y la ondulación subacuáticos
+        // ya los aplica el shader 2D al mundo; se omite el rectángulo para
+        // no duplicar el tinte.
+        if underwater && !postprocess_active {
             draw_rectangle(
                 0.0,
                 0.0,
@@ -4083,9 +4251,10 @@ pub fn handle_boot_command(
                 "fps-" => menu::MenuAction::FpsDown,
                 "scale+" => menu::MenuAction::ScaleUp,
                 "scale-" => menu::MenuAction::ScaleDown,
+                "graphics" => menu::MenuAction::GraphicsCycle,
                 _ => {
                     out.push(
-                        "AI> ERR uso: menu <play|play_creative|play_hardcore|continue|worlds|worlds_back|worlds_load|delete_world|options|back|quit|resume|save_now|save_as|confirm_name|cancel_name|save_quit|quit_no_save|sens+|sens-|fov+|fov-|fps+|fps-|scale+|scale->"
+                        "AI> ERR uso: menu <play|play_creative|play_hardcore|continue|worlds|worlds_back|worlds_load|delete_world|options|back|quit|resume|save_now|save_as|confirm_name|cancel_name|save_quit|quit_no_save|sens+|sens-|fov+|fov-|fps+|fps-|scale+|scale-|graphics>"
                             .to_string(),
                     );
                     return true;
@@ -10711,6 +10880,48 @@ mod tests {
         // (brillo, > 0.5 → se queda); el resto de tiles con transparencia
         // son binarios 0/255 (ver test de la política de alfa en
         // textures.rs). Por eso el umbral 0.5 es correcto.
+    }
+
+    /// Fase 1 shaders opcionales: el postproceso Mejorado declara los cuatro
+    /// uniforms `vec4` (tinte, ajustes, agua y parámetros de tiempo), el
+    /// sampler del render target y aplica grading/viñeta/agua en GLSL 100.
+    #[test]
+    fn postprocess_shader_contract_declares_uniforms_and_effects() {
+        for needle in [
+            "attribute vec3 position;",
+            "attribute vec2 texcoord;",
+            "attribute vec4 color0;",
+            "uniform mat4 Model;",
+            "uniform mat4 Projection;",
+            "color = color0 / 255.0;",
+        ] {
+            assert!(
+                POSTPROCESS_VERTEX_SHADER.contains(needle),
+                "falta en vertex postproceso: {}",
+                needle
+            );
+        }
+        let frag = POSTPROCESS_FRAGMENT_SHADER;
+        assert!(frag.contains("#version 100"));
+        assert!(frag.contains("uniform sampler2D Texture;"));
+        for uniform in POSTPROCESS_UNIFORMS {
+            assert!(
+                frag.contains(&format!("uniform vec4 {};", uniform)),
+                "falta uniform {} en el shader de postproceso",
+                uniform
+            );
+        }
+        assert_eq!(
+            POSTPROCESS_UNIFORMS,
+            ["GradeTint", "GradeAdjust", "WaterColor", "FxParams"]
+        );
+        assert!(frag.contains("texture2D(Texture"));
+        assert!(frag.contains("GradeTint.rgb"));
+        assert!(frag.contains("GradeAdjust.x"), "saturación");
+        assert!(frag.contains("GradeAdjust.w"), "viñeta");
+        assert!(frag.contains("WaterColor.rgb"), "velo subacuático");
+        assert!(frag.contains("FxParams.y"), "ondulación subacuática");
+        assert!(frag.contains("gl_FragColor = vec4(clamp(c.rgb, 0.0, 1.0), 1.0);"));
     }
 
     /// Armas/ítems en la mano: el sprite es grande (no «enano»), está en

@@ -44,29 +44,43 @@ attribute vec4 color0;
 
 varying lowp vec2 uv;
 varying lowp vec4 color;
+varying mediump float fog_dist;
 
 uniform mat4 Model;
 uniform mat4 Projection;
+uniform vec4 CameraPos;
 
 void main() {
     gl_Position = Projection * Model * vec4(position, 1);
     color = color0 / 255.0;
     uv = texcoord;
+    fog_dist = distance(position, CameraPos.xyz);
 }"#;
 
 /// Shader de fragmentos: igual que el material «cutout» del mundo
-/// (color de vértice × textura con alpha-test `discard`).
+/// (color de vértice × textura con alpha-test `discard`) más niebla
+/// atmosférica opcional. Con `FogParams.z <= 0` (modo Clásico) el bloque
+/// de niebla se salta y la salida es idéntica al cutout original.
 pub const GPU_FRAGMENT_SHADER: &str = r#"#version 100
 precision mediump float;
 varying lowp vec4 color;
 varying lowp vec2 uv;
+varying mediump float fog_dist;
 
 uniform sampler2D Texture;
+uniform vec4 FogColor;
+uniform vec4 FogParams;
 
 void main() {
     lowp vec4 t = texture2D(Texture, uv);
     if (t.a < 0.5) discard;
     gl_FragColor = color * t;
+    if (FogParams.z > 0.0) {
+        mediump float range = max(FogParams.y - FogParams.x, 0.001);
+        mediump float f = clamp((fog_dist - FogParams.x) / range, 0.0, 1.0);
+        f = f * f * (3.0 - 2.0 * f) * FogParams.z;
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, FogColor.rgb, f);
+    }
 }"#;
 
 /// Vértice compacto para el VBO estático: 24 B frente a los 40 B de
@@ -89,15 +103,42 @@ pub const GPU_VERTEX_BYTES: usize = std::mem::size_of::<GpuVertex>();
 struct GpuUniforms {
     projection: Mat4,
     model: Mat4,
+    camera_pos: [f32; 4],
+    fog_color: [f32; 4],
+    fog_params: [f32; 4],
 }
 
-/// Metadatos del shader (uniformes Projection+Model y sampler Texture).
+/// Parámetros de niebla para el shader del mundo. El valor por defecto
+/// (`strength = 0`) desactiva la niebla y deja la salida clásica intacta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogSettings {
+    pub color: [f32; 3],
+    pub start: f32,
+    pub end: f32,
+    pub strength: f32,
+}
+
+impl Default for FogSettings {
+    fn default() -> Self {
+        Self {
+            color: [0.0, 0.0, 0.0],
+            start: 1.0,
+            end: 2.0,
+            strength: 0.0,
+        }
+    }
+}
+
+/// Metadatos del shader (Projection+Model, cámara/niebla y sampler Texture).
 pub fn shader_meta() -> ShaderMeta {
     ShaderMeta {
         uniforms: UniformBlockLayout {
             uniforms: vec![
                 UniformDesc::new("Projection", UniformType::Mat4),
                 UniformDesc::new("Model", UniformType::Mat4),
+                UniformDesc::new("CameraPos", UniformType::Float4),
+                UniformDesc::new("FogColor", UniformType::Float4),
+                UniformDesc::new("FogParams", UniformType::Float4),
             ],
         },
         images: vec!["Texture".to_string()],
@@ -340,6 +381,8 @@ impl WorldGpu {
         atlas: &Texture2D,
         frustum: Option<&culling::Frustum>,
         projection: Mat4,
+        camera_pos: Vec3,
+        fog: FogSettings,
         // `Some((pass, color_cielo))` para dibujar a un render target
         // con profundidad (escala de render < 100 %): el pase se abre
         // limpiando color (cielo) y profundidad. `None` dibuja al
@@ -379,6 +422,9 @@ impl WorldGpu {
         let uniforms = GpuUniforms {
             projection,
             model: Mat4::IDENTITY,
+            camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 0.0],
+            fog_color: [fog.color[0], fog.color[1], fog.color[2], 1.0],
+            fog_params: [fog.start, fog.end, fog.strength, 0.0],
         };
         // `Bindings` reutilizado entre mallas (una sola asignación de Vec).
         let mut bindings: Option<Bindings> = None;
@@ -465,9 +511,11 @@ mod tests {
             "attribute vec4 color0;",
             "uniform mat4 Model;",
             "uniform mat4 Projection;",
+            "uniform vec4 CameraPos;",
             "gl_Position = Projection * Model * vec4(position, 1);",
             "color = color0 / 255.0;",
             "uv = texcoord;",
+            "fog_dist = distance(position, CameraPos.xyz);",
         ] {
             assert!(GPU_VERTEX_SHADER.contains(n), "falta en vertex: {}", n);
         }
@@ -477,15 +525,26 @@ mod tests {
         assert!(disc < out, "discard antes de gl_FragColor");
         assert!(f.contains("if (t.a < 0.5) discard;"));
         assert!(f.contains("gl_FragColor = color * t;"));
+        assert!(f.contains("uniform vec4 FogColor;"));
+        assert!(f.contains("uniform vec4 FogParams;"));
+        assert!(
+            f.contains("if (FogParams.z > 0.0)"),
+            "la niebla debe poder desactivarse en Clásico"
+        );
         let meta = shader_meta();
         let names: Vec<&str> = meta.uniforms.uniforms.iter().map(|u| u.name.as_str()).collect();
-        assert_eq!(names, vec!["Projection", "Model"]);
+        assert_eq!(
+            names,
+            vec!["Projection", "Model", "CameraPos", "FogColor", "FogParams"]
+        );
         assert_eq!(meta.images, vec!["Texture".to_string()]);
         assert_eq!(
             std::mem::size_of::<GpuUniforms>(),
-            2 * 64,
-            "dos mat4 en el bloque de uniforms"
+            2 * 64 + 3 * 16,
+            "dos mat4 + tres vec4 en el bloque de uniforms"
         );
+        let classic = FogSettings::default();
+        assert_eq!(classic.strength, 0.0, "default sin niebla");
     }
 
     /// Contabilidad de suciedad (sin GL): mark_all_dirty/mark_dirty solo

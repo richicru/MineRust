@@ -1593,6 +1593,21 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         b.screen == Screen::Options
     );
     shot(b, "test_8_opciones.png").await;
+    // Fase 1 shaders opcionales: el botón «Gráficos» existe y alterna
+    // Clásico ↔ Mejorado de forma reversible.
+    let gfx0 = b.graphics_quality;
+    menu::apply_action(b, MenuAction::GraphicsCycle, &mut quit_flag);
+    let gfx_toggled = b.graphics_quality != gfx0;
+    menu::apply_action(b, MenuAction::GraphicsCycle, &mut quit_flag);
+    check!(
+        "Opciones: botón Gráficos alterna Clásico/Mejorado (GLSL opcional)",
+        gfx_toggled
+            && b.graphics_quality == gfx0
+            && menu::buttons_for(Screen::Options, false)
+                .iter()
+                .any(|btn| btn.action == MenuAction::GraphicsCycle
+                    && btn.label.starts_with("Gráficos:"))
+    );
     let sens0 = b.sens_mult;
     menu::apply_action(b, MenuAction::SensUp, &mut quit_flag);
     check!(
@@ -1611,6 +1626,23 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         b.screen == Screen::Paused
     );
     menu::apply_action(b, MenuAction::Resume, &mut quit_flag);
+
+    // Fase 1 shaders opcionales: con «Mejorado» se usa el render target y el
+    // postproceso 2D (incluso a escala 100 %); al volver a «Clásico» se
+    // libera y se renderiza directo como antes. Captura de verificación.
+    b.render_scale_pct = 100;
+    b.graphics_quality = crate::graphics::GraphicsQuality::Enhanced;
+    b.render();
+    let enhanced_ok = b.graphics_quality == crate::graphics::GraphicsQuality::Enhanced
+        && b.postprocess_material.is_some()
+        && b.world_rt.is_some();
+    shot(b, "test_45_graficos_mejorado.png").await;
+    b.graphics_quality = crate::graphics::GraphicsQuality::Classic;
+    b.render();
+    check!(
+        "Fase 1: modo Mejorado renderiza con postproceso y Clásico vuelve a directo",
+        enhanced_ok && b.world_rt.is_none()
+    );
 
     // 11) Persistencia del mundo (Fase 2 + Fase 4): guardar, modificar,
     // cargar, restaurar (mundo, jugador, inventario y drops).
