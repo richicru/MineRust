@@ -323,16 +323,15 @@ pub fn build_hand_item_material() -> Option<Material> {
     }
 }
 
-/// Fase 1 de shaders opcionales: vertex shader 2D estándar de macroquad
-/// para el pase de postproceso (misma convención posición/UV/color que el
-/// material por defecto). Se usa con `gl_use_material` al dibujar el render
-/// target del mundo en pantalla.
+/// Vertex shader 2D estándar de macroquad para los pases de postproceso
+/// (misma convención posición/UV/color que el material por defecto). Se usa
+/// con `gl_use_material` al dibujar el render target del mundo en pantalla.
 pub const POSTPROCESS_VERTEX_SHADER: &str = r#"#version 100
 attribute vec3 position;
 attribute vec2 texcoord;
 attribute vec4 color0;
 
-varying lowp vec2 uv;
+varying mediump vec2 uv;
 varying lowp vec4 color;
 
 uniform mat4 Model;
@@ -344,13 +343,13 @@ void main() {
     color = color0 / 255.0;
 }"#;
 
-/// Fragment shader 2D de postproceso (GLSL 100): gradación de color
-/// (tinte, saturación, contraste, brillo), viñeta y velo/ondulación
-/// subacuática. Solo se aplica al mundo 3D (render target), nunca al HUD,
-/// a los menús ni a la mano en pantalla.
+/// Fragment shader 2D de postproceso «Mejorado» (Fases 1 + 2, GLSL 100):
+/// FXAA, bloom suave de un anillo, gradación de color, viñeta, agua con
+/// ondulación y efectos de daño/fuego/salud baja en pantalla. Solo se aplica
+/// al mundo 3D (render target), nunca al HUD ni a los menús.
 pub const POSTPROCESS_FRAGMENT_SHADER: &str = r#"#version 100
 precision mediump float;
-varying lowp vec2 uv;
+varying mediump vec2 uv;
 varying lowp vec4 color;
 
 uniform sampler2D Texture;
@@ -358,39 +357,257 @@ uniform vec4 GradeTint;
 uniform vec4 GradeAdjust;
 uniform vec4 WaterColor;
 uniform vec4 FxParams;
+uniform vec4 BloomParams;
+uniform vec4 DetailParams;
+uniform vec4 ScreenFx;
+uniform vec4 TexelSize;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 brightAt(vec2 p) {
+    vec3 s = texture2D(Texture, p).rgb * color.rgb;
+    return max(s - vec3(BloomParams.x), vec3(0.0));
+}
 
 void main() {
-    lowp vec2 p = uv;
+    mediump vec2 p = uv;
     lowp float wobble = FxParams.y;
     p.x += sin(uv.y * 22.0 + FxParams.x * 2.7) * 0.0018 * wobble;
     p.y += cos(uv.x * 19.0 + FxParams.x * 2.1) * 0.0018 * wobble;
-    lowp vec4 c = texture2D(Texture, p) * color;
-    lowp float luma = dot(c.rgb, vec3(0.299, 0.587, 0.114));
-    c.rgb = mix(vec3(luma), c.rgb, GradeAdjust.x);
-    c.rgb = (c.rgb - vec3(0.5)) * GradeAdjust.y + vec3(0.5);
-    c.rgb *= GradeAdjust.z;
-    c.rgb *= mix(vec3(1.0), GradeTint.rgb, GradeTint.w);
-    c.rgb = mix(c.rgb, WaterColor.rgb, WaterColor.a);
-    lowp vec2 q = (uv - vec2(0.5)) * vec2(2.0);
-    lowp float d = length(q);
-    lowp float vig = 1.0 - smoothstep(0.55, 1.35, d);
-    c.rgb *= mix(1.0, vig, GradeAdjust.w);
-    gl_FragColor = vec4(clamp(c.rgb, 0.0, 1.0), 1.0);
+    mediump vec2 ts = TexelSize.xy;
+    vec3 center = texture2D(Texture, p).rgb * color.rgb;
+    vec3 scene = center;
+
+    // Fase 2: FXAA 3.11 simplificado (8 muestras, solo si BloomParams.w > 0).
+    if (BloomParams.w > 0.0) {
+        vec3 nw = texture2D(Texture, p + vec2(-1.0, -1.0) * ts).rgb * color.rgb;
+        vec3 ne = texture2D(Texture, p + vec2( 1.0, -1.0) * ts).rgb * color.rgb;
+        vec3 sw = texture2D(Texture, p + vec2(-1.0,  1.0) * ts).rgb * color.rgb;
+        vec3 se = texture2D(Texture, p + vec2( 1.0,  1.0) * ts).rgb * color.rgb;
+        float lM = luma(center);
+        float lNW = luma(nw);
+        float lNE = luma(ne);
+        float lSW = luma(sw);
+        float lSE = luma(se);
+        float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+        float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+        if (lMax - lMin > max(0.0312, lMax * 0.125)) {
+            vec2 dir = vec2(-((lNW + lNE) - (lSW + lSE)),
+                             ((lNW + lSW) - (lNE + lSE)));
+            float dirReduce = max((lNW + lNE + lSW + lSE) * 0.25 * 0.125, 0.0078125);
+            float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+            dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * ts;
+            vec3 a = 0.5 * (
+                texture2D(Texture, p + dir * (1.0 / 3.0 - 0.5)).rgb * color.rgb
+                + texture2D(Texture, p + dir * (2.0 / 3.0 - 0.5)).rgb * color.rgb);
+            vec3 b = a * 0.5 + 0.25 * (
+                texture2D(Texture, p + dir * -0.5).rgb * color.rgb
+                + texture2D(Texture, p + dir * 0.5).rgb * color.rgb);
+            float lB = luma(b);
+            scene = (lB < lMin || lB > lMax) ? a : b;
+        }
+    }
+
+    // Fase 2: bloom suave (8 muestras en un anillo, umbral de brillo).
+    if (BloomParams.y > 0.0) {
+        vec2 r = ts * BloomParams.z;
+        vec3 bloom = brightAt(p + vec2(r.x, 0.0))
+            + brightAt(p - vec2(r.x, 0.0))
+            + brightAt(p + vec2(0.0, r.y))
+            + brightAt(p - vec2(0.0, r.y))
+            + brightAt(p + vec2(0.7 * r.x, 0.7 * r.y))
+            + brightAt(p + vec2(-0.7 * r.x, 0.7 * r.y))
+            + brightAt(p + vec2(0.7 * r.x, -0.7 * r.y))
+            + brightAt(p - vec2(0.7 * r.x, 0.7 * r.y));
+        scene += (bloom / 8.0) * BloomParams.y;
+    }
+
+    vec3 c = scene;
+    float l = luma(c);
+    c = mix(vec3(l), c, GradeAdjust.x);
+    c = (c - vec3(0.5)) * GradeAdjust.y + vec3(0.5);
+    c *= GradeAdjust.z;
+    c *= mix(vec3(1.0), GradeTint.rgb, GradeTint.w);
+    c = mix(c, WaterColor.rgb, WaterColor.a);
+
+    mediump vec2 q = (uv - vec2(0.5)) * vec2(2.0);
+    float d = length(q);
+    float vig = 1.0 - smoothstep(0.55, 1.35, d);
+    c *= mix(1.0, vig, GradeAdjust.w);
+
+    // Fase 2: daño/fuego/salud baja (viñeta roja/naranja animada).
+    float edge = smoothstep(0.35, 1.35, d);
+    float pulse = 0.65 + 0.35 * sin(FxParams.x * 6.0);
+    float burnPulse = 0.65 + 0.35 * sin(FxParams.x * 11.0);
+    float dmg = clamp(ScreenFx.x + ScreenFx.z * pulse, 0.0, 1.0);
+    float burn = clamp(ScreenFx.y * burnPulse, 0.0, 1.0);
+    c = mix(c, vec3(0.85, 0.04, 0.03), edge * dmg * 0.55);
+    c = mix(c, vec3(1.0, 0.42, 0.06), edge * burn * 0.45);
+
+    gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 }"#;
 
-/// Nombres/orden de los uniforms `vec4` del material de postproceso;
-/// deben coincidir con `MaterialParams::uniforms` y el shader.
-pub const POSTPROCESS_UNIFORMS: [&str; 4] = [
+/// Fragment shader 2D de postproceso «Alto» (Fase 1 + 2 + 3, GLSL 100):
+/// FXAA, bloom de doble anillo (16 muestras), nitidez unsharp, mapeo tonal
+/// fílmico, gradación, agua con mayor ondulación, distorsión térmica al
+/// arder, viñeta, daño/fuego y grano de película determinista.
+pub const POSTPROCESS_HIGH_FRAGMENT_SHADER: &str = r#"#version 100
+precision mediump float;
+varying mediump vec2 uv;
+varying lowp vec4 color;
+
+uniform sampler2D Texture;
+uniform vec4 GradeTint;
+uniform vec4 GradeAdjust;
+uniform vec4 WaterColor;
+uniform vec4 FxParams;
+uniform vec4 BloomParams;
+uniform vec4 DetailParams;
+uniform vec4 ScreenFx;
+uniform vec4 TexelSize;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 toneMap(vec3 x) {
+    vec3 a = x * (2.51 * x + 0.03);
+    vec3 b = x * (2.43 * x + 0.59) + 0.14;
+    return clamp(a / b, 0.0, 1.0);
+}
+
+vec3 brightAt(vec2 p) {
+    vec3 s = texture2D(Texture, p).rgb * color.rgb;
+    return max(s - vec3(BloomParams.x), vec3(0.0));
+}
+
+void main() {
+    mediump vec2 p = uv;
+    lowp float wobble = FxParams.y;
+    p.x += sin(uv.y * 22.0 + FxParams.x * 2.7) * 0.0018 * wobble;
+    p.y += cos(uv.x * 19.0 + FxParams.x * 2.1) * 0.0018 * wobble;
+    // Fase 3: distorsión térmica sutil al arder.
+    float heat = ScreenFx.y;
+    p.x += sin(uv.y * 70.0 + FxParams.x * 13.0) * 0.0012 * heat;
+    p.y += cos(uv.x * 60.0 + FxParams.x * 11.0) * 0.0008 * heat;
+    mediump vec2 ts = TexelSize.xy;
+    vec3 center = texture2D(Texture, p).rgb * color.rgb;
+    vec3 scene = center;
+
+    // FXAA 3.11 simplificado (8 muestras).
+    if (BloomParams.w > 0.0) {
+        vec3 nw = texture2D(Texture, p + vec2(-1.0, -1.0) * ts).rgb * color.rgb;
+        vec3 ne = texture2D(Texture, p + vec2( 1.0, -1.0) * ts).rgb * color.rgb;
+        vec3 sw = texture2D(Texture, p + vec2(-1.0,  1.0) * ts).rgb * color.rgb;
+        vec3 se = texture2D(Texture, p + vec2( 1.0,  1.0) * ts).rgb * color.rgb;
+        float lM = luma(center);
+        float lNW = luma(nw);
+        float lNE = luma(ne);
+        float lSW = luma(sw);
+        float lSE = luma(se);
+        float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+        float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+        if (lMax - lMin > max(0.0312, lMax * 0.125)) {
+            vec2 dir = vec2(-((lNW + lNE) - (lSW + lSE)),
+                             ((lNW + lSW) - (lNE + lSE)));
+            float dirReduce = max((lNW + lNE + lSW + lSE) * 0.25 * 0.125, 0.0078125);
+            float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+            dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * ts;
+            vec3 a = 0.5 * (
+                texture2D(Texture, p + dir * (1.0 / 3.0 - 0.5)).rgb * color.rgb
+                + texture2D(Texture, p + dir * (2.0 / 3.0 - 0.5)).rgb * color.rgb);
+            vec3 b = a * 0.5 + 0.25 * (
+                texture2D(Texture, p + dir * -0.5).rgb * color.rgb
+                + texture2D(Texture, p + dir * 0.5).rgb * color.rgb);
+            float lB = luma(b);
+            scene = (lB < lMin || lB > lMax) ? a : b;
+        }
+    }
+
+    // Fase 3: nitidez adaptativa (unsharp mask de 4 vecinos).
+    if (DetailParams.x > 0.0) {
+        vec3 nb = 0.25 * (
+            texture2D(Texture, p + vec2(ts.x, 0.0)).rgb * color.rgb
+            + texture2D(Texture, p - vec2(ts.x, 0.0)).rgb * color.rgb
+            + texture2D(Texture, p + vec2(0.0, ts.y)).rgb * color.rgb
+            + texture2D(Texture, p - vec2(0.0, ts.y)).rgb * color.rgb);
+        scene = max(scene + (scene - nb) * DetailParams.x, vec3(0.0));
+    }
+
+    // Fase 3: bloom de doble anillo (16 muestras) para un halo más amplio.
+    if (BloomParams.y > 0.0) {
+        vec2 r1 = ts * BloomParams.z * 0.65;
+        vec2 r2 = ts * BloomParams.z * 1.55;
+        vec3 b1 = brightAt(p + vec2(r1.x, 0.0))
+            + brightAt(p - vec2(r1.x, 0.0))
+            + brightAt(p + vec2(0.0, r1.y))
+            + brightAt(p - vec2(0.0, r1.y))
+            + brightAt(p + vec2(0.7 * r1.x, 0.7 * r1.y))
+            + brightAt(p + vec2(-0.7 * r1.x, 0.7 * r1.y))
+            + brightAt(p + vec2(0.7 * r1.x, -0.7 * r1.y))
+            + brightAt(p - vec2(0.7 * r1.x, 0.7 * r1.y));
+        vec3 b2 = brightAt(p + vec2(r2.x, 0.0))
+            + brightAt(p - vec2(r2.x, 0.0))
+            + brightAt(p + vec2(0.0, r2.y))
+            + brightAt(p - vec2(0.0, r2.y))
+            + brightAt(p + vec2(0.7 * r2.x, 0.7 * r2.y))
+            + brightAt(p + vec2(-0.7 * r2.x, 0.7 * r2.y))
+            + brightAt(p + vec2(0.7 * r2.x, -0.7 * r2.y))
+            + brightAt(p - vec2(0.7 * r2.x, 0.7 * r2.y));
+        scene += ((b1 / 8.0) * 0.62 + (b2 / 8.0) * 0.38) * BloomParams.y * 1.15;
+    }
+
+    vec3 c = scene;
+    float l = luma(c);
+    c = mix(vec3(l), c, GradeAdjust.x);
+    c = (c - vec3(0.5)) * GradeAdjust.y + vec3(0.5);
+    c *= GradeAdjust.z;
+    c *= mix(vec3(1.0), GradeTint.rgb, GradeTint.w);
+    // Fase 3: mapeo tonal fílmico (ACES aproximado) mezclado con la imagen.
+    c = mix(c, toneMap(c * 1.02), clamp(DetailParams.y, 0.0, 1.0));
+    c = mix(c, WaterColor.rgb, WaterColor.a);
+
+    mediump vec2 q = (uv - vec2(0.5)) * vec2(2.0);
+    float d = length(q);
+    float vig = 1.0 - smoothstep(0.55, 1.35, d);
+    c *= mix(1.0, vig, GradeAdjust.w);
+
+    // Daño/fuego/salud baja (viñeta animada) + calor bajo el agua.
+    float edge = smoothstep(0.35, 1.35, d);
+    float pulse = 0.65 + 0.35 * sin(FxParams.x * 6.0);
+    float burnPulse = 0.65 + 0.35 * sin(FxParams.x * 11.0);
+    float dmg = clamp(ScreenFx.x + ScreenFx.z * pulse, 0.0, 1.0);
+    float burn = clamp(ScreenFx.y * burnPulse, 0.0, 1.0);
+    c = mix(c, vec3(0.85, 0.04, 0.03), edge * dmg * 0.60);
+    c = mix(c, vec3(1.0, 0.42, 0.06), edge * burn * 0.50);
+
+    // Fase 3: grano de película determinista (ANIMADO por tiempo del shader).
+    float grain = fract(sin(dot(uv * vec2(12.9898, 78.233) + vec2(FxParams.x * 1.37),
+                                vec2(12.9898, 78.233))) * 43758.5453);
+    c += vec3(grain - 0.5) * DetailParams.z;
+
+    gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+}"#;
+
+/// Nombres/orden de los uniforms `vec4` de los materiales de postproceso;
+/// deben coincidir con `MaterialParams::uniforms` y ambos shaders.
+pub const POSTPROCESS_UNIFORMS: [&str; 8] = [
     "GradeTint",
     "GradeAdjust",
     "WaterColor",
     "FxParams",
+    "BloomParams",
+    "DetailParams",
+    "ScreenFx",
+    "TexelSize",
 ];
 
-/// Construye el material 2D de postproceso (Mejorado). Devuelve `None` si
-/// el driver no compila el shader: el llamador dibuja el render target
-/// directamente y el juego sigue funcionando (fallback clásico).
-pub fn build_postprocess_material() -> Option<Material> {
+/// Construye el material 2D de postproceso: `high = false` → «Mejorado»
+/// (Fase 2); `high = true` → «Alto» (Fase 3). Devuelve `None` si el driver
+/// no compila el shader: el llamador usa el fallback que corresponda.
+pub fn build_postprocess_material(high: bool) -> Option<Material> {
     use macroquad::miniquad::{
         BlendFactor, BlendState, BlendValue, Equation, UniformDesc, UniformType,
     };
@@ -411,18 +628,23 @@ pub fn build_postprocess_material() -> Option<Material> {
             .collect(),
         ..Default::default()
     };
+    let (fragment, label) = if high {
+        (POSTPROCESS_HIGH_FRAGMENT_SHADER, "Alto")
+    } else {
+        (POSTPROCESS_FRAGMENT_SHADER, "Mejorado")
+    };
     match load_material(
         ShaderSource::Glsl {
             vertex: POSTPROCESS_VERTEX_SHADER,
-            fragment: POSTPROCESS_FRAGMENT_SHADER,
+            fragment,
         },
         params,
     ) {
         Ok(m) => Some(m),
         Err(e) => {
             eprintln!(
-                "[gpu] postproceso no disponible ({}); se usa el render clásico",
-                e
+                "[gpu] postproceso {} no disponible ({}); se usa el fallback clásico",
+                label, e
             );
             None
         }
@@ -733,12 +955,19 @@ pub struct Boot {
     /// renderiza el mundo 3D (50/75/100 %) y se escala a la ventana.
     /// 100 = directo (sin render target, como siempre). NO se persiste.
     pub render_scale_pct: u32,
-    /// Fase 1 shaders opcionales: preset de calidad gráfica seleccionable
-    /// en Opciones (Clásico por defecto o Mejorado). NO se persiste.
+    /// Shaders opcionales: preset de calidad gráfica seleccionable en
+    /// Opciones (Clásico por defecto, Mejorado o Alto) o vía `MC_GRAPHICS`.
+    /// NO se persiste.
     pub graphics_quality: GraphicsQuality,
+    /// Última vida vista por el render para disparar el destello de daño
+    /// del postproceso (transitorio de sesión). NO se persiste.
+    pub last_health: i32,
+    /// Intensidad 0..1 del destello rojo de daño reciente; decae en render.
+    /// Transitorio de sesión. NO se persiste.
+    pub hurt_flash: f32,
     /// Render target con profundidad reutilizado cuando `render_scale_pct
-    /// < 100` o cuando el preset Mejorado necesita postproceso (se recrea
-    /// solo si cambia el tamaño). NO se persiste.
+    /// < 100` o cuando Mejorado/Alto necesitan postproceso (se recrea solo
+    /// si cambia el tamaño). NO se persiste.
     pub world_rt: Option<RenderTarget>,
     /// Ruta del archivo de guardado del mundo (mundo clásico o mundo con
     /// nombre dentro de `mundos/`).
@@ -840,10 +1069,13 @@ pub struct Boot {
     /// píxeles estaba más cerca (0.3..1.09) → la mitad del arma
     /// desaparecía tras el brazo. Carga perezosa en render. NO se persiste.
     pub hand_item_material: Option<Material>,
-    /// Fase 1 shaders opcionales: material 2D de postproceso del preset
-    /// Mejorado (gradación + viñeta + agua). Carga perezosa en render;
-    /// `None` si el driver no compila el shader (fallback clásico).
+    /// Shaders opcionales: material 2D de postproceso del preset Mejorado
+    /// (Fases 1 + 2). Carga perezosa en render; `None` si el driver no
+    /// compila el shader (fallback clásico).
     pub postprocess_material: Option<Material>,
+    /// Shaders opcionales: material 2D de postproceso del preset Alto
+    /// (Fases 1 + 2 + 3). Si no compila se usa el de Mejorado o Clásico.
+    pub postprocess_high_material: Option<Material>,
 }
 
 impl Boot {
@@ -1065,7 +1297,12 @@ impl Boot {
             fov_deg: 70.0,
             fps_limit: TARGET_FPS as u32,
             render_scale_pct: 100,
-            graphics_quality: GraphicsQuality::Classic,
+            graphics_quality: std::env::var("MC_GRAPHICS")
+                .ok()
+                .and_then(|s| GraphicsQuality::from_token(&s))
+                .unwrap_or(GraphicsQuality::Classic),
+            last_health: MAX_HEALTH,
+            hurt_flash: 0.0,
             world_rt: None,
             save_path: save::SAVE_PATH.to_string(),
             world_name: "Mundo principal".to_string(),
@@ -1095,6 +1332,7 @@ impl Boot {
             cutout_material: None,
             hand_item_material: None,
             postprocess_material: None,
+            postprocess_high_material: None,
             world_gpu,
             materials_init: false,
         }
@@ -1128,10 +1366,30 @@ impl Boot {
             self.materials_init = true;
             self.cutout_material = build_cutout_material();
             self.hand_item_material = build_hand_item_material();
-            self.postprocess_material = build_postprocess_material();
+            self.postprocess_material = build_postprocess_material(false);
+            self.postprocess_high_material = build_postprocess_material(true);
         }
-        let enhanced = self.graphics_quality == GraphicsQuality::Enhanced;
-        let postprocess_active = enhanced && self.postprocess_material.is_some();
+        let quality = self.graphics_quality;
+        let enhanced = quality != GraphicsQuality::Classic;
+        let postprocess_active = match quality {
+            GraphicsQuality::Classic => false,
+            GraphicsQuality::Enhanced => self.postprocess_material.is_some(),
+            GraphicsQuality::High => {
+                self.postprocess_high_material.is_some() || self.postprocess_material.is_some()
+            }
+        };
+        // Fase 2: destello de daño reciente (decae con tiempo real).
+        let frame_dt_vis = get_frame_time().clamp(0.0, 0.05);
+        if self.player.health < self.last_health {
+            self.hurt_flash = 1.0;
+        }
+        self.last_health = self.player.health;
+        self.hurt_flash = (self.hurt_flash - frame_dt_vis * 2.4).max(0.0);
+        let screen_fx = crate::graphics::screen_fx_uniform(
+            self.hurt_flash,
+            self.player.burning > 0.0,
+            self.player.health,
+        );
         // Mejora 5: streaming de chunks — actualizar la ventana activa
         // alrededor del jugador antes de remallar/dibujar.
         self.sync_chunk_stream();
@@ -1213,17 +1471,14 @@ impl Boot {
         };
         let sky_col = Color::new(sr, sg, sb, 1.0);
         let underwater = self.player.eye_in_water(&self.world);
-        let visuals = if enhanced {
-            crate::graphics::VisualAtmosphere::enhanced(
-                self.dim,
-                self.time.tick,
-                weather_fx.precip,
-                weather_fx.storm,
-                underwater,
-            )
-        } else {
-            crate::graphics::VisualAtmosphere::classic()
-        };
+        let visuals = crate::graphics::VisualAtmosphere::for_quality(
+            quality,
+            self.dim,
+            self.time.tick,
+            weather_fx.precip,
+            weather_fx.storm,
+            underwater,
+        );
         let fog = if enhanced {
             world_gpu::FogSettings {
                 color: visuals.fog_color,
@@ -1521,7 +1776,37 @@ impl Boot {
         // Escala de render: volcar el mundo 3D del render target a la
         // ventana; el HUD/menús se dibujan después a resolución nativa.
         if let Some(rt) = &self.world_rt {
-            let draw_rt = || {
+            let active_mat = if postprocess_active {
+                match quality {
+                    GraphicsQuality::Classic => None,
+                    GraphicsQuality::Enhanced => self.postprocess_material.as_ref(),
+                    GraphicsQuality::High => self
+                        .postprocess_high_material
+                        .as_ref()
+                        .or(self.postprocess_material.as_ref()),
+                }
+            } else {
+                None
+            };
+            if let Some(mat) = active_mat {
+                let texel = [
+                    1.0 / rt.texture.width().max(1.0),
+                    1.0 / rt.texture.height().max(1.0),
+                ];
+                let u = visuals.postprocess_uniforms(
+                    self.frame as f32 / 60.0,
+                    texel,
+                    screen_fx,
+                );
+                mat.set_uniform("GradeTint", u.grade_tint);
+                mat.set_uniform("GradeAdjust", u.grade_adjust);
+                mat.set_uniform("WaterColor", u.water_color);
+                mat.set_uniform("FxParams", u.fx_params);
+                mat.set_uniform("BloomParams", u.bloom_params);
+                mat.set_uniform("DetailParams", u.detail_params);
+                mat.set_uniform("ScreenFx", u.screen_fx);
+                mat.set_uniform("TexelSize", u.texel_size);
+                gl_use_material(mat);
                 draw_texture_ex(
                     &rt.texture,
                     0.0,
@@ -1533,22 +1818,19 @@ impl Boot {
                         ..Default::default()
                     },
                 );
-            };
-            if postprocess_active {
-                if let Some(mat) = &self.postprocess_material {
-                    let u = visuals.postprocess_uniforms(self.frame as f32 / 60.0);
-                    mat.set_uniform("GradeTint", u.grade_tint);
-                    mat.set_uniform("GradeAdjust", u.grade_adjust);
-                    mat.set_uniform("WaterColor", u.water_color);
-                    mat.set_uniform("FxParams", u.fx_params);
-                    gl_use_material(mat);
-                    draw_rt();
-                    gl_use_default_material();
-                } else {
-                    draw_rt();
-                }
+                gl_use_default_material();
             } else {
-                draw_rt();
+                draw_texture_ex(
+                    &rt.texture,
+                    0.0,
+                    0.0,
+                    WHITE,
+                    DrawTextureParams {
+                        dest_size: Some(vec2(screen_width(), screen_height())),
+                        flip_y: true,
+                        ..Default::default()
+                    },
+                );
             }
         }
         // Fase 11: overlays de inmersión — bajo el agua, velo azul
@@ -1566,7 +1848,7 @@ impl Boot {
                 Color::new(0.04, 0.13, 0.42, 0.35),
             );
         }
-        if self.player.burning > 0.0 {
+        if self.player.burning > 0.0 && !postprocess_active {
             draw_rectangle(
                 0.0,
                 0.0,
@@ -10882,11 +11164,12 @@ mod tests {
         // textures.rs). Por eso el umbral 0.5 es correcto.
     }
 
-    /// Fase 1 shaders opcionales: el postproceso Mejorado declara los cuatro
-    /// uniforms `vec4` (tinte, ajustes, agua y parámetros de tiempo), el
-    /// sampler del render target y aplica grading/viñeta/agua en GLSL 100.
+    /// Fases 1–3 shaders opcionales: ambos postprocesos declaran los ocho
+    /// uniforms `vec4` y el sampler del render target; Mejorado aplica
+    /// bloom/FXAA/agua/daño y Alto añade bloom de doble anillo, nitidez,
+    /// mapeo tonal, grano y distorsión térmica.
     #[test]
-    fn postprocess_shader_contract_declares_uniforms_and_effects() {
+    fn postprocess_shaders_declare_uniforms_and_phase2_phase3_effects() {
         for needle in [
             "attribute vec3 position;",
             "attribute vec2 texcoord;",
@@ -10901,27 +11184,57 @@ mod tests {
                 needle
             );
         }
-        let frag = POSTPROCESS_FRAGMENT_SHADER;
-        assert!(frag.contains("#version 100"));
-        assert!(frag.contains("uniform sampler2D Texture;"));
-        for uniform in POSTPROCESS_UNIFORMS {
-            assert!(
-                frag.contains(&format!("uniform vec4 {};", uniform)),
-                "falta uniform {} en el shader de postproceso",
-                uniform
-            );
-        }
         assert_eq!(
             POSTPROCESS_UNIFORMS,
-            ["GradeTint", "GradeAdjust", "WaterColor", "FxParams"]
+            [
+                "GradeTint",
+                "GradeAdjust",
+                "WaterColor",
+                "FxParams",
+                "BloomParams",
+                "DetailParams",
+                "ScreenFx",
+                "TexelSize"
+            ]
         );
-        assert!(frag.contains("texture2D(Texture"));
-        assert!(frag.contains("GradeTint.rgb"));
-        assert!(frag.contains("GradeAdjust.x"), "saturación");
-        assert!(frag.contains("GradeAdjust.w"), "viñeta");
-        assert!(frag.contains("WaterColor.rgb"), "velo subacuático");
-        assert!(frag.contains("FxParams.y"), "ondulación subacuática");
-        assert!(frag.contains("gl_FragColor = vec4(clamp(c.rgb, 0.0, 1.0), 1.0);"));
+        for frag in [POSTPROCESS_FRAGMENT_SHADER, POSTPROCESS_HIGH_FRAGMENT_SHADER] {
+            assert!(frag.contains("#version 100"));
+            assert!(frag.contains("uniform sampler2D Texture;"));
+            for uniform in POSTPROCESS_UNIFORMS {
+                assert!(
+                    frag.contains(&format!("uniform vec4 {};", uniform)),
+                    "falta uniform {} en shader de postproceso",
+                    uniform
+                );
+            }
+            assert!(frag.contains("texture2D(Texture"));
+            assert!(frag.contains("GradeTint.rgb"));
+            assert!(frag.contains("GradeAdjust.x"), "saturación");
+            assert!(frag.contains("GradeAdjust.w"), "viñeta");
+            assert!(frag.contains("WaterColor.rgb"), "velo subacuático");
+            assert!(frag.contains("FxParams.y"), "ondulación subacuática");
+            assert!(frag.contains("BloomParams.w > 0.0"), "FXAA");
+            assert!(frag.contains("BloomParams.y > 0.0"), "bloom");
+            assert!(frag.contains("ScreenFx.x"), "destello de daño");
+            assert!(frag.contains("ScreenFx.y"), "ardiendo");
+            assert!(frag.contains("ScreenFx.z"), "salud baja");
+            assert!(frag.contains("clamp(c, 0.0, 1.0)"));
+        }
+        // Mejorado (Fase 2): bloom de un anillo = 8 muestras + FXAA + daño.
+        let enhanced = POSTPROCESS_FRAGMENT_SHADER;
+        assert_eq!(enhanced.matches("brightAt(p").count(), 8);
+        assert!(enhanced.contains("bloom / 8.0"));
+        assert!(enhanced.contains("lMax - lMin > max(0.0312, lMax * 0.125)"));
+        // Alto (Fase 3): doble anillo = 16 muestras, nitidez, ACES y grano.
+        let high = POSTPROCESS_HIGH_FRAGMENT_SHADER;
+        assert_eq!(high.matches("brightAt(p").count(), 16);
+        assert!(high.contains("(b1 / 8.0) * 0.62 + (b2 / 8.0) * 0.38"));
+        assert!(high.contains("DetailParams.x"), "nitidez unsharp");
+        assert!(high.contains("DetailParams.y"), "tone mapping");
+        assert!(high.contains("DetailParams.z"), "grano de película");
+        assert!(high.contains("toneMap(c * 1.02)"));
+        assert!(high.contains("sin(uv.y * 70.0"), "distorsión térmica");
+        assert!(high.contains("43758.5453"), "grano determinista");
     }
 
     /// Armas/ítems en la mano: el sprite es grande (no «enano»), está en

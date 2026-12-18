@@ -1593,15 +1593,19 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         b.screen == Screen::Options
     );
     shot(b, "test_8_opciones.png").await;
-    // Fase 1 shaders opcionales: el botón «Gráficos» existe y alterna
-    // Clásico ↔ Mejorado de forma reversible.
+    // Shaders opcionales: el botón «Gráficos» existe y cicla reversiblemente
+    // Clásico → Mejorado → Alto → Clásico.
     let gfx0 = b.graphics_quality;
     menu::apply_action(b, MenuAction::GraphicsCycle, &mut quit_flag);
-    let gfx_toggled = b.graphics_quality != gfx0;
+    let gfx_enhanced = b.graphics_quality;
+    menu::apply_action(b, MenuAction::GraphicsCycle, &mut quit_flag);
+    let gfx_high = b.graphics_quality;
     menu::apply_action(b, MenuAction::GraphicsCycle, &mut quit_flag);
     check!(
-        "Opciones: botón Gráficos alterna Clásico/Mejorado (GLSL opcional)",
-        gfx_toggled
+        "Opciones: botón Gráficos cicla Clásico → Mejorado → Alto → Clásico",
+        gfx0 == crate::graphics::GraphicsQuality::Classic
+            && gfx_enhanced == crate::graphics::GraphicsQuality::Enhanced
+            && gfx_high == crate::graphics::GraphicsQuality::High
             && b.graphics_quality == gfx0
             && menu::buttons_for(Screen::Options, false)
                 .iter()
@@ -1627,22 +1631,97 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     );
     menu::apply_action(b, MenuAction::Resume, &mut quit_flag);
 
-    // Fase 1 shaders opcionales: con «Mejorado» se usa el render target y el
-    // postproceso 2D (incluso a escala 100 %); al volver a «Clásico» se
-    // libera y se renderiza directo como antes. Captura de verificación.
+    // Fases 1–3 shaders opcionales: se renderiza la MISMA vista en Clásico,
+    // Mejorado y Alto (sin avanzar next_frame entre medias) para comprobar
+    // por píxeles que cada nivel aplica efectos realmente distintos, además
+    // de que Mejorado/Alto usan su material correcto y Clásico vuelve al
+    // camino directo. Después se prueba el efecto de daño/fuego.
+    let count_diff_pixels = |a: &macroquad::texture::Image,
+                             c: &macroquad::texture::Image|
+     -> usize {
+        if a.width != c.width || a.height != c.height || a.bytes.len() != c.bytes.len() {
+            return usize::MAX;
+        }
+        a.bytes
+            .chunks_exact(4)
+            .zip(c.bytes.chunks_exact(4))
+            .filter(|(pa, pb)| {
+                (pa[0] as i32 - pb[0] as i32).abs()
+                    + (pa[1] as i32 - pb[1] as i32).abs()
+                    + (pa[2] as i32 - pb[2] as i32).abs()
+                    > 12
+            })
+            .count()
+    };
     b.render_scale_pct = 100;
+    b.player.burning = 0.0;
+    b.hurt_flash = 0.0;
+    b.graphics_quality = crate::graphics::GraphicsQuality::Classic;
+    b.render();
+    let img_classic = get_screen_data();
+    img_classic.export_png("test_45_graficos_clasico.png");
+    let classic_direct = b.world_rt.is_none();
+
     b.graphics_quality = crate::graphics::GraphicsQuality::Enhanced;
     b.render();
-    let enhanced_ok = b.graphics_quality == crate::graphics::GraphicsQuality::Enhanced
-        && b.postprocess_material.is_some()
-        && b.world_rt.is_some();
-    shot(b, "test_45_graficos_mejorado.png").await;
+    let img_enhanced = get_screen_data();
+    img_enhanced.export_png("test_45_graficos_mejorado.png");
+    let enhanced_rt = b.postprocess_material.is_some() && b.world_rt.is_some();
+    let diff_classic_enh = count_diff_pixels(&img_classic, &img_enhanced);
+    check!(
+        "Fase 1+2: Mejorado usa render target/postproceso y cambia la imagen respecto a Clásico",
+        classic_direct && enhanced_rt && diff_classic_enh > 5_000
+    );
+
+    b.graphics_quality = crate::graphics::GraphicsQuality::High;
+    b.render();
+    let img_high = get_screen_data();
+    img_high.export_png("test_46_graficos_alto.png");
+    let high_rt = b.postprocess_high_material.is_some() && b.world_rt.is_some();
+    let diff_enh_high = count_diff_pixels(&img_enhanced, &img_high);
+    check!(
+        "Fase 3: Alto usa su material (doble bloom/tono/nitidez) y cambia la imagen respecto a Mejorado",
+        high_rt && diff_enh_high > 3_000
+    );
+
+    // Fase 2: daño/fuego en pantalla (viñeta roja/naranja) en Mejorado.
+    b.graphics_quality = crate::graphics::GraphicsQuality::Enhanced;
+    b.hurt_flash = 1.0;
+    b.player.burning = 1.0;
+    b.render();
+    let img_fx = get_screen_data();
+    img_fx.export_png("test_47_graficos_danio_fuego.png");
+    let mut fx_warm_pixels = 0usize;
+    for (pa, pb) in img_enhanced
+        .bytes
+        .chunks_exact(4)
+        .zip(img_fx.bytes.chunks_exact(4))
+    {
+        if (pa[0] as i32 - pb[0] as i32).abs()
+            + (pa[1] as i32 - pb[1] as i32).abs()
+            + (pa[2] as i32 - pb[2] as i32).abs()
+            > 12
+            && pb[0] as i32 > pb[2] as i32 + 15
+        {
+            fx_warm_pixels += 1;
+        }
+    }
+    check!(
+        "Fase 2: daño/fuego pintan viñeta cálida en pantalla (píxeles rojos/naranjas nuevos)",
+        fx_warm_pixels > 5_000
+    );
+
+    // Limpieza y vuelta a Clásico: se libera el render target.
+    b.player.burning = 0.0;
+    b.hurt_flash = 0.0;
+    b.last_health = b.player.health;
     b.graphics_quality = crate::graphics::GraphicsQuality::Classic;
     b.render();
     check!(
-        "Fase 1: modo Mejorado renderiza con postproceso y Clásico vuelve a directo",
-        enhanced_ok && b.world_rt.is_none()
+        "Clásico vuelve al render directo sin render target tras Mejorado/Alto",
+        b.world_rt.is_none()
     );
+    next_frame().await;
 
     // 11) Persistencia del mundo (Fase 2 + Fase 4): guardar, modificar,
     // cargar, restaurar (mundo, jugador, inventario y drops).

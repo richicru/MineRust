@@ -77,10 +77,17 @@ incluye ningún recurso de Mojang/Microsoft.
   - **herramientas y armas en la mano con modelo 3D** procedural, antorchas como
     palo con llama, puertas como panel fino (cerradas y abiertas) y mobs 3D;
   - opciones de **límite de FPS** (30/60/120/Ilimitado), **escala de render**
-    (50/75/100 %) y **calidad gráfica opcional** (`Gráficos: Clásico/Mejorado`:
-    niebla atmosférica por dimensión/hora/clima, gradación de color suave,
-    viñeta y agua con ondulación/niebla subacuática en GLSL 100; Clásico es el
-    render original y Mejorado cae con elegancia si el driver no compila),
+    (50/75/100 %) y **calidad gráfica opcional** (`Gráficos: Clásico` por
+    defecto, `Mejorado` y `Alto`, también `MC_GRAPHICS=classic|enhanced|high`):
+    - **Mejorado**: niebla atmosférica por dimensión/hora/clima, gradación de
+      color suave, viñeta, agua con ondulación/niebla subacuática, **bloom
+      suave**, **FXAA** y **viñeta de daño/fuego/salud baja** (GLSL 100).
+    - **Alto**: todo lo anterior con **bloom de doble anillo**, **mapeo tonal
+      fílmico**, **nitidez unsharp**, **grano de película** sutil, mayor
+      ondulación subacuática y **distorsión térmica** al arder.
+    Clásico mantiene el render original y el fallback `draw_mesh`; Mejorado y
+    Alto usan el render target del mundo con postproceso 2D (nunca sobre el HUD)
+    y caen con elegancia si el driver no compila algún shader,
     **F11** pantalla completa y ventana escalable;
   - overlay de datos «dev» con **F3** (FPS/ms, posición, chunk, dimensión, hora,
     luz, apuntado, renderizador y chunks visibles).
@@ -96,9 +103,9 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (18-dic-2026): `cargo test` **707/707**
-> (702 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
-> **890/890** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
+> Estado de pruebas en el último cierre (18-dic-2026): `cargo test` **709/709**
+> (704 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
+> **893/893** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
 > pueden variar al añadir tests.
 
 ## Controles
@@ -140,15 +147,24 @@ incluye ningún recurso de Mojang/Microsoft.
 
 En **Opciones** (menú principal o pausa) se ajustan sensibilidad, FOV, límite de
 FPS (30/60/120/Ilimitado), escala de render (50/75/100 %), **calidad gráfica**
-(`Gráficos: Clásico` por defecto / `Gráficos: Mejorado`) y **dificultad**
+(`Gráficos: Clásico` por defecto → `Mejorado` → `Alto`) y **dificultad**
 (Pacífico → Fácil → Normal → Difícil). La escala se dibuja en un render target
 con profundidad y se escala antes del HUD; al 100 % con Clásico se dibuja
-directo. **Mejorado** aplica niebla en el shader del mundo y un postproceso 2D
-sobre ese render target (tinte de dimensión/hora/clima, gradación suave,
-viñeta y velo/ondulación bajo el agua), nunca sobre el HUD ni los menús; el
-preset Clásico mantiene el camino directo y el fallback `draw_mesh` sin
-cambios. La ventana es escalable y los botones se compactan en alturas
-pequeñas (por ejemplo 1024×600).
+directo. **Mejorado** (Fases 1+2) aplica niebla en el shader del mundo y un
+postproceso 2D sobre ese render target: tinte de dimensión/hora/clima,
+gradación suave, viñeta, velo/ondulación bajo el agua, bloom suave, FXAA y
+viñeta de daño/fuego/salud baja; nunca sobre el HUD ni los menús. **Alto**
+(Fase 3) usa un shader final más costoso: bloom de doble anillo, mapeo tonal
+fílmico, nitidez unsharp, grano de película determinista, mayor ondulación
+subacuática y distorsión térmica al arder. Clásico mantiene el camino directo
+y el fallback `draw_mesh` sin cambios; ambos presets avanzados degradan a
+Mejorado/Clásico si el shader no compila. El coste crece de Clásico a Mejorado
+y de Mejorado a Alto (más muestras por píxel y trabajo de shader; el render
+target adicional ocupa unos pocos MB); para equipos modestos conviene bajar la
+escala de render al 50/75 % o usar Clásico. `MC_GRAPHICS=classic|enhanced|high`
+permite fijar el preset al arrancar para benchmarks/pruebas. La ventana es
+escalable y los botones se compactan en alturas pequeñas (por ejemplo
+1024×600).
 
 Mediciones de referencia en una NVIDIA RTX 5060 Ti (release, `DISPLAY=:0`,
 `MC_BENCH_FRAMES=180` y CPU de un núcleo):
@@ -308,7 +324,7 @@ src/
   world.rs         almacenamiento de chunks, variantes, luz, fluidos
   meshing.rs       mallado por chunk, geometrías especiales (antorcha, puerta…)
   world_gpu.rs     renderizador VBO/IB estáticos + pipeline GLSL 100 con fallback y niebla
-  graphics.rs      preset de calidad (Clásico/Mejorado), atmósfera y postproceso 2D
+  graphics.rs      presets Clásico/Mejorado/Alto, atmósfera y uniformes de postproceso
   textures.rs      atlas procedural (tiles 16×16) e iconos de ítems
   creative.rs      catálogo creativo, categorías, búsqueda y pick block
   biome.rs         biomas deterministas del Overworld
@@ -339,7 +355,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (707 en el último cierre)
+cargo test                 # tests unitarios (709 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 
