@@ -79,6 +79,7 @@ mod mobs;
 /// Minecart/Minecart with Furnace). Lógica pura + gestor de entidades.
 mod minecarts;
 mod nether;
+mod particles;
 mod noise;
 mod player;
 mod potions;
@@ -956,6 +957,9 @@ pub struct Boot {
     pub inventory: Inventory,
     /// Drops-entidad en el mundo (wiki Item (entity)).
     pub drops: DropManager,
+    /// Partículas procedurales (polvo, esquirlas, ascuas; Fase 6).
+    /// Transitorias de sesión: NO se persisten.
+    pub particles: particles::ParticleSystem,
     /// Rejilla de fabricación (Fase 5): 9 celdas fila-mayor. La pantalla
     /// de inventario usa las celdas 0..3 (2x2); la mesa de trabajo, 0..8
     /// (3x3). Al cerrar ambas pantallas el contenido se suelta junto al
@@ -1495,6 +1499,7 @@ impl Boot {
             // vacío (fiel a Java 1.0) y sin drops.
             inventory: Inventory::new(),
             drops: DropManager::new(),
+            particles: particles::ParticleSystem::new(),
             craft_grid: [Slot::EMPTY; 9],
             // Fase 15A: la GUI de la mesa empieza cerrada y sin ítem.
             // `ench_gen_item` vale u16::MAX para que la PRIMERA
@@ -1683,6 +1688,16 @@ impl Boot {
             self.player.burning > 0.0,
             self.player.health,
         );
+        // Partículas procedurales (Fase 6): física barata + ascuas de
+        // antorchas/fuego cercanas; sin texturas ni draw calls extra.
+        let particle_wind = if self.dim == Dim::Overworld {
+            0.30 + if ultra_on { 0.45 } else { 0.0 }
+        } else {
+            0.05
+        };
+        self.particles
+            .tick_ambient(&self.world, self.player.eye_pos(), frame_dt_vis);
+        self.particles.update(frame_dt_vis, particle_wind);
         // Mejora 5: streaming de chunks — actualizar la ventana activa
         // alrededor del jugador antes de remallar/dibujar.
         self.sync_chunk_stream();
@@ -1824,6 +1839,35 @@ impl Boot {
         } else {
             world_gpu::WindSettings::default()
         };
+        // Mejorado+ (coste casi nulo): sombras de nubes procedurales sobre
+        // el terreno y dispersión direccional de la niebla hacia el Sol.
+        let cloud = if enhanced && self.dim == Dim::Overworld {
+            world_gpu::CloudSettings {
+                strength: 1.0,
+                time: self.frame as f32 / 60.0,
+                scale: 0.017,
+                storm: if weather_fx.storm {
+                    1.0
+                } else if weather_fx.precip {
+                    0.55
+                } else {
+                    0.0
+                },
+            }
+        } else {
+            world_gpu::CloudSettings::default()
+        };
+        let atmo = if enhanced && self.dim == Dim::Overworld && !weather_fx.precip {
+            let (sx, sy, sz) = crate::time::sun_dir(self.time.tick);
+            let day = crate::time::day_factor(self.time.tick);
+            let above = ((sy + 0.04) / 0.22).clamp(0.0, 1.0);
+            world_gpu::AtmoSettings {
+                sun_dir: [sx, sy, sz],
+                glow: day * above * 0.42,
+            }
+        } else {
+            world_gpu::AtmoSettings::default()
+        };
         let sky_view = if ultra_on {
             crate::graphics::sky_settings(
                 self.dim,
@@ -1916,6 +1960,8 @@ impl Boot {
             eye,
             fog,
             wind,
+            cloud,
+            atmo,
             sky_view,
             rt_pass.map(|pass| (pass, (sr, sg, sb))),
             &self.chunk_stream.active,
@@ -2070,10 +2116,14 @@ impl Boot {
         // Fase 15A: orbes de experiencia (billboards verdes con pulso).
         self.draw_xp_orbs();
 
+        // Sombras de contacto suaves bajo mobs y jugadores (Fase 6).
+        self.draw_contact_shadows();
         // Mobs y flechas (Fase 10; wiki Mob): modelos de cajas originales.
         self.draw_mobs();
         // Multijugador: jugadores remotos (modelos de cajas simples).
         self.draw_remote_players();
+        // Partículas procedurales (polvo, esquirlas, ascuas).
+        self.draw_particles();
 
         // Fase 14C: haces de curación cristal → dragón (líneas 3D
         // púrpuras; wiki End Crystal: "The healing beam is not
@@ -2754,6 +2804,85 @@ impl Boot {
     /// defecto (ojos, pupilas, boca y pelo), torso del color determinista
     /// del jugador, brazos y piernas articulados que se balancean al
     /// caminar y más al esprintar, todo orientado según yaw/pitch.
+    /// Partículas procedurales en mundo 3D como billboards mirando a la
+    /// cámara (un solo draw call batcheado; depth test normal).
+    fn draw_particles(&self) {
+        if self.particles.is_empty() {
+            return;
+        }
+        let fwd = (self.cam.target - self.cam.position).normalize_or_zero();
+        let right_raw = fwd.cross(vec3(0.0, 1.0, 0.0));
+        let right = if right_raw.length_squared() > 1e-6 {
+            right_raw.normalize()
+        } else {
+            self.player.right()
+        };
+        let up = right.cross(fwd);
+        self.particles.draw(right, up);
+    }
+
+    /// Sombras de contacto suaves (discos negros con alfa radial) bajo
+    /// mobs, jugador local y jugadores remotos. Coste ~0: un mesh pequeño
+    /// batcheado; la altura sobre el suelo y la opacidad se adaptan.
+    fn draw_contact_shadows(&self) {
+        let mut verts: Vec<macroquad::models::Vertex> = Vec::new();
+        let mut idx: Vec<u16> = Vec::new();
+        let mut add = |x: f32, y: f32, z: f32, radius: f32, alpha: f32| {
+            if let Some((top, _)) = crate::particles::surface_below(&self.world, x, y, z, 8) {
+                let h = (y - top).max(0.0);
+                if h >= 8.0 {
+                    return;
+                }
+                let fade = 1.0 - (h / 8.0) * 0.85;
+                push_contact_shadow(
+                    &mut verts,
+                    &mut idx,
+                    x,
+                    top + 0.025,
+                    z,
+                    radius * (0.85 + 0.15 * fade),
+                    alpha * fade,
+                );
+            }
+        };
+        let alpha = self.mobs.interp_alpha();
+        for m in self.mobs.mobs() {
+            if m.health <= 0 {
+                continue;
+            }
+            let (pos, _) = m.pose_at(alpha);
+            let mut scale = if m.baby { 0.5 } else { 1.0 };
+            if m.kind == mobs::MobKind::MagmaCube {
+                scale *= [0.2f32, 0.4, 1.0][m.size as usize];
+            }
+            if m.kind == mobs::MobKind::Slime {
+                scale *= [0.25f32, 0.5, 1.0, 2.0][m.size.min(3) as usize];
+            }
+            let radius = (m.kind.stats().width * 0.55 * scale).clamp(0.20, 2.2);
+            add(pos.x, pos.y, pos.z, radius, 0.34);
+        }
+        if self.screen == menu::Screen::Playing && !self.player.dead {
+            let p = self.player.pos;
+            add(p.x, p.y, p.z, 0.34, 0.30);
+        }
+        if self.net.is_connected() {
+            for rp in self.net.remote_players() {
+                if rp.state.dim != self.dim.as_u8() {
+                    continue;
+                }
+                add(rp.state.x, rp.state.y, rp.state.z, 0.33, 0.30);
+            }
+        }
+        if !verts.is_empty() {
+            let mesh = macroquad::models::Mesh {
+                vertices: verts,
+                indices: idx,
+                texture: None,
+            };
+            draw_mesh(&mesh);
+        }
+    }
+
     fn draw_remote_players(&self) {
         if !self.net.is_connected() {
             return;
@@ -3622,6 +3751,7 @@ pub fn start_new_world_named(
     boot.creative_page = 0;
     boot.craft_grid = [Slot::EMPTY; 9];
     boot.miner.reset();
+    boot.particles.clear();
     boot.slot = 0;
     boot.screen = menu::Screen::Playing;
     boot.menu_sel = 0;
@@ -5339,6 +5469,24 @@ async fn main() {
                 // (función extraída — el autotest la llama igual que
                 // el bucle principal).
                 player_trample_step(&mut boot, was_on_ground);
+                // Fase 6: polvo de pasos/aterrizaje (coste despreciable).
+                if boot.player.riding_cart.is_none() && boot.player.riding_pig.is_none() {
+                    let moved_h = ((boot.player.pos.x - pos_before.x).powi(2)
+                        + (boot.player.pos.z - pos_before.z).powi(2))
+                        .sqrt();
+                    let feet = boot.player.pos;
+                    boot.particles.footstep(
+                        &boot.world,
+                        feet,
+                        moved_h,
+                        sprint,
+                        boot.player.on_ground,
+                        boot.player.flying,
+                    );
+                    if !was_on_ground && boot.player.on_ground && !boot.player.flying {
+                        boot.particles.land_puff(&boot.world, feet);
+                    }
+                }
                 // Fase 18D (ROADMAP 18D §3.3): montado en cerdo el
                 // desgaste por movimiento se OMITE (el jugador no se
                 // mueve por sus propios medios — mismo criterio que
@@ -5636,6 +5784,14 @@ async fn main() {
                                     &mut boot.jukeboxes,
                                     &mut boot.food,
                                 );
+                                boot.particles.block_break_burst(
+                                    vec3(
+                                        h.block.x as f32 + 0.5,
+                                        h.block.y as f32 + 0.5,
+                                        h.block.z as f32 + 0.5,
+                                    ),
+                                    id,
+                                );
                                 boot.audio.play_cue(audio::AudioCue::Break);
                                 boot.miner.reset();
                             }
@@ -5698,6 +5854,14 @@ async fn main() {
                                 &mut boot.brewing,
                                 &mut boot.jukeboxes,
                                 &mut boot.food,
+                            );
+                            boot.particles.block_break_burst(
+                                vec3(
+                                    h.block.x as f32 + 0.5,
+                                    h.block.y as f32 + 0.5,
+                                    h.block.z as f32 + 0.5,
+                                ),
+                                id,
                             );
                             boot.audio.play_cue(audio::AudioCue::Break);
                         }
@@ -10610,6 +10774,45 @@ fn mob_parts(m: &mobs::Mob) -> Vec<(Vec3, Vec3, Color)> {
 /// Dibuja un mob como una malla de cajas rotadas por su yaw (frente local
 /// +Z mapeado a la dirección frontal del motor). `flash` parpadea el
 /// creeper en blanco con la mecha; `burning` tiñe de naranja.
+/// Añade un disco de sombra de contacto (abanico de 12 triángulos, doble
+/// winding) con centro oscuro y borde alfa 0. `cy` es la altura del suelo.
+fn push_contact_shadow(
+    verts: &mut Vec<macroquad::models::Vertex>,
+    indices: &mut Vec<u16>,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.01 || radius <= 0.01 {
+        return;
+    }
+    let base = verts.len() as u16;
+    let center = Color::new(0.01, 0.015, 0.02, alpha);
+    let edge = Color::new(0.01, 0.015, 0.02, 0.0);
+    verts.push(macroquad::models::Vertex::new2(
+        vec3(cx, cy, cz),
+        vec2(0.0, 0.5),
+        center,
+    ));
+    let segs: u16 = 12;
+    for i in 0..segs {
+        let a = std::f32::consts::TAU * i as f32 / segs as f32;
+        verts.push(macroquad::models::Vertex::new2(
+            vec3(cx + a.cos() * radius, cy, cz + a.sin() * radius),
+            vec2(0.0, 0.0),
+            edge,
+        ));
+    }
+    for i in 0..segs {
+        let a = base + 1 + i;
+        let b = base + 1 + ((i + 1) % segs);
+        // Doble winding: visible desde ambos lados aunque haya culling.
+        indices.extend_from_slice(&[base, a, b, base, b, a]);
+    }
+}
+
 fn draw_mob_model(m: &mobs::Mob, flash: bool, pos: Vec3, yaw: f32, hurt_t: f32) {
     let parts = mob_parts(m);
     let mut scale = if m.baby { 0.5 } else { 1.0 };
@@ -11559,6 +11762,27 @@ mod tests {
         // (brillo, > 0.5 → se queda); el resto de tiles con transparencia
         // son binarios 0/255 (ver test de la política de alfa en
         // textures.rs). Por eso el umbral 0.5 es correcto.
+    }
+
+    #[test]
+    fn contact_shadow_disc_is_radial_and_double_sided() {
+        let mut verts = Vec::new();
+        let mut idx = Vec::new();
+        push_contact_shadow(&mut verts, &mut idx, 10.0, 20.0, 30.0, 0.5, 0.32);
+        assert_eq!(verts.len(), 13, "centro + 12 vértices de borde");
+        assert_eq!(idx.len(), 12 * 6, "12 sectores con doble winding");
+        assert!(
+            (verts[0].color[3] as f32 / 255.0 - 0.32).abs() < 0.02,
+            "centro opaco: {}",
+            verts[0].color[3]
+        );
+        assert!(verts[1..].iter().all(|v| v.color[3] == 0), "borde transparente");
+        assert!(verts.iter().all(|v| (v.position.y - 20.0).abs() < 1e-4));
+        // El disco no se emite si el alfa es nulo.
+        let mut v2 = Vec::new();
+        let mut i2 = Vec::new();
+        push_contact_shadow(&mut v2, &mut i2, 0.0, 0.0, 0.0, 1.0, 0.0);
+        assert!(v2.is_empty() && i2.is_empty());
     }
 
     /// Shaders opcionales Fases 1–5: ambos postprocesos declaran los diez

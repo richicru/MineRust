@@ -97,6 +97,84 @@ fn face_color(shade: u8, light: u8) -> Color {
     Color::new(s, s, s, 1.0)
 }
 
+/// Oclusión de esquina para el AO horneado (0 = abierta, 3 = rincón
+/// cerrado): los dos bloques laterales y el diagonal de la capa de aire
+/// frente a la cara. Si ambos laterales están ocupados, el diagonal ya no
+/// importa (siempre 3).
+#[inline]
+pub fn ao_occlusion(side1: bool, side2: bool, corner: bool) -> u8 {
+    if side1 && side2 {
+        3
+    } else {
+        side1 as u8 + side2 as u8 + corner as u8
+    }
+}
+
+/// Factor multiplicativo de color para cada nivel de oclusión AO. Horneado
+/// en el color del vértice al mallar: 0 coste por frame.
+#[inline]
+pub fn ao_factor(occ: u8) -> f32 {
+    match occ {
+        0 => 1.0,
+        1 => 0.86,
+        2 => 0.75,
+        _ => 0.62,
+    }
+}
+
+/// AO de una esquina de la cara `d` del bloque en (gx, gy, gz). Mira los
+/// bloques opacos en la celda de aire delante de la cara y sus dos
+/// tangentes hacia la esquina. `(dx, dy, dz)` son los offsets 0/1 de la
+/// esquina dentro del bloque (como `DIR_CORNERS`).
+#[inline]
+fn vertex_ao(
+    world: &World,
+    gx: i32,
+    gy: i32,
+    gz: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+) -> f32 {
+    let bx = gx + nx;
+    let by = gy + ny;
+    let bz = gz + nz;
+    let sx = if nx == 0 { dx * 2 - 1 } else { 0 };
+    let sy = if ny == 0 { dy * 2 - 1 } else { 0 };
+    let sz = if nz == 0 { dz * 2 - 1 } else { 0 };
+    // Dos ejes tangentes (los no nulos de la dirección hacia la esquina).
+    let mut axes: [(i32, i32, i32); 2] = [(0, 0, 0); 2];
+    let mut k = 0usize;
+    if sx != 0 {
+        axes[k] = (sx, 0, 0);
+        k += 1;
+    }
+    if sy != 0 {
+        axes[k] = (0, sy, 0);
+        k += 1;
+    }
+    if sz != 0 {
+        axes[k] = (0, 0, sz);
+        k += 1;
+    }
+    if k < 2 {
+        return 1.0;
+    }
+    let a = axes[0];
+    let b = axes[1];
+    let side1 = crate::blocks::is_opaque(world.get(bx + a.0, by + a.1, bz + a.2));
+    let side2 = crate::blocks::is_opaque(world.get(bx + b.0, by + b.1, bz + b.2));
+    let corner = crate::blocks::is_opaque(world.get(
+        bx + a.0 + b.0,
+        by + a.1 + b.1,
+        bz + a.2 + b.2,
+    ));
+    ao_factor(ao_occlusion(side1, side2, corner))
+}
+
 /// Peso de viento (0..1) para el vertex shader del preset Ultra: hojas y
 /// plantas se mecen; el resto de bloques queda estático (0). El peso se
 /// guarda en `Vertex.normal.x` (campo que macroquad no usa) y `world_gpu`
@@ -516,7 +594,23 @@ pub fn mesh_chunk(world: &World, chunk_index: usize, atlas: &Texture2D, internal
                         );
                         let u = if fu == 0.0 { u0 } else { u1 };
                         let v = if fv == 0.0 { v0 } else { v1 };
-                        let mut vert = Vertex::new2(pos, vec2(u, v), color);
+                        // AO voxel horneado en el color del vértice (coste 0
+                        // en tiempo de render): esquinas junto a paredes/techos
+                        // se oscurecen de forma suave.
+                        let ao = vertex_ao(
+                            world,
+                            gx,
+                            gy,
+                            gz,
+                            nx,
+                            ny,
+                            nz,
+                            dx as i32,
+                            dy as i32,
+                            dz as i32,
+                        );
+                        let col = Color::new(color.r * ao, color.g * ao, color.b * ao, color.a);
+                        let mut vert = Vertex::new2(pos, vec2(u, v), col);
                         if wind > 0.0 {
                             // Hojas/caña: la cara superior pesa más que la base.
                             vert.normal.x = wind * (0.22 + 0.78 * dy as f32);
@@ -2656,6 +2750,34 @@ mod tests {
                 assert!(fv == 0.0 || fv == 1.0);
             }
         }
+    }
+
+    #[test]
+    fn ao_occlusion_and_vertex_baking_darken_corners() {
+        // Lógica pura: ambos laterales cerrados dominan sobre el diagonal.
+        assert_eq!(ao_occlusion(false, false, false), 0);
+        assert_eq!(ao_occlusion(true, false, false), 1);
+        assert_eq!(ao_occlusion(false, false, true), 1);
+        assert_eq!(ao_occlusion(true, false, true), 2);
+        assert_eq!(ao_occlusion(true, true, false), 3);
+        assert_eq!(ao_factor(0), 1.0);
+        assert!(ao_factor(3) < ao_factor(2) && ao_factor(2) < ao_factor(1));
+        assert!(ao_factor(3) >= 0.5);
+
+        // Muestra real sobre un mundo: la esquina de la cara superior del
+        // bloque (96,60,96) con dos bloques opacos en la capa de aire
+        // (97,61,96) y (96,61,97) queda cerrada; la opuesta queda abierta.
+        let mut w = World::new(crate::world::WORLD_SEED);
+        w.set_raw(96, 60, 96, STONE);
+        w.set_raw(97, 61, 96, STONE);
+        w.set_raw(96, 61, 97, STONE);
+        // Cara +Y (d=2): normal (0,1,0); esquina (dx=1,dy=1,dz=1).
+        let closed = vertex_ao(&w, 96, 60, 96, 0, 1, 0, 1, 1, 1);
+        assert!((closed - ao_factor(3)).abs() < 1e-6, "esquina cerrada: {}", closed);
+        // Esquina opuesta (dx=0,dz=0): vecinos de la capa y=61 al -X/-Z aire.
+        let open = vertex_ao(&w, 96, 60, 96, 0, 1, 0, 0, 1, 0);
+        assert!((open - 1.0).abs() < 1e-6, "esquina abierta: {}", open);
+        assert!(closed < open, "la esquina cerrada debe oscurecer más");
     }
 
     #[test]

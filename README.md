@@ -103,6 +103,14 @@ incluye ningún recurso de Mojang/Microsoft.
       **aberración cromática** radial, **motion blur de cámara** al girar,
       **cáusticas procedurales** bajo el agua y gradación cinematográfica
       suave (sombras frías / luces cálidas).
+    - **Baratos y en todos los presets**: **AO voxel horneada** en el color de
+      vértice al mallar (esquinas oscuras en cuevas, árboles y construcciones;
+      0 coste por frame), **sombras de contacto** suaves bajo mobs/jugadores y
+      **partículas procedurales** (polvo al caminar/aterrizar, esquirlas al
+      romper bloques y ascuas de antorchas/fuego, en un solo draw call).
+    - **Mejorado+**: **sombras de nubes** procedurales sobre el terreno
+      (textura 64×64 repetible, una muestra por píxel) y **dispersión
+      direccional** de la niebla hacia el Sol.
     Clásico mantiene el render original y el fallback `draw_mesh`; Mejorado,
     Alto y Ultra usan el render target del mundo con postproceso 2D (nunca
     sobre el HUD) y caen con elegancia si el driver no compila algún shader
@@ -115,15 +123,15 @@ incluye ningún recurso de Mojang/Microsoft.
   **Jugar** se pide un nombre para el mundo nuevo. En pausa están **Guardar
   mundo**, **Guardar como...** (crea o actualiza un mundo con ese nombre en
   `mundos/`) y **Guardar y salir**. Cada guardado nuevo graba en sus metadatos
-  el **nombre del mundo** y la **versión del juego** (`v0.2.0`) además del
+  el **nombre del mundo** y la **versión del juego** (`v0.3.0`) además del
   formato (`v25`), y la lista muestra ambos datos en cada fila. El guardado
   clásico `mundo.mcworld` y los guardados antiguos siguen cargando (se marcan
   como «sin versión registrada»).
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (19-dic-2026): `cargo test` **716/716**
-> (711 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
+> Estado de pruebas en el último cierre (19-dic-2026): `cargo test` **724/724**
+> (719 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
 > **894/894** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
 > pueden variar al añadir tests.
 
@@ -180,16 +188,21 @@ arder) y un halo solar/lunar con destello anamórfico y halos de lente. **Ultra*
 (Fase 5, totalmente opcional) añade cielo procedural con nubes fbm en
 movimiento y estrellas, viento en la vegetación (atributo `wind` del vértice),
 rayos crepusculares desde el bloom, aberración cromática, motion blur de
-cámara, cáusticas subacuáticas y split-tone. Clásico mantiene el camino directo
-y el fallback `draw_mesh` sin cambios; los presets avanzados degradan a
-Mejorado/Clásico si el shader no compila. El coste crece de Clásico a Mejorado,
-Alto y Ultra (más muestras por píxel, cielo fbm y geometría animada en vertex
-shader; el render target y los buffers de bloom añaden unos pocos MB); para
-equipos modestos conviene bajar la escala de render al 50/75 % o usar Clásico.
+cámara, cáusticas subacuáticas y split-tone. Además, en **todos** los presets
+se hornea **AO voxel** en las mallas (sin coste por frame), se dibujan
+**sombras de contacto** bajo mobs/jugadores y **partículas procedurales**
+(polvo, esquirlas, ascuas); **Mejorado+** suma **sombras de nubes** (textura
+procedural 64×64, 1 muestra por píxel) y **dispersión direccional** de la
+niebla hacia el Sol. Clásico mantiene el camino directo y el fallback
+`draw_mesh` sin cambios; los presets avanzados degradan a Mejorado/Clásico si
+el shader no compila. El coste crece de Clásico a Mejorado, Alto y Ultra (más
+muestras por píxel, cielo fbm y geometría animada en vertex shader; el render
+target y los buffers de bloom añaden unos pocos MB); para equipos modestos
+conviene bajar la escala de render al 50/75 % o usar Clásico.
 `MC_GRAPHICS=classic|enhanced|high|ultra` permite fijar el preset al arrancar
 para benchmarks/pruebas. Efectos de shaders comerciales que exigen mapas de
 sombras, normales, profundidad o trazado de rayos (SSAO/SSR/sombras dinámicas,
-PBR, GI/ray tracing) no se aplican porque el renderer voxel no expone esos
+PBR, GI/ray tracing) no se aplican porque el render voxel no expone esos
 buffers; se han priorizado efectos GLSL 100 compatibles y con degradación
 segura. La ventana es
 escalable y los botones se compactan en alturas pequeñas (por ejemplo
@@ -211,7 +224,7 @@ automáticamente el camino de respaldo y sigue funcionando. En `llvmpipe`
 ## Descargas (sin instalar Rust)
 
 En **[Releases](https://github.com/richicru/MineRust/releases/latest)** están los
-binarios de la versión **v0.2.0**, compilados automáticamente en GitHub Actions
+binarios de la versión **v0.3.0**, compilados automáticamente en GitHub Actions
 para cada sistema (no hace falta instalar Rust, Cargo ni ningún entorno de
 desarrollo):
 
@@ -384,7 +397,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (716 en el último cierre)
+cargo test                 # tests unitarios (724 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 

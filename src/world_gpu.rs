@@ -29,6 +29,10 @@
 //!   pinta un **cielo procedural** (gradiente atmosférico + nubes fbm en
 //!   movimiento) con un pipeline fullscreen propio, sin afectar a los demás
 //!   presets (`WindSettings::default()` y `sky: None` los desactivan).
+//! - Mejorado+ (coste casi nulo): **sombras de nubes** sobre el terreno
+//!   (una muestra de una textura procedural 64×64 con desplazamiento) y
+//!   **dispersión direccional** de la niebla hacia el Sol (unas ALU por
+//!   píxel en el shader del mundo); Clásico las desactiva con parámetros 0.
 
 use macroquad::miniquad::{
     Bindings, BlendFactor, BlendState, BlendValue, BufferId, BufferLayout, BufferSource,
@@ -52,6 +56,8 @@ attribute float wind;
 varying lowp vec2 uv;
 varying lowp vec4 color;
 varying mediump float fog_dist;
+varying mediump vec3 world_pos;
+varying mediump vec3 view_vec;
 
 uniform mat4 Model;
 uniform mat4 Projection;
@@ -78,31 +84,59 @@ void main() {
     color = color0 / 255.0;
     uv = texcoord;
     fog_dist = distance(pos, CameraPos.xyz);
+    world_pos = position;
+    view_vec = position - CameraPos.xyz;
 }"#;
 
 /// Shader de fragmentos: igual que el material «cutout» del mundo
 /// (color de vértice × textura con alpha-test `discard`) más niebla
-/// atmosférica opcional. Con `FogParams.z <= 0` (modo Clásico) el bloque
-/// de niebla se salta y la salida es idéntica al cutout original.
+/// atmosférica, sombras de nubes (1 muestra) y dispersión direccional de
+/// la niebla hacia el Sol. Con `FogParams.z <= 0` y `CloudParams.x <= 0`
+/// (modo Clásico) las ramas se saltan y la salida es idéntica al cutout
+/// original.
 pub const GPU_FRAGMENT_SHADER: &str = r#"#version 100
 precision mediump float;
 varying lowp vec4 color;
 varying lowp vec2 uv;
 varying mediump float fog_dist;
+varying mediump vec3 world_pos;
+varying mediump vec3 view_vec;
 
 uniform sampler2D Texture;
+uniform sampler2D CloudTex;
 uniform vec4 FogColor;
 uniform vec4 FogParams;
+uniform vec4 CloudParams;
+uniform vec4 AtmoParams;
 
 void main() {
     lowp vec4 t = texture2D(Texture, uv);
     if (t.a < 0.5) discard;
     gl_FragColor = color * t;
+    // Sombras de nubes: textura procedural 64x64 en bucle, desplazada con
+    // el tiempo. Una sola lectura de textura por píxel (coste mínimo).
+    if (CloudParams.x > 0.0) {
+        vec2 cuv = world_pos.xz * CloudParams.z
+            + vec2(CloudParams.y * 0.014, CloudParams.y * 0.008);
+        mediump float cloud = texture2D(CloudTex, cuv).r;
+        mediump float shade = 1.0
+            - cloud * (0.20 + 0.14 * CloudParams.w) * CloudParams.x;
+        gl_FragColor.rgb *= shade;
+    }
     if (FogParams.z > 0.0) {
         mediump float range = max(FogParams.y - FogParams.x, 0.001);
         mediump float f = clamp((fog_dist - FogParams.x) / range, 0.0, 1.0);
         f = f * f * (3.0 - 2.0 * f) * FogParams.z;
-        gl_FragColor.rgb = mix(gl_FragColor.rgb, FogColor.rgb, f);
+        vec3 fog_col = FogColor.rgb;
+        // Dispersión direccional (Mejorado+): la bruma se tiñe cálida al
+        // mirar hacia el Sol. Sin coste de pases: solo dot/pow en el píxel.
+        if (AtmoParams.w > 0.001) {
+            mediump vec3 vdir = normalize(view_vec);
+            mediump vec3 sdir = normalize(AtmoParams.xyz + vec3(0.0001, 0.0, 0.0));
+            mediump float toward = max(dot(vdir, sdir), 0.0);
+            fog_col += vec3(1.0, 0.52, 0.24) * pow(toward, 5.0) * AtmoParams.w;
+        }
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, fog_col, f);
     }
 }"#;
 
@@ -134,6 +168,8 @@ struct GpuUniforms {
     fog_color: [f32; 4],
     fog_params: [f32; 4],
     wind_params: [f32; 4],
+    cloud_params: [f32; 4],
+    atmo_params: [f32; 4],
 }
 
 /// Parámetros de niebla para el shader del mundo. El valor por defecto
@@ -165,6 +201,87 @@ pub struct WindSettings {
     pub time: f32,
     /// Intensidad global 0..1 (0 = viento desactivado).
     pub strength: f32,
+}
+
+/// Parámetros de sombras de nubes sobre el terreno (Mejorado+; Clásico 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CloudSettings {
+    /// Fuerza global 0..1 (0 = sin sombras de nubes).
+    pub strength: f32,
+    /// Tiempo de animación en segundos (desplazamiento).
+    pub time: f32,
+    /// Escala de la textura en bloques (1 / bloques por tile).
+    pub scale: f32,
+    /// Factor tormenta/lluvia 0..1 (nubes más densas → más sombra).
+    pub storm: f32,
+}
+
+/// Dispersión direccional de la niebla hacia el Sol (Mejorado+).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AtmoSettings {
+    /// Dirección mundial del Sol (unitaria).
+    pub sun_dir: [f32; 3],
+    /// Intensidad del tinte cálido (0 = desactivado).
+    pub glow: f32,
+}
+
+/// Tamaño de la textura procedural de sombras de nubes (64×64, RGBA8).
+pub const CLOUD_TEX_SIZE: u16 = 64;
+
+/// Hash periódico determinista 2D para el ruido de nubes en bucle.
+fn periodic_hash(ix: i32, iy: i32, period: i32) -> f32 {
+    let x = ix.rem_euclid(period) as u64;
+    let y = iy.rem_euclid(period) as u64;
+    let mut h = x
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ y.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ 0x94D0_49BB_1331_11EB;
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    (h >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Ruido de valor periódico (interpolación smoothstep) en [0,1].
+fn periodic_value_noise(u: f32, v: f32, period: i32) -> f32 {
+    let x = u * period as f32;
+    let y = v * period as f32;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let n00 = periodic_hash(x0, y0, period);
+    let n10 = periodic_hash(x0 + 1, y0, period);
+    let n01 = periodic_hash(x0, y0 + 1, period);
+    let n11 = periodic_hash(x0 + 1, y0 + 1, period);
+    let a = n00 + (n10 - n00) * sx;
+    let b = n01 + (n11 - n01) * sx;
+    a + (b - a) * sy
+}
+
+/// Genera los píxeles RGBA de la textura procedural de sombras de nubes
+/// (64×64, repetible sin costuras). El canal R es la densidad de nube 0..1.
+pub fn cloud_shadow_pixels() -> Vec<u8> {
+    let n = CLOUD_TEX_SIZE as usize;
+    let mut out = Vec::with_capacity(n * n * 4);
+    for py in 0..n {
+        for px in 0..n {
+            let u = px as f32 / n as f32;
+            let v = py as f32 / n as f32;
+            let f = periodic_value_noise(u, v, 6) * 0.52
+                + periodic_value_noise(u, v, 12) * 0.28
+                + periodic_value_noise(u, v, 24) * 0.20;
+            let t = ((f - 0.36) / 0.30).clamp(0.0, 1.0);
+            let d = t * t * (3.0 - 2.0 * t);
+            let b = (d * 255.0).round() as u8;
+            out.extend_from_slice(&[b, b, b, 255]);
+        }
+    }
+    out
 }
 
 /// Parámetros del cielo procedural «Ultra» (Overworld). Se dibuja como
@@ -353,9 +470,11 @@ pub fn shader_meta() -> ShaderMeta {
                 UniformDesc::new("FogColor", UniformType::Float4),
                 UniformDesc::new("FogParams", UniformType::Float4),
                 UniformDesc::new("WindParams", UniformType::Float4),
+                UniformDesc::new("CloudParams", UniformType::Float4),
+                UniformDesc::new("AtmoParams", UniformType::Float4),
             ],
         },
-        images: vec!["Texture".to_string()],
+        images: vec!["Texture".to_string(), "CloudTex".to_string()],
     }
 }
 
@@ -413,6 +532,8 @@ pub struct WorldGpu {
     sky_vb: Option<BufferId>,
     sky_ib: Option<BufferId>,
     sky_tried: bool,
+    /// Textura procedural 64×64 de sombras de nubes (Mejorado+).
+    cloud_tex: Option<Texture2D>,
 }
 
 impl Default for WorldGpu {
@@ -432,6 +553,7 @@ impl WorldGpu {
             sky_vb: None,
             sky_ib: None,
             sky_tried: false,
+            cloud_tex: None,
         }
     }
 
@@ -504,6 +626,21 @@ impl WorldGpu {
         if self.is_disabled() {
             self.failed = true;
             return false;
+        }
+        // Textura procedural de sombras de nubes (se crea una sola vez).
+        if self.cloud_tex.is_none() {
+            let pixels = cloud_shadow_pixels();
+            let tex = Texture2D::from_rgba8(CLOUD_TEX_SIZE, CLOUD_TEX_SIZE, &pixels);
+            tex.set_filter(FilterMode::Linear);
+            {
+                let gl = unsafe { macroquad::window::get_internal_gl() };
+                gl.quad_context.texture_set_wrap(
+                    tex.raw_miniquad_id(),
+                    macroquad::miniquad::TextureWrap::Repeat,
+                    macroquad::miniquad::TextureWrap::Repeat,
+                );
+            }
+            self.cloud_tex = Some(tex);
         }
         // `get_internal_gl` presta el backend de miniquad de macroquad.
         let gl = unsafe { macroquad::window::get_internal_gl() };
@@ -694,6 +831,8 @@ impl WorldGpu {
         camera_pos: Vec3,
         fog: FogSettings,
         wind: WindSettings,
+        cloud: CloudSettings,
+        atmo: AtmoSettings,
         sky: Option<SkySettings>,
         // `Some((pass, color_cielo))` para dibujar a un render target
         // con profundidad (escala de render < 100 %): el pase se abre
@@ -731,6 +870,11 @@ impl WorldGpu {
         self.upload_dirty(ctx, meshes, active);
         let pipeline = self.pipeline?;
         let atlas_tex = atlas.raw_miniquad_id();
+        let cloud_tex = self
+            .cloud_tex
+            .as_ref()
+            .map(|t| t.raw_miniquad_id())
+            .unwrap_or(atlas_tex);
         let uniforms = GpuUniforms {
             projection,
             model: Mat4::IDENTITY,
@@ -738,6 +882,18 @@ impl WorldGpu {
             fog_color: [fog.color[0], fog.color[1], fog.color[2], 1.0],
             fog_params: [fog.start, fog.end, fog.strength, 0.0],
             wind_params: [wind.time, wind.strength.max(0.0), 0.0, 0.0],
+            cloud_params: [
+                cloud.strength.max(0.0),
+                cloud.time,
+                cloud.scale.max(0.0001),
+                cloud.storm.clamp(0.0, 1.0),
+            ],
+            atmo_params: [
+                atmo.sun_dir[0],
+                atmo.sun_dir[1],
+                atmo.sun_dir[2],
+                atmo.glow.max(0.0),
+            ],
         };
         // `Bindings` reutilizado entre mallas (una sola asignación de Vec).
         let mut bindings: Option<Bindings> = None;
@@ -827,7 +983,7 @@ impl WorldGpu {
                 let b = bindings.get_or_insert_with(|| Bindings {
                     vertex_buffers: vec![gm.vb],
                     index_buffer: gm.ib,
-                    images: vec![atlas_tex],
+                    images: vec![atlas_tex, cloud_tex],
                 });
                 b.vertex_buffers[0] = gm.vb;
                 b.index_buffer = gm.ib;
@@ -890,6 +1046,8 @@ mod tests {
             "color = color0 / 255.0;",
             "uv = texcoord;",
             "fog_dist = distance(pos, CameraPos.xyz);",
+            "world_pos = position;",
+            "view_vec = position - CameraPos.xyz;",
         ] {
             assert!(GPU_VERTEX_SHADER.contains(n), "falta en vertex: {}", n);
         }
@@ -901,6 +1059,14 @@ mod tests {
         assert!(f.contains("gl_FragColor = color * t;"));
         assert!(f.contains("uniform vec4 FogColor;"));
         assert!(f.contains("uniform vec4 FogParams;"));
+        assert!(f.contains("uniform sampler2D CloudTex;"));
+        assert!(f.contains("uniform vec4 CloudParams;"));
+        assert!(f.contains("uniform vec4 AtmoParams;"));
+        assert!(f.contains("if (CloudParams.x > 0.0)"), "sombras de nubes opcionales");
+        assert!(f.contains("texture2D(CloudTex, cuv).r"), "1 muestra de sombra de nube");
+        assert!(f.contains("vec2 cuv = world_pos.xz * CloudParams.z"));
+        assert!(f.contains("if (AtmoParams.w > 0.001)"), "dispersión direccional");
+        assert!(f.contains("pow(toward, 5.0)"));
         assert!(
             f.contains("if (FogParams.z > 0.0)"),
             "la niebla debe poder desactivarse en Clásico"
@@ -915,18 +1081,42 @@ mod tests {
                 "CameraPos",
                 "FogColor",
                 "FogParams",
-                "WindParams"
+                "WindParams",
+                "CloudParams",
+                "AtmoParams"
             ]
         );
-        assert_eq!(meta.images, vec!["Texture".to_string()]);
+        assert_eq!(
+            meta.images,
+            vec!["Texture".to_string(), "CloudTex".to_string()]
+        );
         assert_eq!(
             std::mem::size_of::<GpuUniforms>(),
-            2 * 64 + 4 * 16,
-            "dos mat4 + cuatro vec4 en el bloque de uniforms"
+            2 * 64 + 6 * 16,
+            "dos mat4 + seis vec4 en el bloque de uniforms"
         );
         let classic = FogSettings::default();
         assert_eq!(classic.strength, 0.0, "default sin niebla");
         assert_eq!(WindSettings::default().strength, 0.0, "default sin viento");
+        assert_eq!(CloudSettings::default().strength, 0.0, "default sin nubes");
+        assert_eq!(AtmoSettings::default().glow, 0.0, "default sin dispersión");
+    }
+
+    #[test]
+    fn cloud_shadow_texture_is_tileable_and_varied() {
+        let px = cloud_shadow_pixels();
+        assert_eq!(px.len(), (CLOUD_TEX_SIZE as usize).pow(2) * 4);
+        assert!(px.iter().skip(3).step_by(4).all(|&a| a == 255));
+        let vals: Vec<u8> = px.iter().step_by(4).copied().collect();
+        assert!(vals.iter().any(|&v| v < 40), "debe haber zonas despejadas");
+        assert!(vals.iter().any(|&v| v > 180), "debe haber núcleos de nube");
+        let avg = vals.iter().map(|&v| v as f32).sum::<f32>() / vals.len() as f32;
+        assert!(avg > 30.0 && avg < 190.0, "cobertura razonable: {}", avg);
+        let n = CLOUD_TEX_SIZE as usize;
+        let row0: Vec<u8> = vals[..n].to_vec();
+        let row_mid: Vec<u8> = vals[n * 16..n * 17].to_vec();
+        assert!(row0 != row_mid, "el patrón debe variar entre filas");
+        assert_eq!(px, cloud_shadow_pixels(), "determinista");
     }
 
     #[test]
