@@ -1594,18 +1594,21 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     );
     shot(b, "test_8_opciones.png").await;
     // Shaders opcionales: el botón «Gráficos» existe y cicla reversiblemente
-    // Clásico → Mejorado → Alto → Clásico.
+    // Clásico → Mejorado → Alto → Ultra → Clásico.
     let gfx0 = b.graphics_quality;
     menu::apply_action(b, MenuAction::GraphicsCycle, &mut quit_flag);
     let gfx_enhanced = b.graphics_quality;
     menu::apply_action(b, MenuAction::GraphicsCycle, &mut quit_flag);
     let gfx_high = b.graphics_quality;
     menu::apply_action(b, MenuAction::GraphicsCycle, &mut quit_flag);
+    let gfx_ultra = b.graphics_quality;
+    menu::apply_action(b, MenuAction::GraphicsCycle, &mut quit_flag);
     check!(
-        "Opciones: botón Gráficos cicla Clásico → Mejorado → Alto → Clásico",
+        "Opciones: botón Gráficos cicla Clásico → Mejorado → Alto → Ultra → Clásico",
         gfx0 == crate::graphics::GraphicsQuality::Classic
             && gfx_enhanced == crate::graphics::GraphicsQuality::Enhanced
             && gfx_high == crate::graphics::GraphicsQuality::High
+            && gfx_ultra == crate::graphics::GraphicsQuality::Ultra
             && b.graphics_quality == gfx0
             && menu::buttons_for(Screen::Options, false)
                 .iter()
@@ -1685,6 +1688,19 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     check!(
         "Fase 3+4: Alto usa bloom multi-pase, tono/nitidez/halos solares y cambia la imagen respecto a Mejorado",
         high_rt && diff_enh_high > 3_000
+    );
+
+    b.graphics_quality = crate::graphics::GraphicsQuality::Ultra;
+    b.render();
+    let img_ultra = get_screen_data();
+    img_ultra.export_png("test_48_graficos_ultra.png");
+    let ultra_rt = b.postprocess_high_material.is_some()
+        && b.world_rt.is_some()
+        && b.bloom_rt.is_some();
+    let diff_high_ultra = count_diff_pixels(&img_high, &img_ultra);
+    check!(
+        "Fase 5: Ultra usa cielo procedural/viento/post cinemático y cambia la imagen respecto a Alto",
+        ultra_rt && diff_high_ultra > 3_000
     );
 
     // Fase 2: daño/fuego en pantalla (viñeta roja/naranja) en Mejorado.

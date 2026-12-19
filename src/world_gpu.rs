@@ -7,9 +7,9 @@
 //! abierto).
 //!
 //! Solución: este módulo sube cada malla de chunk UNA vez a buffers estáticos
-//! de miniquad (VBO/IB inmutables, vértice compacto de 24 B:
-//! posición f32×3 + UV f32×2 + color RGBA8, sin el `normal` que ningún shader
-//! usa) y las dibuja con un pipeline propio (GLSL `#version 100` compatible
+//! de miniquad (VBO/IB inmutables, vértice compacto de 28 B:
+//! posición f32×3 + UV f32×2 + color RGBA8 + peso de viento f32, sin el resto
+//! del `normal` que ningún shader usa) y las dibuja con un pipeline propio (GLSL `#version 100` compatible
 //! con OpenGL 2.1+/GLES2/Windows/Linux, alpha-test `discard` igual que el
 //! material «cutout», blend alfa y depth test/write como macroquad). Solo se
 //! re-suben los chunks marcados sucios (edición de bloques, relight, carga,
@@ -24,6 +24,11 @@
 //! - La proyección es exactamente `Camera3D::matrix()` (la misma que usa
 //!   macroquad para el pase 3D) y el orden de dibujo es el de los chunks/mallas
 //!   de siempre, para que la imagen sea idéntica al camino anterior.
+//! - Opcional Ultra: el vertex shader aplica **viento** a las hojas/plantas
+//!   usando el atributo `wind` (0 = sin movimiento); y antes de los chunks se
+//!   pinta un **cielo procedural** (gradiente atmosférico + nubes fbm en
+//!   movimiento) con un pipeline fullscreen propio, sin afectar a los demás
+//!   presets (`WindSettings::default()` y `sky: None` los desactivan).
 
 use macroquad::miniquad::{
     Bindings, BlendFactor, BlendState, BlendValue, BufferId, BufferLayout, BufferSource,
@@ -42,6 +47,8 @@ attribute vec3 position;
 attribute vec2 texcoord;
 attribute vec4 color0;
 
+attribute float wind;
+
 varying lowp vec2 uv;
 varying lowp vec4 color;
 varying mediump float fog_dist;
@@ -49,12 +56,28 @@ varying mediump float fog_dist;
 uniform mat4 Model;
 uniform mat4 Projection;
 uniform vec4 CameraPos;
+uniform vec4 WindParams;
 
 void main() {
-    gl_Position = Projection * Model * vec4(position, 1);
+    vec3 pos = position;
+    // Ultra (WindParams.y > 0): las hojas/plantas se mecen con dos senos
+    // desfasados por su posición en el mundo; `wind` ancla la base (0) y
+    // pesa más en la parte alta (1). En Clásico/Mejorado/Alto strength=0
+    // y la rama se salta: salida idéntica al shader anterior.
+    if (WindParams.y > 0.0 && wind > 0.0) {
+        float t = WindParams.x;
+        float phase = t * 1.8 + position.x * 0.62 + position.z * 0.54 + position.y * 0.31;
+        float sway = sin(phase) + 0.36 * sin(phase * 2.17 + position.x * 1.3);
+        float gust = 0.72 + 0.28 * sin(t * 0.43 + position.x * 0.11 + position.z * 0.17);
+        float amp = wind * WindParams.y * 0.17 * gust;
+        pos.x += sway * amp;
+        pos.z += cos(phase * 0.83 + position.z * 0.7) * amp * 0.62;
+        pos.y -= abs(sway) * wind * WindParams.y * 0.012;
+    }
+    gl_Position = Projection * Model * vec4(pos, 1);
     color = color0 / 255.0;
     uv = texcoord;
-    fog_dist = distance(position, CameraPos.xyz);
+    fog_dist = distance(pos, CameraPos.xyz);
 }"#;
 
 /// Shader de fragmentos: igual que el material «cutout» del mundo
@@ -83,8 +106,9 @@ void main() {
     }
 }"#;
 
-/// Vértice compacto para el VBO estático: 24 B frente a los 40 B de
-/// `macroquad::models::Vertex` (que incluye un `Vec4 normal` sin usar).
+/// Vértice compacto para el VBO estático: 28 B frente a los 40 B de
+/// `macroquad::models::Vertex` (que incluye un `Vec4 normal`; aquí solo
+/// empaquetamos su componente x como `wind` para el viento Ultra).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuVertex {
@@ -92,6 +116,9 @@ pub struct GpuVertex {
     pub uv: [f32; 2],
     /// RGBA8 tal cual lo guarda macroquad (`Vertex::color`).
     pub color: [u8; 4],
+    /// Peso de viento 0..1 (empaquetado desde `Vertex.normal.x`): 0 en
+    /// bloques estáticos, >0 en hojas/plantas (base 0 → punta 1).
+    pub wind: f32,
 }
 
 /// Tamaño en bytes del vértice compacto (test unitario).
@@ -106,6 +133,7 @@ struct GpuUniforms {
     camera_pos: [f32; 4],
     fog_color: [f32; 4],
     fog_params: [f32; 4],
+    wind_params: [f32; 4],
 }
 
 /// Parámetros de niebla para el shader del mundo. El valor por defecto
@@ -129,6 +157,191 @@ impl Default for FogSettings {
     }
 }
 
+/// Parámetros de viento para el vertex shader del mundo (Ultra). Por
+/// defecto `strength = 0`: no se mueve nada (Clásico/Mejorado/Alto).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindSettings {
+    /// Tiempo de animación en segundos.
+    pub time: f32,
+    /// Intensidad global 0..1 (0 = viento desactivado).
+    pub strength: f32,
+}
+
+/// Parámetros del cielo procedural «Ultra» (Overworld). Se dibuja como
+/// fondo fullscreen dentro del mismo render target del mundo, antes de los
+/// chunks y sin escribir profundidad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkySettings {
+    /// Color base del cielo (ya oscurecido por clima/hora).
+    pub sky_color: [f32; 3],
+    /// Factor día 0..1.
+    pub day: f32,
+    /// Factor noche 0..1.
+    pub night: f32,
+    /// Cobertura de nubes 0..1.
+    pub cloud_cover: f32,
+    /// Factor tormenta/lluvia 0..1 para oscurecer nubes.
+    pub storm: f32,
+    /// Tiempo de animación de nubes (segundos).
+    pub time: f32,
+    /// Dirección unitaria del Sol y su intensidad visual (0 con lluvia).
+    pub sun_dir: [f32; 3],
+    pub sun_intensity: f32,
+    /// Dirección unitaria de la Luna y su intensidad visual.
+    pub moon_dir: [f32; 3],
+    pub moon_intensity: f32,
+    /// Base ortonormal de cámara (derecha, arriba, adelante) y tangentes
+    /// del FOV para reconstruir la dirección del rayo por píxel.
+    pub cam_right: [f32; 3],
+    pub cam_up: [f32; 3],
+    pub cam_forward: [f32; 3],
+    pub tan_x: f32,
+    pub tan_y: f32,
+}
+
+/// Shader de vértices del cielo procedural: quad fullscreen en clip space.
+pub const SKY_VERTEX_SHADER: &str = r#"#version 100
+attribute vec2 position;
+varying mediump vec2 uv;
+
+void main() {
+    uv = position * 0.5 + 0.5;
+    gl_Position = vec4(position, 0.0, 1.0);
+}"#;
+
+/// Shader de fragmentos del cielo procedural Ultra (GLSL 100): gradiente
+/// cenital/horizonte, resplandor solar/lunar, estrellas parpadeantes de
+/// noche y nubes fbm con perspectiva (3 octavas + detalle) desplazándose
+/// con el tiempo. Respeta día/noche, lluvia y tormenta.
+pub const SKY_FRAGMENT_SHADER: &str = r#"#version 100
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying mediump vec2 uv;
+
+uniform vec4 SkyColor;
+uniform vec4 SkyClouds;
+uniform vec4 SunDir;
+uniform vec4 MoonDir;
+uniform vec4 CamRight;
+uniform vec4 CamUp;
+uniform vec4 CamForward;
+
+float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float noise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+    float s = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; i++) {
+        s += noise2(p) * a;
+        p = p * 2.03 + vec2(17.1, 9.2);
+        a *= 0.5;
+    }
+    return s;
+}
+
+void main() {
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec3 dir = normalize(
+        CamForward.xyz
+        + CamRight.xyz * (ndc.x * CamRight.w)
+        + CamUp.xyz * (ndc.y * CamUp.w));
+
+    float day = clamp(SkyColor.a, 0.0, 1.0);
+    vec3 base = max(SkyColor.rgb, vec3(0.0));
+    // Gradiente: horizonte claro → cenit más profundo. De noche se eleva
+    // un poco el azul para que el cielo no quede negro plano.
+    float night_t = clamp(SkyClouds.w, 0.0, 1.0);
+    vec3 night_lift = vec3(0.010, 0.020, 0.055) * night_t;
+    vec3 zenith = base * mix(vec3(0.34, 0.46, 0.80), vec3(0.46, 0.64, 0.98), day)
+        + night_lift * 0.60;
+    vec3 horizon = base * mix(vec3(0.88, 0.94, 1.08), vec3(1.04, 0.99, 0.94), day)
+        + night_lift;
+    float elev = clamp(dir.y, 0.0, 1.0);
+    vec3 col = mix(horizon, zenith, smoothstep(0.0, 0.72, elev));
+
+    // Resplandor solar/lunar (atmosférico, detrás de las nubes).
+    vec3 sun_d = SunDir.xyz;
+    vec3 moon_d = MoonDir.xyz;
+    float sun_vis = clamp(SunDir.w, 0.0, 1.0);
+    float moon_vis = clamp(MoonDir.w, 0.0, 1.0);
+    float sdot = max(dot(dir, sun_d), 0.0);
+    float mdot = max(dot(dir, moon_d), 0.0);
+    float low_sun = clamp(1.0 - abs(sun_d.y) * 3.5, 0.0, 1.0);
+    vec3 sun_tint = mix(vec3(1.0, 0.46, 0.20), vec3(1.0, 0.88, 0.66), clamp(sun_d.y, 0.0, 1.0));
+    col += sun_tint * pow(sdot, 9.0) * 0.14 * sun_vis;
+    col += vec3(1.0, 0.60, 0.32) * pow(sdot, 2.5) * 0.07 * sun_vis * low_sun;
+    col += vec3(0.52, 0.66, 1.0) * pow(mdot, 28.0) * 0.16 * moon_vis;
+
+    // Estrellas procedurales: solo de noche, fuera de nubes y sobre el
+    // horizonte. Parpadeo suave dependiente del tiempo.
+    float night = clamp(SkyClouds.w, 0.0, 1.0);
+    if (night > 0.02 && dir.y > 0.03) {
+        vec2 sph = dir.xz / (abs(dir.y) + 0.28) * 46.0;
+        vec2 cell = floor(sph);
+        vec2 local = fract(sph) - 0.5;
+        float rnd = hash21(cell);
+        float twinkle = 0.62 + 0.38 * sin(SkyClouds.y * 2.1 + rnd * 43.0);
+        float star = smoothstep(0.085, 0.0, length(local)) * step(0.955, rnd);
+        float horizon_fade = smoothstep(0.03, 0.24, dir.y);
+        col += vec3(0.82, 0.88, 1.0) * star * twinkle * night * horizon_fade * 0.85;
+    }
+
+    // Nubes procedurales sobre un plano infinito con perspectiva.
+    float cloud_a = 0.0;
+    if (dir.y > 0.012) {
+        vec2 cp = dir.xz / (dir.y + 0.11) * 1.35;
+        cp += vec2(SkyClouds.y * 0.018, SkyClouds.y * 0.008);
+        float n = fbm(cp * 1.6) * 0.68 + fbm(cp * 4.2 + vec2(3.1, 7.4)) * 0.32;
+        float cover = clamp(SkyClouds.x, 0.0, 1.0);
+        float threshold = 0.80 - cover * 0.78;
+        float dens = smoothstep(threshold, threshold + 0.14, n + 0.05);
+        float fade = smoothstep(0.012, 0.14, dir.y);
+        cloud_a = dens * fade;
+
+        float sun_lit = pow(max(dot(dir, sun_d), 0.0), 2.0);
+        vec3 day_cloud = mix(vec3(0.42, 0.50, 0.66), vec3(1.0, 0.985, 0.96), day);
+        day_cloud = mix(
+            day_cloud,
+            vec3(1.0, 0.80, 0.54),
+            low_sun * clamp(sun_vis, 0.0, 1.0) * 0.30);
+        vec3 cloud_col = mix(vec3(0.045, 0.055, 0.085), day_cloud, day);
+        cloud_col += vec3(1.0, 0.93, 0.80) * sun_lit * 0.32 * sun_vis;
+        cloud_col += vec3(0.45, 0.58, 0.84) * pow(mdot, 2.0) * 0.08 * moon_vis;
+        cloud_col = mix(
+            cloud_col,
+            vec3(0.28, 0.30, 0.34) * (0.45 + 0.55 * day),
+            clamp(SkyClouds.z, 0.0, 1.0) * 0.72);
+        cloud_col *= mix(1.0, 0.72, smoothstep(0.15, 0.85, dens));
+        col = mix(col, cloud_col, cloud_a * 0.88);
+    }
+
+    // Bajo el horizonte se mantiene el tono de bruma del horizonte.
+    if (dir.y < 0.0) {
+        col = mix(col, horizon * 0.86, clamp(-dir.y * 3.5, 0.0, 0.75));
+    }
+    // Dithering determinista para evitar bandas del gradiente.
+    float dither = (fract(sin(dot(uv, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+    gl_FragColor = vec4(clamp(col + dither, 0.0, 1.0), 1.0);
+}"#;
+
 /// Metadatos del shader (Projection+Model, cámara/niebla y sampler Texture).
 pub fn shader_meta() -> ShaderMeta {
     ShaderMeta {
@@ -139,6 +352,7 @@ pub fn shader_meta() -> ShaderMeta {
                 UniformDesc::new("CameraPos", UniformType::Float4),
                 UniformDesc::new("FogColor", UniformType::Float4),
                 UniformDesc::new("FogParams", UniformType::Float4),
+                UniformDesc::new("WindParams", UniformType::Float4),
             ],
         },
         images: vec!["Texture".to_string()],
@@ -153,6 +367,7 @@ pub fn pack_vertices(src: &[Vertex]) -> Vec<GpuVertex> {
             position: v.position.to_array(),
             uv: v.uv.to_array(),
             color: v.color,
+            wind: v.normal.x,
         })
         .collect()
 }
@@ -172,7 +387,20 @@ struct ChunkGpu {
     dirty: bool,
 }
 
-/// Renderizador GPU estático del mundo (un pipeline + buffers por chunk).
+/// Bloque de uniforms del cielo procedural (mismo orden que `SKY_FRAGMENT_SHADER`).
+#[repr(C)]
+struct SkyUniforms {
+    sky_color: [f32; 4],
+    sky_clouds: [f32; 4],
+    sun_dir: [f32; 4],
+    moon_dir: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    cam_forward: [f32; 4],
+}
+
+/// Renderizador GPU estático del mundo (un pipeline + buffers por chunk),
+/// más un pipeline opcional de cielo procedural para el preset Ultra.
 pub struct WorldGpu {
     pipeline: Option<Pipeline>,
     chunks: Vec<ChunkGpu>,
@@ -180,6 +408,11 @@ pub struct WorldGpu {
     failed: bool,
     /// Ya se intentó inicializar el pipeline.
     tried: bool,
+    /// Pipeline/quad fullscreen del cielo procedural (Ultra).
+    sky_pipeline: Option<Pipeline>,
+    sky_vb: Option<BufferId>,
+    sky_ib: Option<BufferId>,
+    sky_tried: bool,
 }
 
 impl Default for WorldGpu {
@@ -195,6 +428,10 @@ impl WorldGpu {
             chunks: Vec::new(),
             failed: false,
             tried: false,
+            sky_pipeline: None,
+            sky_vb: None,
+            sky_ib: None,
+            sky_tried: false,
         }
     }
 
@@ -294,6 +531,7 @@ impl WorldGpu {
                 VertexAttribute::new("position", VertexFormat::Float3),
                 VertexAttribute::new("texcoord", VertexFormat::Float2),
                 VertexAttribute::new("color0", VertexFormat::Byte4),
+                VertexAttribute::new("wind", VertexFormat::Float1),
             ],
             shader,
             PipelineParams {
@@ -308,7 +546,79 @@ impl WorldGpu {
             },
         );
         self.pipeline = Some(pipeline);
-        eprintln!("[gpu] mundo en VBO/IB estáticos (vértice 24 B, pipeline GLSL 100)");
+        eprintln!("[gpu] mundo en VBO/IB estáticos (vértice 28 B, pipeline GLSL 100)");
+        true
+    }
+
+    /// Crea (una sola vez) el pipeline y quad fullscreen del cielo
+    /// procedural Ultra. Si falla se usa el color plano de fondo.
+    fn init_sky_pipeline(&mut self) -> bool {
+        if self.sky_pipeline.is_some() {
+            return true;
+        }
+        if self.sky_tried {
+            return false;
+        }
+        self.sky_tried = true;
+        let gl = unsafe { macroquad::window::get_internal_gl() };
+        let ctx = &mut *gl.quad_context;
+        let meta = ShaderMeta {
+            uniforms: UniformBlockLayout {
+                uniforms: vec![
+                    UniformDesc::new("SkyColor", UniformType::Float4),
+                    UniformDesc::new("SkyClouds", UniformType::Float4),
+                    UniformDesc::new("SunDir", UniformType::Float4),
+                    UniformDesc::new("MoonDir", UniformType::Float4),
+                    UniformDesc::new("CamRight", UniformType::Float4),
+                    UniformDesc::new("CamUp", UniformType::Float4),
+                    UniformDesc::new("CamForward", UniformType::Float4),
+                ],
+            },
+            images: Vec::new(),
+        };
+        let shader = match ctx.new_shader(
+            ShaderSource::Glsl {
+                vertex: SKY_VERTEX_SHADER,
+                fragment: SKY_FRAGMENT_SHADER,
+            },
+            meta,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "[gpu] cielo procedural Ultra no disponible ({}); se usa el color plano",
+                    e
+                );
+                return false;
+            }
+        };
+        let pipeline = ctx.new_pipeline(
+            &[BufferLayout::default()],
+            &[VertexAttribute::new("position", VertexFormat::Float2)],
+            shader,
+            PipelineParams {
+                color_blend: None,
+                depth_write: false,
+                depth_test: Comparison::Always,
+                ..Default::default()
+            },
+        );
+        let verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
+        let idx: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let vb = ctx.new_buffer(
+            BufferType::VertexBuffer,
+            BufferUsage::Immutable,
+            BufferSource::slice(&verts),
+        );
+        let ib = ctx.new_buffer(
+            BufferType::IndexBuffer,
+            BufferUsage::Immutable,
+            BufferSource::slice(&idx),
+        );
+        self.sky_pipeline = Some(pipeline);
+        self.sky_vb = Some(vb);
+        self.sky_ib = Some(ib);
+        eprintln!("[gpu] cielo procedural Ultra activo (GLSL 100)");
         true
     }
 
@@ -383,6 +693,8 @@ impl WorldGpu {
         projection: Mat4,
         camera_pos: Vec3,
         fog: FogSettings,
+        wind: WindSettings,
+        sky: Option<SkySettings>,
         // `Some((pass, color_cielo))` para dibujar a un render target
         // con profundidad (escala de render < 100 %): el pase se abre
         // limpiando color (cielo) y profundidad. `None` dibuja al
@@ -425,9 +737,11 @@ impl WorldGpu {
             camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 0.0],
             fog_color: [fog.color[0], fog.color[1], fog.color[2], 1.0],
             fog_params: [fog.start, fog.end, fog.strength, 0.0],
+            wind_params: [wind.time, wind.strength.max(0.0), 0.0, 0.0],
         };
         // `Bindings` reutilizado entre mallas (una sola asignación de Vec).
         let mut bindings: Option<Bindings> = None;
+        let has_target = target.is_some();
         match target {
             Some((pass, (r, g, b))) => ctx.begin_pass(
                 Some(pass),
@@ -438,6 +752,59 @@ impl WorldGpu {
                 },
             ),
             None => ctx.begin_default_pass(PassAction::Nothing),
+        }
+        // Ultra: cielo procedural fullscreen dentro del mismo pase (sin
+        // escribir profundidad; los chunks se dibujan encima). Si falla
+        // el shader o no hay render target, queda el color plano ya limpio.
+        if let (true, Some(sky)) = (has_target, sky) {
+            if self.init_sky_pipeline() {
+                if let (Some(sp), Some(svb), Some(sib)) =
+                    (self.sky_pipeline, self.sky_vb, self.sky_ib)
+                {
+                    let su = SkyUniforms {
+                        sky_color: [
+                            sky.sky_color[0],
+                            sky.sky_color[1],
+                            sky.sky_color[2],
+                            sky.day,
+                        ],
+                        sky_clouds: [sky.cloud_cover, sky.time, sky.storm, sky.night],
+                        sun_dir: [
+                            sky.sun_dir[0],
+                            sky.sun_dir[1],
+                            sky.sun_dir[2],
+                            sky.sun_intensity,
+                        ],
+                        moon_dir: [
+                            sky.moon_dir[0],
+                            sky.moon_dir[1],
+                            sky.moon_dir[2],
+                            sky.moon_intensity,
+                        ],
+                        cam_right: [
+                            sky.cam_right[0],
+                            sky.cam_right[1],
+                            sky.cam_right[2],
+                            sky.tan_x,
+                        ],
+                        cam_up: [
+                            sky.cam_up[0],
+                            sky.cam_up[1],
+                            sky.cam_up[2],
+                            sky.tan_y,
+                        ],
+                        cam_forward: [sky.cam_forward[0], sky.cam_forward[1], sky.cam_forward[2], 0.0],
+                    };
+                    ctx.apply_pipeline(&sp);
+                    ctx.apply_uniforms(UniformsSource::table(&su));
+                    ctx.apply_bindings(&Bindings {
+                        vertex_buffers: vec![svb],
+                        index_buffer: sib,
+                        images: Vec::new(),
+                    });
+                    ctx.draw(0, 6, 1);
+                }
+            }
         }
         ctx.apply_pipeline(&pipeline);
         ctx.apply_uniforms(UniformsSource::table(&uniforms));
@@ -479,15 +846,17 @@ mod tests {
     use macroquad::prelude::vec2;
     use macroquad::prelude::vec3;
 
-    /// El vértice compacto ocupa 24 B (frente a 40 B del Vertex de macroquad)
-    /// y el empaquetado preserva posición, UV y color RGBA8 exactamente.
+    /// El vértice compacto ocupa 28 B (frente a 40 B del Vertex de macroquad)
+    /// y el empaquetado preserva posición, UV, color RGBA8 y viento exactamente.
     #[test]
     fn pack_vertices_is_compact_and_lossless() {
-        assert_eq!(GPU_VERTEX_BYTES, 24, "posición 12 + uv 8 + color 4");
+        assert_eq!(GPU_VERTEX_BYTES, 28, "posición 12 + uv 8 + color 4 + viento 4");
         assert_eq!(std::mem::size_of::<Vertex>(), 40, "Vertex de macroquad");
         let c = Color::new(0.5, 0.25, 0.75, 1.0);
+        let mut v0 = Vertex::new2(vec3(1.5, 2.0, -3.0), vec2(0.25, 0.75), c);
+        v0.normal.x = 0.8;
         let src = vec![
-            Vertex::new2(vec3(1.5, 2.0, -3.0), vec2(0.25, 0.75), c),
+            v0,
             Vertex::new2(vec3(4.0, 5.0, 6.0), vec2(0.1, 0.2), Color::new(1.0, 0.0, 0.0, 1.0)),
         ];
         let packed = pack_vertices(&src);
@@ -495,6 +864,8 @@ mod tests {
         assert_eq!(packed[0].position, [1.5, 2.0, -3.0]);
         assert_eq!(packed[0].uv, [0.25, 0.75]);
         assert_eq!(packed[0].color, src[0].color);
+        assert_eq!(packed[0].wind, 0.8, "normal.x se empaqueta como viento");
+        assert_eq!(packed[1].wind, 0.0, "bloques estáticos sin viento");
         assert_eq!(packed[1].position, [4.0, 5.0, 6.0]);
         assert_eq!(packed[1].uv, [0.1, 0.2]);
         assert_eq!(packed[1].color, src[1].color);
@@ -509,13 +880,16 @@ mod tests {
             "attribute vec3 position;",
             "attribute vec2 texcoord;",
             "attribute vec4 color0;",
+            "attribute float wind;",
             "uniform mat4 Model;",
             "uniform mat4 Projection;",
             "uniform vec4 CameraPos;",
-            "gl_Position = Projection * Model * vec4(position, 1);",
+            "uniform vec4 WindParams;",
+            "if (WindParams.y > 0.0 && wind > 0.0)",
+            "gl_Position = Projection * Model * vec4(pos, 1);",
             "color = color0 / 255.0;",
             "uv = texcoord;",
-            "fog_dist = distance(position, CameraPos.xyz);",
+            "fog_dist = distance(pos, CameraPos.xyz);",
         ] {
             assert!(GPU_VERTEX_SHADER.contains(n), "falta en vertex: {}", n);
         }
@@ -535,16 +909,59 @@ mod tests {
         let names: Vec<&str> = meta.uniforms.uniforms.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["Projection", "Model", "CameraPos", "FogColor", "FogParams"]
+            vec![
+                "Projection",
+                "Model",
+                "CameraPos",
+                "FogColor",
+                "FogParams",
+                "WindParams"
+            ]
         );
         assert_eq!(meta.images, vec!["Texture".to_string()]);
         assert_eq!(
             std::mem::size_of::<GpuUniforms>(),
-            2 * 64 + 3 * 16,
-            "dos mat4 + tres vec4 en el bloque de uniforms"
+            2 * 64 + 4 * 16,
+            "dos mat4 + cuatro vec4 en el bloque de uniforms"
         );
         let classic = FogSettings::default();
         assert_eq!(classic.strength, 0.0, "default sin niebla");
+        assert_eq!(WindSettings::default().strength, 0.0, "default sin viento");
+    }
+
+    #[test]
+    fn sky_shader_contract_and_uniform_layout() {
+        assert!(SKY_VERTEX_SHADER.contains("attribute vec2 position;"));
+        assert!(SKY_VERTEX_SHADER.contains("gl_Position = vec4(position, 0.0, 1.0);"));
+        let f = SKY_FRAGMENT_SHADER;
+        assert!(f.contains("#version 100"));
+        assert!(f.contains("precision highp float;"), "fbm necesita precisión alta");
+        for u in [
+            "uniform vec4 SkyColor;",
+            "uniform vec4 SkyClouds;",
+            "uniform vec4 SunDir;",
+            "uniform vec4 MoonDir;",
+            "uniform vec4 CamRight;",
+            "uniform vec4 CamUp;",
+            "uniform vec4 CamForward;",
+        ] {
+            assert!(f.contains(u), "falta uniform de cielo: {}", u);
+        }
+        assert!(f.contains("for (int i = 0; i < 4; i++)"), "nubes fbm 4 octavas");
+        assert!(f.contains("fbm(cp * 1.6)"), "nubes en perspectiva");
+        assert!(f.contains("fbm(cp * 4.2"), "detalle de nubes");
+        assert!(f.contains("SkyClouds.x"), "cobertura de nubes");
+        assert!(f.contains("SkyClouds.w"), "estrellas solo de noche");
+        assert!(f.contains("step(0.955, rnd)"), "estrellas procedurales");
+        assert!(f.contains("pow(sdot, 9.0)"), "halo solar atmosférico");
+        assert!(f.contains("pow(mdot, 28.0)"), "halo lunar");
+        assert!(f.contains("gl_FragColor = vec4(clamp(col + dither"), "dithering");
+        // El uniform block del cielo son 7 vec4 (112 B).
+        assert_eq!(
+            std::mem::size_of::<SkyUniforms>(),
+            7 * 16,
+            "siete vec4 en el bloque de cielo"
+        );
     }
 
     /// Contabilidad de suciedad (sin GL): mark_all_dirty/mark_dirty solo

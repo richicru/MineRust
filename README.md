@@ -76,14 +76,15 @@ incluye ningún recurso de Mojang/Microsoft.
   Falling, Respiration y Aqua Affinity) y 27 logros.
 - **Gráficos y rendimiento**:
   - renderizador propio del mundo con **VBO/IB estáticos por chunk** y vértice
-    compacto de 24 B (frente a los ~25 MB/frame que reenviaba el batcher);
+    compacto de 28 B (frente a los ~25 MB/frame que reenviaba el batcher);
   - pipeline GLSL `#version 100` con alpha-test «cutout» y **respaldo automático**
     a `draw_mesh` / material por defecto si el driver no compila los shaders;
   - **herramientas y armas en la mano con modelo 3D** procedural, antorchas como
     palo con llama, puertas como panel fino (cerradas y abiertas) y mobs 3D;
   - opciones de **límite de FPS** (30/60/120/Ilimitado), **escala de render**
     (50/75/100 %) y **calidad gráfica opcional** (`Gráficos: Clásico` por
-    defecto, `Mejorado` y `Alto`, también `MC_GRAPHICS=classic|enhanced|high`):
+    defecto → `Mejorado` → `Alto` → `Ultra`, también
+    `MC_GRAPHICS=classic|enhanced|high|ultra`):
     - **Mejorado**: niebla atmosférica por dimensión/hora/clima, gradación de
       color suave, viñeta, agua con ondulación/niebla subacuática, **bloom
       suave**, **FXAA** y **viñeta de daño/fuego/salud baja** (GLSL 100).
@@ -93,10 +94,20 @@ incluye ningún recurso de Mojang/Microsoft.
       ondulación subacuática, **distorsión térmica** al arder y **halo
       solar/lunar** con destello anamórfico y halos de lente proyectados
       según la cámara.
-    Clásico mantiene el render original y el fallback `draw_mesh`; Mejorado y
-    Alto usan el render target del mundo con postproceso 2D (nunca sobre el HUD)
-    y caen con elegancia si el driver no compila algún shader,
-    **F11** pantalla completa y ventana escalable;
+    - **Ultra** (opcional, más costoso): todo lo anterior más **cielo
+      procedural** (gradiente atmosférico, nubes fbm en perspectiva que se
+      mueven con el viento, estrellas parpadeantes de noche y halos
+      solar/lunar, respetando lluvia/tormenta), **viento en hojas y plantas**
+      (desplazamiento en el vertex shader del mundo, anclado en la base),
+      **rayos crepusculares** suaves reutilizando el bloom difuminado,
+      **aberración cromática** radial, **motion blur de cámara** al girar,
+      **cáusticas procedurales** bajo el agua y gradación cinematográfica
+      suave (sombras frías / luces cálidas).
+    Clásico mantiene el render original y el fallback `draw_mesh`; Mejorado,
+    Alto y Ultra usan el render target del mundo con postproceso 2D (nunca
+    sobre el HUD) y caen con elegancia si el driver no compila algún shader
+    (Ultra → Alto/Mejorado; cielo plano si falla su shader), **F11** pantalla
+    completa y ventana escalable;
   - overlay de datos «dev» con **F3** (FPS/ms, posición, chunk, dimensión, hora,
     luz, apuntado, renderizador y chunks visibles).
 - **Varios mundos con nombre y versión**: desde el menú principal
@@ -111,9 +122,9 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (19-dic-2026): `cargo test` **712/712**
-> (707 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
-> **893/893** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
+> Estado de pruebas en el último cierre (19-dic-2026): `cargo test` **716/716**
+> (711 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
+> **894/894** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
 > pueden variar al añadir tests.
 
 ## Controles
@@ -155,23 +166,32 @@ incluye ningún recurso de Mojang/Microsoft.
 
 En **Opciones** (menú principal o pausa) se ajustan sensibilidad, FOV, límite de
 FPS (30/60/120/Ilimitado), escala de render (50/75/100 %), **calidad gráfica**
-(`Gráficos: Clásico` por defecto → `Mejorado` → `Alto`) y **dificultad**
-(Pacífico → Fácil → Normal → Difícil). La escala se dibuja en un render target
-con profundidad y se escala antes del HUD; al 100 % con Clásico se dibuja
-directo. **Mejorado** (Fases 1+2) aplica niebla en el shader del mundo y un
-postproceso 2D sobre ese render target: tinte de dimensión/hora/clima,
-gradación suave, viñeta, velo/ondulación bajo el agua, bloom suave, FXAA y
-viñeta de daño/fuego/salud baja; nunca sobre el HUD ni los menús. **Alto**
-(Fases 3+4) usa bloom multi-pase en cuarto de resolución, un shader final
-más costoso (mapeo tonal fílmico, nitidez unsharp, grano de película
-determinista, mayor ondulación subacuática, distorsión térmica al arder) y un
-halo solar/lunar con destello anamórfico y halos de lente. Clásico mantiene el camino directo
-y el fallback `draw_mesh` sin cambios; ambos presets avanzados degradan a
-Mejorado/Clásico si el shader no compila. El coste crece de Clásico a Mejorado
-y de Mejorado a Alto (más muestras por píxel y trabajo de shader; el render
-target adicional ocupa unos pocos MB); para equipos modestos conviene bajar la
-escala de render al 50/75 % o usar Clásico. `MC_GRAPHICS=classic|enhanced|high`
-permite fijar el preset al arrancar para benchmarks/pruebas. La ventana es
+(`Gráficos: Clásico` por defecto → `Mejorado` → `Alto` → `Ultra`) y
+**dificultad** (Pacífico → Fácil → Normal → Difícil). La escala se dibuja en un
+render target con profundidad y se escala antes del HUD; al 100 % con Clásico
+se dibuja directo. **Mejorado** (Fases 1+2) aplica niebla en el shader del
+mundo y un postproceso 2D sobre ese render target: tinte de
+dimensión/hora/clima, gradación suave, viñeta, velo/ondulación bajo el agua,
+bloom suave, FXAA y viñeta de daño/fuego/salud baja; nunca sobre el HUD ni los
+menús. **Alto** (Fases 3+4) usa bloom multi-pase en cuarto de resolución, un
+shader final más costoso (mapeo tonal fílmico, nitidez unsharp, grano de
+película determinista, mayor ondulación subacuática, distorsión térmica al
+arder) y un halo solar/lunar con destello anamórfico y halos de lente. **Ultra**
+(Fase 5, totalmente opcional) añade cielo procedural con nubes fbm en
+movimiento y estrellas, viento en la vegetación (atributo `wind` del vértice),
+rayos crepusculares desde el bloom, aberración cromática, motion blur de
+cámara, cáusticas subacuáticas y split-tone. Clásico mantiene el camino directo
+y el fallback `draw_mesh` sin cambios; los presets avanzados degradan a
+Mejorado/Clásico si el shader no compila. El coste crece de Clásico a Mejorado,
+Alto y Ultra (más muestras por píxel, cielo fbm y geometría animada en vertex
+shader; el render target y los buffers de bloom añaden unos pocos MB); para
+equipos modestos conviene bajar la escala de render al 50/75 % o usar Clásico.
+`MC_GRAPHICS=classic|enhanced|high|ultra` permite fijar el preset al arrancar
+para benchmarks/pruebas. Efectos de shaders comerciales que exigen mapas de
+sombras, normales, profundidad o trazado de rayos (SSAO/SSR/sombras dinámicas,
+PBR, GI/ray tracing) no se aplican porque el renderer voxel no expone esos
+buffers; se han priorizado efectos GLSL 100 compatibles y con degradación
+segura. La ventana es
 escalable y los botones se compactan en alturas pequeñas (por ejemplo
 1024×600).
 
@@ -364,7 +384,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (712 en el último cierre)
+cargo test                 # tests unitarios (716 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 

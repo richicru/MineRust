@@ -97,6 +97,31 @@ fn face_color(shade: u8, light: u8) -> Color {
     Color::new(s, s, s, 1.0)
 }
 
+/// Peso de viento (0..1) para el vertex shader del preset Ultra: hojas y
+/// plantas se mecen; el resto de bloques queda estático (0). El peso se
+/// guarda en `Vertex.normal.x` (campo que macroquad no usa) y `world_gpu`
+/// lo empaqueta como atributo `wind`. La base de la planta pesa 0 y la
+/// punta el valor completo (ver `cross_geometry` y el cubo genérico).
+pub fn wind_factor(block: u8) -> f32 {
+    if block == OAK_LEAVES {
+        0.36
+    } else if block == TALL_GRASS {
+        1.0
+    } else if is_flower(block) {
+        0.72
+    } else if is_wheat_crop(block) {
+        0.82
+    } else if block == MUSHROOM_BROWN || block == MUSHROOM_RED {
+        0.28
+    } else if block == MELON_STEM || block == PUMPKIN_STEM {
+        0.62
+    } else if block == SUGAR_CANE {
+        0.80
+    } else {
+        0.0
+    }
+}
+
 /// ¿Se dibuja la cara del bloque `block` hacia un vecino `neighbor`?
 #[inline]
 fn face_visible(block: u8, neighbor: u8) -> bool {
@@ -482,6 +507,7 @@ pub fn mesh_chunk(world: &World, chunk_index: usize, atlas: &Texture2D, internal
                     let color = face_color(DIR_SHADE[d], light);
 
                     let base_idx = cur_verts.len() as u16;
+                    let wind = wind_factor(block);
                     for &(dx, dy, dz, fu, fv) in &DIR_CORNERS[d] {
                         let pos = vec3(
                             (gx + dx as i32) as f32,
@@ -490,7 +516,12 @@ pub fn mesh_chunk(world: &World, chunk_index: usize, atlas: &Texture2D, internal
                         );
                         let u = if fu == 0.0 { u0 } else { u1 };
                         let v = if fv == 0.0 { v0 } else { v1 };
-                        cur_verts.push(Vertex::new2(pos, vec2(u, v), color));
+                        let mut vert = Vertex::new2(pos, vec2(u, v), color);
+                        if wind > 0.0 {
+                            // Hojas/caña: la cara superior pesa más que la base.
+                            vert.normal.x = wind * (0.22 + 0.78 * dy as f32);
+                        }
+                        cur_verts.push(vert);
                     }
                     cur_indices.extend_from_slice(&[
                         base_idx,
@@ -1448,9 +1479,14 @@ fn cross_geometry(
         vec3(x, y + 1.0, z),
     ];
     let uv1 = [vec2(u0, v1), vec2(u1, v1), vec2(u1, v0), vec2(u0, v0)];
+    let wind = wind_factor(world.get(gx, gy, gz));
     let base = verts.len() as u16;
     for (c, uv) in quad1.iter().zip(uv1.iter()) {
-        verts.push(Vertex::new2(*c, *uv, color));
+        let mut vert = Vertex::new2(*c, *uv, color);
+        if wind > 0.0 && c.y > y {
+            vert.normal.x = wind;
+        }
+        verts.push(vert);
     }
     indices.extend_from_slice(&[
         base, base + 1, base + 2, base, base + 2, base + 3, base, base + 2, base + 1, base,
@@ -1466,7 +1502,11 @@ fn cross_geometry(
     let uv2 = [vec2(u0, v1), vec2(u1, v1), vec2(u1, v0), vec2(u0, v0)];
     let base = verts.len() as u16;
     for (c, uv) in quad2.iter().zip(uv2.iter()) {
-        verts.push(Vertex::new2(*c, *uv, color));
+        let mut vert = Vertex::new2(*c, *uv, color);
+        if wind > 0.0 && c.y > y {
+            vert.normal.x = wind;
+        }
+        verts.push(vert);
     }
     indices.extend_from_slice(&[
         base, base + 1, base + 2, base, base + 2, base + 3, base, base + 2, base + 1, base,
@@ -2616,6 +2656,19 @@ mod tests {
                 assert!(fv == 0.0 || fv == 1.0);
             }
         }
+    }
+
+    #[test]
+    fn wind_factor_marks_only_foliage_and_anchors_bases() {
+        assert_eq!(wind_factor(STONE), 0.0);
+        assert_eq!(wind_factor(DIRT), 0.0);
+        assert_eq!(wind_factor(TALL_GRASS), 1.0);
+        assert!(wind_factor(OAK_LEAVES) > 0.0 && wind_factor(OAK_LEAVES) < 0.5);
+        assert!(wind_factor(ROSE) > 0.0 && wind_factor(DANDELION) > 0.0);
+        assert!(is_wheat_crop(WHEAT_CROP_0) && wind_factor(WHEAT_CROP_0) > 0.0);
+        assert!(wind_factor(SUGAR_CANE) > 0.0);
+        assert_eq!(wind_factor(FIRE), 0.0, "el fuego no es vegetación");
+        assert_eq!(wind_factor(BREWING_STAND), 0.0);
     }
 
     #[test]

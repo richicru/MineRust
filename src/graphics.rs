@@ -11,10 +11,15 @@
 //!   fílmico, nitidez adaptativa, grano de película sutil, mayor ondulación
 //!   subacuática, distorsión térmica al arder y **halo solar/lunar con
 //!   destello anamórfico y halos de lente** proyectados desde la cámara.
+//! - [`GraphicsQuality::Ultra`]: opcional y más costoso; añade **cielo
+//!   procedural con nubes fbm en movimiento**, **viento en hojas/plantas**
+//!   (desplazamiento en el vertex shader del mundo), **rayos crepusculares
+//!   suaves desde el bloom**, **aberración cromática** y **motion blur de
+//!   cámara**. Solo los activa este preset (los demás quedan intactos).
 //!
 //! La lógica pura (presets, valores, uniformes) vive aquí sin OpenGL para
 //! poder testearse de forma determinista; los shaders están en `main.rs`
-//! (`POSTPROCESS_*`) y en `world_gpu.rs` (niebla del mundo).
+//! (`POSTPROCESS_*`) y en `world_gpu.rs` (niebla, viento y cielo).
 
 use crate::world::Dim;
 use macroquad::prelude::Vec3;
@@ -28,6 +33,9 @@ pub enum GraphicsQuality {
     Enhanced,
     /// Efectos altos (Fase 1 + 2 + 3): más muestras y procesado de color.
     High,
+    /// Efectos opcionales ultracinematográficos (cielo procedural, viento,
+    /// rayos desde bloom, aberración cromática y motion blur).
+    Ultra,
 }
 
 impl Default for GraphicsQuality {
@@ -43,6 +51,7 @@ impl GraphicsQuality {
             GraphicsQuality::Classic => "Clásico",
             GraphicsQuality::Enhanced => "Mejorado",
             GraphicsQuality::High => "Alto",
+            GraphicsQuality::Ultra => "Ultra",
         }
     }
 
@@ -52,6 +61,7 @@ impl GraphicsQuality {
             GraphicsQuality::Classic => "classic",
             GraphicsQuality::Enhanced => "enhanced",
             GraphicsQuality::High => "high",
+            GraphicsQuality::Ultra => "ultra",
         }
     }
 
@@ -60,7 +70,8 @@ impl GraphicsQuality {
         match self {
             GraphicsQuality::Classic => GraphicsQuality::Enhanced,
             GraphicsQuality::Enhanced => GraphicsQuality::High,
-            GraphicsQuality::High => GraphicsQuality::Classic,
+            GraphicsQuality::High => GraphicsQuality::Ultra,
+            GraphicsQuality::Ultra => GraphicsQuality::Classic,
         }
     }
 
@@ -70,6 +81,9 @@ impl GraphicsQuality {
             "classic" | "clasico" | "clásico" => Some(GraphicsQuality::Classic),
             "enhanced" | "mejorado" => Some(GraphicsQuality::Enhanced),
             "high" | "alto" => Some(GraphicsQuality::High),
+            "ultra" | "extremo" | "cinematic" | "cinemático" | "cinematico" => {
+                Some(GraphicsQuality::Ultra)
+            }
             _ => None,
         }
     }
@@ -105,6 +119,11 @@ pub struct PostprocessUniforms {
     /// (0..1, origen inferior izquierdo GL), z = intensidad (0 = sin rayos),
     /// w = visible (1) / oculto (0).
     pub sun_params: [f32; 4],
+    /// `UltraParams`: x = 1 activa el modo cinemático (rayos desde bloom,
+    /// aberración cromática y motion blur; 0 en Clásico/Mejorado/Alto),
+    /// y = fuerza de aberración cromática (en UV), z/w = vector de motion
+    /// blur de cámara en UV por frame.
+    pub ultra_params: [f32; 4],
 }
 
 /// Parámetros visuales de un frame (fog + grading + agua + postproceso).
@@ -302,6 +321,34 @@ impl VisualAtmosphere {
         v
     }
 
+    /// Atmósfera del preset «Ultra» (opcional): parte de Alto y sube
+    /// ligeramente bloom, nitidez, contraste y agua. El cielo procedural,
+    /// el viento, los rayos desde bloom, la aberración cromática y el motion
+    /// blur se activan aparte para no alterar Clásico/Mejorado/Alto.
+    pub fn ultra(
+        dim: Dim,
+        tick: u32,
+        precip: bool,
+        storm: bool,
+        underwater: bool,
+    ) -> Self {
+        let mut v = Self::high(dim, tick, precip, storm, underwater);
+        v.bloom_threshold = 0.55;
+        v.bloom_strength = 0.64;
+        v.bloom_radius = 5.5;
+        v.sharpen = 0.36;
+        v.tone_map = 0.72;
+        v.film_grain = 0.010;
+        v.saturation = (v.saturation + 0.02).min(1.16);
+        v.contrast = (v.contrast + 0.02).min(1.14);
+        v.vignette = (v.vignette + 0.02).min(0.36);
+        if underwater {
+            v.water_wobble = 1.8;
+            v.water_amount = (v.water_amount + 0.02).min(0.47);
+        }
+        v
+    }
+
     /// Atmósfera correspondiente al preset elegido.
     pub fn for_quality(
         quality: GraphicsQuality,
@@ -315,6 +362,7 @@ impl VisualAtmosphere {
             GraphicsQuality::Classic => Self::classic(),
             GraphicsQuality::Enhanced => Self::enhanced(dim, tick, precip, storm, underwater),
             GraphicsQuality::High => Self::high(dim, tick, precip, storm, underwater),
+            GraphicsQuality::Ultra => Self::ultra(dim, tick, precip, storm, underwater),
         }
     }
 
@@ -327,6 +375,7 @@ impl VisualAtmosphere {
         texel: [f32; 2],
         screen_fx: [f32; 4],
         sun_params: [f32; 4],
+        ultra_params: [f32; 4],
     ) -> PostprocessUniforms {
         PostprocessUniforms {
             grade_tint: [
@@ -363,8 +412,125 @@ impl VisualAtmosphere {
                 0.0,
             ],
             sun_params,
+            ultra_params,
         }
     }
+}
+
+/// Cambio angular de la mirada entre dos frames proyectado sobre la base
+/// derecha/arriba de la vista actual, para el motion blur de cámara de
+/// «Ultra». Devuelve `[dx, dy]` (positivo = giro a la derecha / hacia
+/// arriba); ceros si no hay cambio o si el salto es enorme (teletransporte,
+/// cambio de mundo) para no emborronar la pantalla entera.
+pub fn look_motion_delta(prev: Vec3, cur: Vec3) -> [f32; 2] {
+    let cl = cur.length();
+    let pl = prev.length();
+    if cl < 1e-5 || pl < 1e-5 {
+        return [0.0, 0.0];
+    }
+    let f = cur / cl;
+    let pf = prev / pl;
+    let df = f - pf;
+    let dl = df.length();
+    if !(0.0001..0.35).contains(&dl) {
+        return [0.0, 0.0];
+    }
+    let right_raw = f.cross(Vec3::Y);
+    if right_raw.length_squared() <= 1e-4 {
+        return [0.0, 0.0];
+    }
+    let right = right_raw.normalize();
+    let up = right.cross(f);
+    [df.dot(right), df.dot(up)]
+}
+
+/// Cobertura de nubes del cielo procedural «Ultra» (0..1): despejado con
+/// algunas nubes, más cubierto con lluvia y casi cerrado en tormenta.
+pub fn cloud_cover(precip: bool, storm: bool) -> f32 {
+    if storm {
+        0.92
+    } else if precip {
+        0.65
+    } else {
+        0.31
+    }
+}
+
+/// Construye los parámetros del cielo procedural «Ultra» para la vista
+/// actual. Devuelve `None` fuera del Overworld (Nether/End conservan su
+/// cielo plano clásico). `forward` es la mirada de la cámara y `up_hint`
+/// su referencia vertical (normalmente +Y).
+pub fn sky_settings(
+    dim: Dim,
+    tick: u32,
+    precip: bool,
+    storm: bool,
+    sky_color: [f32; 3],
+    forward: Vec3,
+    up_hint: Vec3,
+    fov_y_rad: f32,
+    aspect: f32,
+    cloud_time: f32,
+) -> Option<crate::world_gpu::SkySettings> {
+    if dim != Dim::Overworld {
+        return None;
+    }
+    let fl = forward.length();
+    if fl < 1e-5 {
+        return None;
+    }
+    let f = forward / fl;
+    let right_raw = f.cross(up_hint);
+    let rl = right_raw.length();
+    if rl < 1e-4 {
+        return None;
+    }
+    let right = right_raw / rl;
+    let up = right.cross(f);
+    let day = crate::time::day_factor(tick);
+    let night = 1.0 - day;
+    let (sx, sy, sz) = crate::time::sun_dir(tick);
+    let (mx, my, mz) = crate::time::moon_dir(tick);
+    // El resplandor solar se apaga con lluvia/tormenta y bajo el horizonte;
+    // la luna solo brilla de noche y con cielo despejado.
+    let sun_vis = if precip {
+        0.0
+    } else {
+        let up_t = ((sy + 0.08) / 0.18).clamp(0.0, 1.0);
+        (0.30 + 0.70 * sy.max(0.0)) * up_t * (0.35 + 0.65 * day)
+    };
+    let moon_vis = if precip {
+        0.0
+    } else {
+        let up_t = ((my + 0.08) / 0.18).clamp(0.0, 1.0);
+        up_t * night * 0.85
+    };
+    let tan_y = (fov_y_rad * 0.5).tan().max(0.05);
+    let tan_x = tan_y * aspect.max(0.1);
+    let storm_fx = if storm {
+        1.0
+    } else if precip {
+        0.55
+    } else {
+        0.0
+    };
+    Some(crate::world_gpu::SkySettings {
+        sky_color,
+        day,
+        night,
+        cloud_cover: cloud_cover(precip, storm),
+        storm: storm_fx,
+        time: cloud_time.max(0.0),
+        sun_dir: [sx, sy, sz],
+        sun_intensity: sun_vis,
+        moon_dir: [mx, my, mz],
+        moon_intensity: moon_vis,
+        cam_right: [right.x, right.y, right.z],
+        cam_up: [up.x, up.y, up.z],
+        cam_forward: [f.x, f.y, f.z],
+        tan_x,
+        tan_y,
+    })
 }
 
 /// Proyecta el Sol (de día) o la Luna (de noche) a UV del render target para
@@ -460,7 +626,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quality_toggle_cycles_three_presets_and_parses_tokens() {
+    fn quality_toggle_cycles_four_presets_and_parses_tokens() {
         assert_eq!(GraphicsQuality::default(), GraphicsQuality::Classic);
         assert_eq!(GraphicsQuality::Classic.name(), "classic");
         assert_eq!(GraphicsQuality::Enhanced.name(), "enhanced");
@@ -468,12 +634,16 @@ mod tests {
         assert_eq!(GraphicsQuality::Classic.label(), "Clásico");
         assert_eq!(GraphicsQuality::Enhanced.label(), "Mejorado");
         assert_eq!(GraphicsQuality::High.label(), "Alto");
+        assert_eq!(GraphicsQuality::Ultra.name(), "ultra");
+        assert_eq!(GraphicsQuality::Ultra.label(), "Ultra");
         let q1 = GraphicsQuality::Classic.next();
         let q2 = q1.next();
         let q3 = q2.next();
+        let q4 = q3.next();
         assert_eq!(q1, GraphicsQuality::Enhanced);
         assert_eq!(q2, GraphicsQuality::High);
-        assert_eq!(q3, GraphicsQuality::Classic);
+        assert_eq!(q3, GraphicsQuality::Ultra);
+        assert_eq!(q4, GraphicsQuality::Classic);
 
         assert_eq!(
             GraphicsQuality::from_token("classic"),
@@ -492,7 +662,9 @@ mod tests {
             Some(GraphicsQuality::High)
         );
         assert_eq!(GraphicsQuality::from_token("alto"), Some(GraphicsQuality::High));
-        assert_eq!(GraphicsQuality::from_token("ultra"), None);
+        assert_eq!(GraphicsQuality::from_token("ultra"), Some(GraphicsQuality::Ultra));
+        assert_eq!(GraphicsQuality::from_token("Cinemático"), Some(GraphicsQuality::Ultra));
+        assert_eq!(GraphicsQuality::from_token("extremo"), Some(GraphicsQuality::Ultra));
     }
 
     #[test]
@@ -511,7 +683,7 @@ mod tests {
         assert_eq!(v.sharpen, 0.0);
         assert_eq!(v.tone_map, 0.0);
         assert_eq!(v.film_grain, 0.0);
-        let u = v.postprocess_uniforms(1.5, [1.0 / 1280.0, 1.0 / 720.0], [0.0; 4], [0.0; 4]);
+        let u = v.postprocess_uniforms(1.5, [1.0 / 1280.0, 1.0 / 720.0], [0.0; 4], [0.0; 4], [0.0; 4]);
         assert_eq!(u.grade_tint, [1.0, 1.0, 1.0, 0.0]);
         assert_eq!(u.grade_adjust, [1.0, 1.0, 1.0, 0.0]);
         assert_eq!(u.water_color[3], 0.0);
@@ -521,6 +693,7 @@ mod tests {
         assert_eq!(u.detail_params, [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(u.screen_fx, [0.0; 4]);
         assert_eq!(u.texel_size[0], 1.0 / 1280.0);
+        assert_eq!(u.ultra_params, [0.0; 4]);
     }
 
     #[test]
@@ -573,7 +746,13 @@ mod tests {
         assert!(water.water_amount > 0.2 && water.water_amount < 0.5);
         assert_eq!(water.water_wobble, 1.0);
         assert!(water.vignette >= 0.26);
-        let u = water.postprocess_uniforms(3.0, [0.001, 0.002], [0.25, 0.5, 0.75, 0.0], [0.0; 4]);
+        let u = water.postprocess_uniforms(
+            3.0,
+            [0.001, 0.002],
+            [0.25, 0.5, 0.75, 0.0],
+            [0.0; 4],
+            [0.0; 4],
+        );
         assert!(u.water_color[3] > 0.2);
         assert_eq!(u.fx_params[0], 3.0);
         assert_eq!(u.fx_params[1], 1.0);
@@ -594,7 +773,7 @@ mod tests {
         assert!(h.fog_strength > e.fog_strength && h.fog_strength <= 1.0);
         assert!(h.vignette >= e.vignette && h.vignette < 0.4);
         let sun_test = [0.25, 0.75, 0.8, 1.0];
-        let land_u = h.postprocess_uniforms(0.0, [0.001, 0.0005], [0.0; 4], sun_test);
+        let land_u = h.postprocess_uniforms(0.0, [0.001, 0.0005], [0.0; 4], sun_test, [0.0; 4]);
         assert_eq!(land_u.detail_params[0], h.sharpen);
         assert_eq!(land_u.sun_params, sun_test);
         assert!((land_u.texel_size[2] - 0.5).abs() < 1e-5, "aspecto en TexelSize.z");
@@ -623,6 +802,140 @@ mod tests {
             VisualAtmosphere::for_quality(GraphicsQuality::High, Dim::End, 6000, false, false, false),
             VisualAtmosphere::high(Dim::End, 6000, false, false, false)
         );
+    }
+
+    #[test]
+    fn look_motion_delta_detects_turns_and_ignores_teleports() {
+        let fwd = Vec3::new(0.0, 0.0, -1.0);
+        assert_eq!(look_motion_delta(fwd, fwd), [0.0, 0.0]);
+        let right_turn = Vec3::new(0.1, 0.0, -1.0);
+        let d = look_motion_delta(fwd, right_turn);
+        assert!(d[0] > 0.05, "giro a la derecha positivo: {:?}", d);
+        assert!(d[1].abs() < 1e-4);
+        let up_turn = Vec3::new(0.0, 0.1, -1.0);
+        let du = look_motion_delta(fwd, up_turn);
+        assert!(du[1] > 0.05, "giro hacia arriba positivo: {:?}", du);
+        assert!(du[0].abs() < 1e-4);
+        // Teletransporte / cambio brusco de orientación → sin blur.
+        assert_eq!(
+            look_motion_delta(fwd, Vec3::new(1.0, 0.0, 0.0)),
+            [0.0, 0.0]
+        );
+        assert_eq!(look_motion_delta(fwd, Vec3::ZERO), [0.0, 0.0]);
+        assert_eq!(look_motion_delta(Vec3::Y, -Vec3::Y), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn ultra_extends_high_and_builds_procedural_sky_only_in_overworld() {
+        let h = VisualAtmosphere::high(Dim::Overworld, 6000, false, false, false);
+        let u = VisualAtmosphere::ultra(Dim::Overworld, 6000, false, false, false);
+        assert!(u.bloom_strength > h.bloom_strength);
+        assert!(u.bloom_threshold < h.bloom_threshold);
+        assert!(u.bloom_radius > h.bloom_radius);
+        assert!(u.sharpen >= h.sharpen);
+        assert!(u.tone_map >= h.tone_map);
+        assert!(u.film_grain >= h.film_grain);
+        assert_eq!(
+            VisualAtmosphere::for_quality(
+                GraphicsQuality::Ultra,
+                Dim::Nether,
+                6000,
+                false,
+                false,
+                false
+            ),
+            VisualAtmosphere::ultra(Dim::Nether, 6000, false, false, false)
+        );
+        let uparams = [1.0, 0.0035, 0.004, -0.002];
+        let pu = u.postprocess_uniforms(2.0, [0.001, 0.001], [0.0; 4], [0.0; 4], uparams);
+        assert_eq!(pu.ultra_params, uparams);
+
+        assert_eq!(cloud_cover(false, false), 0.31);
+        assert!(cloud_cover(true, false) > cloud_cover(false, false));
+        assert!(cloud_cover(true, true) > cloud_cover(true, false));
+
+        let fwd = Vec3::new(0.0, 0.0, -1.0);
+        let clear = sky_settings(
+            Dim::Overworld,
+            6000,
+            false,
+            false,
+            [0.55, 0.78, 0.95],
+            fwd,
+            Vec3::Y,
+            70.0f32.to_radians(),
+            16.0 / 9.0,
+            12.0,
+        )
+        .expect("cielo Overworld");
+        assert!(clear.day > 0.99 && clear.night < 0.01);
+        assert!(clear.sun_intensity > 0.4, "sol visible de día");
+        assert!(clear.cloud_cover > 0.2 && clear.cloud_cover < 0.6);
+        assert!((clear.cam_right[0] - 1.0).abs() < 1e-4, "derecha = +X mirando a -Z");
+        assert!((clear.cam_up[1] - 1.0).abs() < 1e-4);
+        assert!(clear.tan_x > clear.tan_y, "16:9 ensancha el eje horizontal");
+        assert_eq!(clear.time, 12.0);
+
+        let storm = sky_settings(
+            Dim::Overworld,
+            6000,
+            true,
+            true,
+            [0.2, 0.2, 0.25],
+            fwd,
+            Vec3::Y,
+            70.0f32.to_radians(),
+            16.0 / 9.0,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(storm.sun_intensity, 0.0, "sin sol con tormenta");
+        assert_eq!(storm.moon_intensity, 0.0);
+        assert!(storm.storm > 0.9 && storm.cloud_cover > 0.9);
+
+        let night = sky_settings(
+            Dim::Overworld,
+            18000,
+            false,
+            false,
+            [0.01, 0.02, 0.05],
+            fwd,
+            Vec3::Y,
+            70.0f32.to_radians(),
+            16.0 / 9.0,
+            0.0,
+        )
+        .unwrap();
+        assert!(night.day < 0.01 && night.night > 0.99);
+        assert!(night.moon_intensity > 0.1, "luna visible de noche");
+        assert_eq!(night.sun_intensity, 0.0, "sol bajo el horizonte");
+
+        assert!(sky_settings(
+            Dim::Nether,
+            6000,
+            false,
+            false,
+            [0.15, 0.02, 0.02],
+            fwd,
+            Vec3::Y,
+            70.0f32.to_radians(),
+            16.0 / 9.0,
+            0.0,
+        )
+        .is_none());
+        assert!(sky_settings(
+            Dim::Overworld,
+            6000,
+            false,
+            false,
+            [0.55, 0.78, 0.95],
+            Vec3::ZERO,
+            Vec3::Y,
+            70.0f32.to_radians(),
+            16.0 / 9.0,
+            0.0,
+        )
+        .is_none());
     }
 
     #[test]

@@ -362,6 +362,7 @@ uniform vec4 DetailParams;
 uniform vec4 ScreenFx;
 uniform vec4 TexelSize;
 uniform vec4 SunParams;
+uniform vec4 UltraParams;
 
 float luma(vec3 c) {
     return dot(c, vec3(0.299, 0.587, 0.114));
@@ -450,11 +451,13 @@ void main() {
     gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 }"#;
 
-/// Fragment shader 2D de postproceso «Alto» (Fases 1–4, GLSL 100):
+/// Fragment shader 2D de postproceso «Alto/Ultra» (Fases 1–5, GLSL 100):
 /// FXAA, bloom multi-pase (muestreado como `BloomTex`), nitidez unsharp,
 /// mapeo tonal fílmico, gradación, agua con mayor ondulación, distorsión
 /// térmica al arder, viñeta, daño/fuego, grano de película determinista y
-/// halo solar/lunar con destello anamórfico y halos de lente.
+/// halo solar/lunar con destello anamórfico y halos de lente. Con
+/// `UltraParams.x = 1` (preset Ultra) añade motion blur de cámara,
+/// aberración cromática, rayos desde el bloom, cáusticas y split-tone.
 pub const POSTPROCESS_HIGH_FRAGMENT_SHADER: &str = r#"#version 100
 precision mediump float;
 varying mediump vec2 uv;
@@ -471,9 +474,14 @@ uniform vec4 DetailParams;
 uniform vec4 ScreenFx;
 uniform vec4 TexelSize;
 uniform vec4 SunParams;
+uniform vec4 UltraParams;
 
 float luma(vec3 c) {
     return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 baseCol(vec2 p) {
+    return texture2D(Texture, p).rgb * color.rgb;
 }
 
 vec3 toneMap(vec3 x) {
@@ -497,7 +505,33 @@ void main() {
     p.x += sin(uv.y * 70.0 + FxParams.x * 13.0) * 0.0012 * heat;
     p.y += cos(uv.x * 60.0 + FxParams.x * 11.0) * 0.0008 * heat;
     mediump vec2 ts = TexelSize.xy;
-    vec3 center = texture2D(Texture, p).rgb * color.rgb;
+    // Ultra (Fase 5): motion blur de cámara (5 muestras a lo largo del
+    // vector de giro) y aberración cromática radial (canales R/B
+    // desplazados hacia los bordes). En Alto puro UltraParams.x = 0 y se
+    // toma una sola muestra, idéntica a antes.
+    vec3 center;
+    if (UltraParams.x > 0.5) {
+        vec2 mb = UltraParams.zw;
+        if (dot(mb, mb) > 0.00000036) {
+            center = baseCol(p - mb * 0.5)
+                + baseCol(p - mb * 0.25)
+                + baseCol(p)
+                + baseCol(p + mb * 0.25)
+                + baseCol(p + mb * 0.5);
+            center *= 0.2;
+        } else {
+            center = baseCol(p);
+        }
+        if (UltraParams.y > 0.0) {
+            vec2 qca = (uv - vec2(0.5)) * vec2(2.0);
+            float qlen = clamp(dot(qca, qca), 0.0, 1.4);
+            vec2 ca = (uv - vec2(0.5)) * UltraParams.y * (0.35 + 0.65 * qlen);
+            center.r = baseCol(p + ca).r;
+            center.b = baseCol(p - ca).b;
+        }
+    } else {
+        center = baseCol(p);
+    }
     vec3 scene = center;
 
     // FXAA 3.11 simplificado (8 muestras).
@@ -544,6 +578,26 @@ void main() {
     // resolución, ver `run_bloom_chain`) muestreado con filtro lineal.
     scene += texture2D(BloomTex, uv).rgb * BloomParams.y;
 
+    // Ultra (Fase 5): rayos crepusculares suaves reutilizando el bloom ya
+    // difuminado en cuarto de resolución (sin cuadrados fantasma): 8
+    // muestras radiales desde el píxel hacia el Sol/Luna. Solo aportan los
+    // brillos extraídos por el bloom, así que los haces salen del astro y
+    // de fuentes muy brillantes.
+    if (UltraParams.x > 0.5 && SunParams.z > 0.001) {
+        vec2 to_sun = SunParams.xy - uv;
+        vec3 shafts = vec3(0.0);
+        shafts += texture2D(BloomTex, uv + to_sun * 0.125).rgb;
+        shafts += texture2D(BloomTex, uv + to_sun * 0.250).rgb;
+        shafts += texture2D(BloomTex, uv + to_sun * 0.375).rgb;
+        shafts += texture2D(BloomTex, uv + to_sun * 0.500).rgb;
+        shafts += texture2D(BloomTex, uv + to_sun * 0.625).rgb;
+        shafts += texture2D(BloomTex, uv + to_sun * 0.750).rgb;
+        shafts += texture2D(BloomTex, uv + to_sun * 0.875).rgb;
+        shafts += texture2D(BloomTex, SunParams.xy).rgb;
+        shafts *= 0.125;
+        scene += shafts * vec3(1.0, 0.89, 0.70) * 0.60 * SunParams.z;
+    }
+
     // Fase 4 (Alto): halo solar/lunar, destello anamórfico y halos de
     // lente. Todo procedural (sin texturas extra): da un acabado óptico
     // claramente distinto al mirar al cielo sin los artefactos de muestreo
@@ -581,6 +635,21 @@ void main() {
     // Fase 3: mapeo tonal fílmico (ACES aproximado) mezclado con la imagen.
     c = mix(c, toneMap(c * 1.02), clamp(DetailParams.y, 0.0, 1.0));
     c = mix(c, WaterColor.rgb, WaterColor.a);
+    // Ultra (Fase 5): cáusticas procedurales bajo el agua.
+    if (UltraParams.x > 0.5 && WaterColor.a > 0.05) {
+        vec2 wuv = uv * vec2(9.0, 5.0) + vec2(FxParams.x * 0.22, -FxParams.x * 0.15);
+        float ca = sin(wuv.x + sin(wuv.y * 1.7 + FxParams.x * 0.5) * 1.1)
+            * sin(wuv.y * 1.3 + sin(wuv.x * 1.2 - FxParams.x * 0.4));
+        c *= 1.0 + ca * 0.07 * clamp(WaterColor.a * 2.2, 0.0, 1.0);
+    }
+    // Ultra (Fase 5): gradación cinematográfica suave (sombras frías,
+    // luces cálidas) solo en este preset.
+    if (UltraParams.x > 0.5) {
+        float tl = luma(c);
+        vec3 cool = c * vec3(0.94, 1.0, 1.07);
+        vec3 warm = c * vec3(1.06, 1.01, 0.94);
+        c = mix(cool, warm, smoothstep(0.15, 0.80, tl));
+    }
 
     mediump vec2 q = (uv - vec2(0.5)) * vec2(2.0);
     float d = length(q);
@@ -606,7 +675,7 @@ void main() {
 
 /// Nombres/orden de los uniforms `vec4` de los materiales de postproceso;
 /// deben coincidir con `MaterialParams::uniforms` y ambos shaders.
-pub const POSTPROCESS_UNIFORMS: [&str; 9] = [
+pub const POSTPROCESS_UNIFORMS: [&str; 10] = [
     "GradeTint",
     "GradeAdjust",
     "WaterColor",
@@ -616,6 +685,7 @@ pub const POSTPROCESS_UNIFORMS: [&str; 9] = [
     "ScreenFx",
     "TexelSize",
     "SunParams",
+    "UltraParams",
 ];
 
 /// Construye el material 2D de postproceso: `high = false` → «Mejorado»
@@ -1088,9 +1158,14 @@ pub struct Boot {
     /// 100 = directo (sin render target, como siempre). NO se persiste.
     pub render_scale_pct: u32,
     /// Shaders opcionales: preset de calidad gráfica seleccionable en
-    /// Opciones (Clásico por defecto, Mejorado o Alto) o vía `MC_GRAPHICS`.
-    /// NO se persiste.
+    /// Opciones (Clásico por defecto, Mejorado, Alto o Ultra) o vía
+    /// `MC_GRAPHICS`. NO se persiste.
     pub graphics_quality: GraphicsQuality,
+    /// Mirada del frame anterior (para el motion blur de cámara de Ultra).
+    /// Transitorio de sesión. NO se persiste.
+    pub prev_forward: Option<(f32, f32, f32)>,
+    /// Vector suavizado de motion blur de cámara en UV (Ultra).
+    pub cam_blur: [f32; 2],
     /// Última vida vista por el render para disparar el destello de daño
     /// del postproceso (transitorio de sesión). NO se persiste.
     pub last_health: i32,
@@ -1507,6 +1582,8 @@ impl Boot {
                 .ok()
                 .and_then(|s| GraphicsQuality::from_token(&s))
                 .unwrap_or(GraphicsQuality::Classic),
+            prev_forward: None,
+            cam_blur: [0.0, 0.0],
             last_health: MAX_HEALTH,
             hurt_flash: 0.0,
             world_rt: None,
@@ -1583,13 +1660,16 @@ impl Boot {
         }
         let quality = self.graphics_quality;
         let enhanced = quality != GraphicsQuality::Classic;
+        let ultra_on = quality == GraphicsQuality::Ultra;
         let bloom_ready = self.postprocess_high_material.is_some()
             && self.bloom_bright_material.is_some()
             && self.bloom_blur_material.is_some();
         let postprocess_active = match quality {
             GraphicsQuality::Classic => false,
             GraphicsQuality::Enhanced => self.postprocess_material.is_some(),
-            GraphicsQuality::High => bloom_ready || self.postprocess_material.is_some(),
+            GraphicsQuality::High | GraphicsQuality::Ultra => {
+                bloom_ready || self.postprocess_material.is_some()
+            }
         };
         // Fase 2: destello de daño reciente (decae con tiempo real).
         let frame_dt_vis = get_frame_time().clamp(0.0, 0.05);
@@ -1711,6 +1791,55 @@ impl Boot {
             self.cam.fovy,
             screen_width().max(1.0) / screen_height().max(1.0),
         );
+        // Ultra (Fase 5): vector de giro de cámara suavizado → motion blur.
+        // La mirada actual se proyecta sobre la base derecha/arriba de la
+        // vista; saltos grandes (teletransporte/carga) se descartan.
+        let cur_fwd = self.player.forward();
+        let look_delta = if let Some((px, py, pz)) = self.prev_forward {
+            crate::graphics::look_motion_delta(vec3(px, py, pz), cur_fwd)
+        } else {
+            [0.0, 0.0]
+        };
+        self.prev_forward = Some((cur_fwd.x, cur_fwd.y, cur_fwd.z));
+        let tx_blur = (look_delta[0] * 0.55).clamp(-0.012, 0.012);
+        let ty_blur = (look_delta[1] * 0.55).clamp(-0.012, 0.012);
+        self.cam_blur[0] = self.cam_blur[0] * 0.58 + tx_blur * 0.42;
+        self.cam_blur[1] = self.cam_blur[1] * 0.58 + ty_blur * 0.42;
+        if self.cam_blur[0].abs() < 1e-5 {
+            self.cam_blur[0] = 0.0;
+        }
+        if self.cam_blur[1].abs() < 1e-5 {
+            self.cam_blur[1] = 0.0;
+        }
+        let ultra_params = if ultra_on {
+            [1.0, 0.0035, self.cam_blur[0], self.cam_blur[1]]
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        };
+        let wind = if ultra_on && self.dim == Dim::Overworld {
+            world_gpu::WindSettings {
+                time: self.frame as f32 / 60.0,
+                strength: 1.0,
+            }
+        } else {
+            world_gpu::WindSettings::default()
+        };
+        let sky_view = if ultra_on {
+            crate::graphics::sky_settings(
+                self.dim,
+                self.time.tick,
+                weather_fx.precip,
+                weather_fx.storm,
+                [sr, sg, sb],
+                cur_fwd,
+                Vec3::Y,
+                self.cam.fovy,
+                screen_width().max(1.0) / screen_height().max(1.0),
+                self.frame as f32 / 60.0,
+            )
+        } else {
+            None
+        };
         // Optimización (escala de render, Opciones): con <100 % el mundo 3D
         // se dibuja en un render target con profundidad de tamaño reducido y
         // se escala a la ventana antes del HUD (menos relleno en iGPU /
@@ -1786,6 +1915,8 @@ impl Boot {
             self.cam.matrix(),
             eye,
             fog,
+            wind,
+            sky_view,
             rt_pass.map(|pass| (pass, (sr, sg, sb))),
             &self.chunk_stream.active,
             self.world.chunk_positions(),
@@ -2007,7 +2138,7 @@ impl Boot {
                     GraphicsQuality::Enhanced => {
                         self.postprocess_material.clone().map(|m| (m, false))
                     }
-                    GraphicsQuality::High => {
+                    GraphicsQuality::High | GraphicsQuality::Ultra => {
                         if high_ready {
                             self.postprocess_high_material.clone().map(|m| (m, true))
                         } else {
@@ -2028,6 +2159,7 @@ impl Boot {
                     texel,
                     screen_fx,
                     sun_params,
+                    ultra_params,
                 );
                 if is_high {
                     if let Some(bloom_tex) = self.run_bloom_chain(&rt.texture, u.bloom_params) {
@@ -2043,6 +2175,7 @@ impl Boot {
                 mat.set_uniform("ScreenFx", u.screen_fx);
                 mat.set_uniform("TexelSize", u.texel_size);
                 mat.set_uniform("SunParams", u.sun_params);
+                mat.set_uniform("UltraParams", u.ultra_params);
                 gl_use_material(&mat);
                 draw_texture_ex(
                     &rt.texture,
@@ -11428,10 +11561,11 @@ mod tests {
         // textures.rs). Por eso el umbral 0.5 es correcto.
     }
 
-    /// Shaders opcionales Fases 1–4: ambos postprocesos declaran los nueve
+    /// Shaders opcionales Fases 1–5: ambos postprocesos declaran los diez
     /// uniforms `vec4` y el sampler del render target; Mejorado aplica
-    /// bloom/FXAA/agua/daño y Alto añade bloom multi-pase, nitidez, mapeo
-    /// tonal, grano, distorsión térmica y rayos crepusculares.
+    /// bloom/FXAA/agua/daño, Alto añade bloom multi-pase, nitidez, mapeo
+    /// tonal, grano, distorsión térmica y halo solar, y Ultra añade motion
+    /// blur, aberración cromática y rayos crepusculares desde el bloom.
     #[test]
     fn postprocess_shaders_declare_uniforms_and_phase2_phase3_effects() {
         for needle in [
@@ -11459,7 +11593,8 @@ mod tests {
                 "DetailParams",
                 "ScreenFx",
                 "TexelSize",
-                "SunParams"
+                "SunParams",
+                "UltraParams"
             ]
         );
         for frag in [POSTPROCESS_FRAGMENT_SHADER, POSTPROCESS_HIGH_FRAGMENT_SHADER] {
@@ -11516,6 +11651,25 @@ mod tests {
         assert!(high.contains("exp(-sd * 18.0)"), "halo solar");
         assert!(high.contains("exp(-abs(sp.y) * 90.0)"), "destello anamórfico");
         assert!(high.contains("TexelSize.z"), "aspecto para el halo");
+        // Ultra (Fase 5): motion blur, aberración cromática y rayos desde bloom.
+        assert!(high.contains("vec3 baseCol(vec2 p)"));
+        assert!(high.contains("if (UltraParams.x > 0.5)"), "modo Ultra");
+        assert!(high.contains("baseCol(p - mb * 0.5)"), "motion blur 5 taps");
+        assert!(high.contains("baseCol(p + mb * 0.5)"));
+        assert!(high.contains("center *= 0.2;"));
+        assert!(high.contains("center.r = baseCol(p + ca).r;"), "aberración R");
+        assert!(high.contains("center.b = baseCol(p - ca).b;"), "aberración B");
+        assert!(high.contains("UltraParams.y > 0.0"));
+        assert!(high.contains("UltraParams.x > 0.5 && SunParams.z > 0.001"), "rayos Ultra");
+        assert_eq!(high.matches("texture2D(BloomTex").count(), 9, "1 bloom + 8 rayos");
+        assert!(high.contains("uv + to_sun * 0.125"));
+        assert!(high.contains("uv + to_sun * 0.875"));
+        assert!(high.contains("texture2D(BloomTex, SunParams.xy)"));
+        assert!(high.contains("* 0.60 * SunParams.z"));
+        assert!(high.contains("UltraParams.x > 0.5 && WaterColor.a > 0.05"), "cáusticas");
+        assert!(high.contains("vec2 wuv = uv * vec2(9.0, 5.0)"), "patrón de cáusticas");
+        assert!(high.contains("vec3 cool = c * vec3(0.94, 1.0, 1.07)"), "split-tone");
+        assert!(high.contains("smoothstep(0.15, 0.80, tl)"));
     }
 
     /// Armas/ítems en la mano: el sprite es grande (no «enano»), está en
