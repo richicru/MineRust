@@ -97,6 +97,17 @@ pub const CREEPER_CANCEL_DIST: f32 = 5.0;
 // --- Enfriamientos y temporizadores (ticks de juego) ---
 /// Invulnerabilidad tras recibir daño: 10 ticks (wiki Damage/Hurt).
 pub const HURT_COOLDOWN: u32 = 10;
+/// Duración de la animación de daño de un mob (tinte rojo + inclinación +
+/// squash): 12 ticks = 0,6 s. Independiente de la inmunidad de 10 ticks para
+/// que el golpe se vea aunque el siguiente llegue pronto.
+pub const HURT_ANIM_TICKS: u32 = 12;
+/// Inclinación máxima (radianes) del modelo al recibir un golpe: el mob se
+/// echa hacia atrás en la dirección del empuje (efecto visual de impacto).
+pub const HURT_TILT_RAD: f32 = 0.24;
+/// Distancia máxima (bloques) entre `prev_pos` y `pos` que se interpola al
+/// renderizar. Saltos mayores (teleport de Enderman, dragón, comandos IA)
+/// se dibujan directamente en `pos` para no atravesar el mundo.
+pub const INTERP_SNAP_DIST: f32 = 4.0;
 /// Enfriamiento del daño por contacto: 20 ticks (1 golpe/s).
 pub const ATTACK_COOLDOWN: u32 = 20;
 /// Rebalanceo pedido por el usuario (17-dic-2026): «los animales y mobs
@@ -1168,8 +1179,19 @@ pub struct Mob {
     /// Posición de los pies (centro de la base de la caja).
     pub pos: Vec3,
     pub vel: Vec3,
+    /// Posición al inicio del último tick: el render interpola
+    /// `prev_pos → pos` con el acumulador de ticks para que el movimiento a
+    /// 20 Hz se vea fluido a 60 FPS (sin tirones). Runtime, no persiste.
+    pub prev_pos: Vec3,
     /// Orientación horizontal (radianes).
     pub yaw: f32,
+    /// Yaw al inicio del último tick (interpolación angular con arco corto).
+    pub prev_yaw: f32,
+    /// Ticks restantes de la animación visual de daño (0 = normal).
+    pub hurt_anim: u32,
+    /// Dirección horizontal normalizada del empujón recibido (usada para
+    /// inclinar el modelo en la animación de daño; ZERO si no hubo).
+    pub hurt_dir: Vec3,
     pub health: i32,
     pub on_ground: bool,
     /// Celda de los pies pisoteada en el tick anterior (Fase 18A;
@@ -1290,6 +1312,39 @@ pub struct Mob {
     /// Creeper to die"). Los mobs NO se persisten (save.rs) → campo
     /// transitorio. Los demás kinds lo ignoran (siempre false).
     pub charged: bool,
+}
+
+impl Mob {
+    /// Pose visual interpolada para el render. `alpha` = fracción del tick
+    /// actual ([`MobManager::interp_alpha`]). Un salto mayor que
+    /// [`INTERP_SNAP_DIST`] (teleport/IA) se dibuja directo en `pos`.
+    /// El yaw interpola por el arco angular más corto (evita el salto
+    /// 179° ↔ −179°).
+    pub fn pose_at(&self, alpha: f32) -> (Vec3, f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        let delta = self.pos - self.prev_pos;
+        if delta.length_squared() > INTERP_SNAP_DIST * INTERP_SNAP_DIST {
+            return (self.pos, self.yaw);
+        }
+        let pos = self.prev_pos + delta * a;
+        let tau = std::f32::consts::TAU;
+        let pi = std::f32::consts::PI;
+        let mut dyaw = (self.yaw - self.prev_yaw + pi).rem_euclid(tau) - pi;
+        if !dyaw.is_finite() {
+            dyaw = 0.0;
+        }
+        (pos, self.prev_yaw + dyaw * a)
+    }
+
+    /// Intensidad 0..1 de la animación de daño interpolada (para el tinte
+    /// rojo y la inclinación/squash de `draw_mob_model`).
+    pub fn hurt_amount(&self, alpha: f32) -> f32 {
+        if self.hurt_anim == 0 {
+            return 0.0;
+        }
+        ((self.hurt_anim as f32 - alpha.clamp(0.0, 1.0)) / HURT_ANIM_TICKS as f32)
+            .clamp(0.0, 1.0)
+    }
 }
 
 /// Una flecha en el aire (wiki Arrow 2011 / Bow 2011 — la página Arrow
@@ -1509,6 +1564,16 @@ impl MobManager {
 
     pub fn mobs(&self) -> &[Mob] {
         &self.mobs
+    }
+
+    /// Fracción 0..1 del tick de simulación ya transcurrida: la usa el
+    /// render para interpolar posiciones/yaw de mobs entre ticks de 20 Hz.
+    pub fn interp_alpha(&self) -> f32 {
+        if TICK_DT <= 0.0 {
+            0.0
+        } else {
+            (self.tick_acc / TICK_DT).clamp(0.0, 1.0)
+        }
     }
 
     pub fn arrows(&self) -> &[Arrow] {
@@ -1770,12 +1835,17 @@ impl MobManager {
         } else {
             0
         };
+        let yaw = self.rng.f01() * std::f32::consts::TAU - std::f32::consts::PI;
         self.mobs.push(Mob {
             id,
             kind,
             pos,
             vel: Vec3::ZERO,
-            yaw: self.rng.f01() * std::f32::consts::TAU - std::f32::consts::PI,
+            prev_pos: pos,
+            yaw,
+            prev_yaw: yaw,
+            hurt_anim: 0,
+            hurt_dir: Vec3::ZERO,
             health: st.health,
             on_ground: false,
             trample_cell: None,
@@ -1932,6 +2002,17 @@ impl MobManager {
         let kind = self.mobs[i].kind;
         self.mobs[i].health -= damage;
         self.mobs[i].hurt_cooldown = HURT_COOLDOWN;
+        // Animación de golpe: tinte rojo + inclinación/squash en el render
+        // (12 ticks). La dirección del empuje se guarda para inclinar el
+        // modelo hacia atrás; si el golpe no trae knockback (cactus/efectos)
+        // solo se aplica el flash/squash.
+        self.mobs[i].hurt_anim = HURT_ANIM_TICKS;
+        let hk = vec3(knockback.x, 0.0, knockback.z);
+        self.mobs[i].hurt_dir = if hk.length_squared() > 1e-5 {
+            hk.normalize()
+        } else {
+            Vec3::ZERO
+        };
         // Fase 14C: el End Crystal es estacionario — el knockback no lo
         // mueve (el resto de mobs, incluido el dragón, sí).
         if kind != MobKind::EndCrystal {
@@ -2624,6 +2705,13 @@ impl MobManager {
     ) {
         self.ticks += 1;
 
+        // Interpolación de render: guardar la pose del inicio del tick. El
+        // dibujo mezcla prev→pos con `tick_acc / TICK_DT` (20 Hz → 60 FPS).
+        for m in self.mobs.iter_mut() {
+            m.prev_pos = m.pos;
+            m.prev_yaw = m.yaw;
+        }
+
         // Eventos acumulados durante el recorrido de mobs.
         let mut deaths: Vec<usize> = Vec::new();
         let mut eggs: Vec<Vec3> = Vec::new();
@@ -2814,6 +2902,9 @@ impl MobManager {
                 let m = &mut self.mobs[i];
                 if m.hurt_cooldown > 0 {
                     m.hurt_cooldown -= 1;
+                }
+                if m.hurt_anim > 0 {
+                    m.hurt_anim -= 1;
                 }
                 // Fase 22A: daño de contacto con cactus (1 HP cada 10
                 // ticks — la inmunidad `hurt_cooldown` hace de
@@ -9435,6 +9526,87 @@ mod tests {
         let z = mgr.spawn_at(MobKind::Zombie, center + vec3(0.5, -1.0, 0.0));
         mgr.splash_burst(center, items::SPLASH_SLOWNESS, &w, &mut p, &mut drops);
         assert!(mgr.mobs().iter().find(|m| m.id == z).unwrap().effects.slowness.is_some());
+    }
+
+    #[test]
+    fn mobs_render_pose_interpolates_and_snaps_teleports() {
+        let mut mgr = MobManager::new(900);
+        let id = mgr.spawn_at(MobKind::Pig, vec3(10.0, 20.0, 10.0));
+        let i = mgr.find(id).unwrap();
+        let m = &mut mgr.mobs[i];
+        m.prev_pos = vec3(10.0, 20.0, 10.0);
+        m.pos = vec3(10.0, 20.0, 12.0);
+        m.prev_yaw = 3.0;
+        m.yaw = -3.0;
+        let (p0, y0) = m.pose_at(0.0);
+        assert!((p0.z - 10.0).abs() < 1e-5, "alpha 0 = prev_pos");
+        assert!((y0 - 3.0).abs() < 1e-5);
+        let (p5, y5) = m.pose_at(0.5);
+        assert!((p5.z - 11.0).abs() < 1e-5, "alpha 0.5 = punto medio");
+        // 3.0 → −3.0 por el arco corto pasa por π (no por 0).
+        assert!(y5 > 3.1 && y5 < 3.19, "yaw interpola arco corto: {}", y5);
+        let (p1, _) = m.pose_at(1.0);
+        assert!((p1.z - 12.0).abs() < 1e-5, "alpha 1 = pos");
+        // Un teleport (salto > INTERP_SNAP_DIST) no se interpola.
+        m.prev_pos = vec3(0.0, 20.0, 0.0);
+        m.pos = vec3(50.0, 20.0, 50.0);
+        let (ps, _) = m.pose_at(0.5);
+        assert_eq!(ps, m.pos, "teleport se dibuja directo");
+        // Sin animación de daño no hay intensidad.
+        assert_eq!(m.hurt_amount(0.0), 0.0);
+    }
+
+    #[test]
+    fn mobs_hit_adds_hurt_animation_and_smooth_knockback() {
+        let mut w = test_world();
+        let h = platform(&mut w, 92, 100, 92, 100);
+        let mut p = test_player(&w);
+        let mut mgr = MobManager::new(901);
+        let mut drops = DropManager::new();
+        let t = noon();
+        let y = h as f32 + 1.0;
+        let id = mgr.spawn_at(MobKind::Squid, vec3(96.5, y, 96.5));
+        let x0 = mgr.get(id).unwrap().pos.x;
+        let died = mgr.hit_mob(id, 1, vec3(4.0, 0.0, 0.0), &mut drops, 0);
+        assert!(!died);
+        {
+            let m = mgr.get(id).unwrap();
+            assert_eq!(m.hurt_anim, HURT_ANIM_TICKS, "golpe activa animación");
+            assert!((m.hurt_amount(0.0) - 1.0).abs() < 1e-5);
+            assert!((m.hurt_dir.x - 1.0).abs() < 1e-4, "dirección del empuje");
+            assert_eq!(m.hurt_dir.y, 0.0);
+        }
+        mgr.tick(&mut w, &mut p, &t, &mut drops, &crate::weather::Fx::default());
+        let m = mgr.get(id).unwrap();
+        assert_eq!(m.hurt_anim, HURT_ANIM_TICKS - 1, "la animación decae");
+        assert!(m.vel.x > 0.0, "velocidad horizontal de retroceso");
+        assert!(m.pos.x > x0, "el golpe lo empuja hacia atrás");
+        let (mid, _) = m.pose_at(0.5);
+        assert!(
+            mid.x > x0 && mid.x < m.pos.x,
+            "pose interpolada entre prev y pos ({:.3}..{:.3})",
+            x0,
+            m.pos.x
+        );
+        let moved = m.pos.x - x0;
+        // `update` con dt = medio tick no simula otro tick, pero expone
+        // alpha=0.5 para que el render quede a medio camino.
+        mgr.update(
+            0.025,
+            &mut w,
+            &mut p,
+            &t,
+            &mut drops,
+            &crate::weather::Fx::default(),
+        );
+        assert!((mgr.interp_alpha() - 0.5).abs() < 1e-4, "alpha 0.5");
+        assert!(moved > 0.05, "retroceso visible: {moved}");
+        for _ in 0..HURT_ANIM_TICKS {
+            mgr.tick(&mut w, &mut p, &t, &mut drops, &crate::weather::Fx::default());
+        }
+        let m = mgr.get(id).expect("sigue vivo");
+        assert_eq!(m.hurt_anim, 0, "la animación termina");
+        assert_eq!(m.hurt_amount(0.0), 0.0);
     }
 
 }

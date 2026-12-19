@@ -43,6 +43,11 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Mobs**: cerdo, oveja, vaca, pollo, calamar, zombi, esqueleto, creeper, araña,
   enderman, pigman zombi, ghast, blaze, cubo de magma, slime y jefe final
   (dragón del End con cristales curativos); cría, esquilado, drops y combate.
+  **Movimiento fluido a 60 FPS**: la simulación sigue a 20 Hz pero el render
+  interpola posición y yaw entre ticks (con snap en teletransportes); al
+  recibir un golpe tienen **animación de daño** (tinte rojo, squash e
+  inclinación hacia atrás en la dirección del empuje) y **retroceso físico**
+  suave con fricción.
 - **Multijugador básico y eficiente**: servidor dedicado **headless**
   (`minerust-servidor`, sin ventana ni OpenGL; `./jugar.sh --server`), opción
   **Crear servidor y jugar** en el menú Multijugador y conexión por
@@ -82,9 +87,12 @@ incluye ningún recurso de Mojang/Microsoft.
     - **Mejorado**: niebla atmosférica por dimensión/hora/clima, gradación de
       color suave, viñeta, agua con ondulación/niebla subacuática, **bloom
       suave**, **FXAA** y **viñeta de daño/fuego/salud baja** (GLSL 100).
-    - **Alto**: todo lo anterior con **bloom de doble anillo**, **mapeo tonal
+    - **Alto**: todo lo anterior con **bloom multi-pase** (prefiltro de
+      brillos + blur separable en cuarto de resolución), **mapeo tonal
       fílmico**, **nitidez unsharp**, **grano de película** sutil, mayor
-      ondulación subacuática y **distorsión térmica** al arder.
+      ondulación subacuática, **distorsión térmica** al arder y **halo
+      solar/lunar** con destello anamórfico y halos de lente proyectados
+      según la cámara.
     Clásico mantiene el render original y el fallback `draw_mesh`; Mejorado y
     Alto usan el render target del mundo con postproceso 2D (nunca sobre el HUD)
     y caen con elegancia si el driver no compila algún shader,
@@ -103,8 +111,8 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (18-dic-2026): `cargo test` **709/709**
-> (704 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
+> Estado de pruebas en el último cierre (19-dic-2026): `cargo test` **712/712**
+> (707 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
 > **893/893** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
 > pueden variar al añadir tests.
 
@@ -154,9 +162,10 @@ directo. **Mejorado** (Fases 1+2) aplica niebla en el shader del mundo y un
 postproceso 2D sobre ese render target: tinte de dimensión/hora/clima,
 gradación suave, viñeta, velo/ondulación bajo el agua, bloom suave, FXAA y
 viñeta de daño/fuego/salud baja; nunca sobre el HUD ni los menús. **Alto**
-(Fase 3) usa un shader final más costoso: bloom de doble anillo, mapeo tonal
-fílmico, nitidez unsharp, grano de película determinista, mayor ondulación
-subacuática y distorsión térmica al arder. Clásico mantiene el camino directo
+(Fases 3+4) usa bloom multi-pase en cuarto de resolución, un shader final
+más costoso (mapeo tonal fílmico, nitidez unsharp, grano de película
+determinista, mayor ondulación subacuática, distorsión térmica al arder) y un
+halo solar/lunar con destello anamórfico y halos de lente. Clásico mantiene el camino directo
 y el fallback `draw_mesh` sin cambios; ambos presets avanzados degradan a
 Mejorado/Clásico si el shader no compila. El coste crece de Clásico a Mejorado
 y de Mejorado a Alto (más muestras por píxel y trabajo de shader; el render
@@ -324,7 +333,7 @@ src/
   world.rs         almacenamiento de chunks, variantes, luz, fluidos
   meshing.rs       mallado por chunk, geometrías especiales (antorcha, puerta…)
   world_gpu.rs     renderizador VBO/IB estáticos + pipeline GLSL 100 con fallback y niebla
-  graphics.rs      presets Clásico/Mejorado/Alto, atmósfera y uniformes de postproceso
+  graphics.rs      presets Clásico/Mejorado/Alto, atmósfera, sol/luna y uniformes de postproceso
   textures.rs      atlas procedural (tiles 16×16) e iconos de ítems
   creative.rs      catálogo creativo, categorías, búsqueda y pick block
   biome.rs         biomas deterministas del Overworld
@@ -355,7 +364,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (709 en el último cierre)
+cargo test                 # tests unitarios (712 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 

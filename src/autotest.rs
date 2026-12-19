@@ -1677,10 +1677,13 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     b.render();
     let img_high = get_screen_data();
     img_high.export_png("test_46_graficos_alto.png");
-    let high_rt = b.postprocess_high_material.is_some() && b.world_rt.is_some();
+    let high_rt = b.postprocess_high_material.is_some()
+        && b.world_rt.is_some()
+        && b.bloom_rt.is_some()
+        && b.bloom_tmp_rt.is_some();
     let diff_enh_high = count_diff_pixels(&img_enhanced, &img_high);
     check!(
-        "Fase 3: Alto usa su material (doble bloom/tono/nitidez) y cambia la imagen respecto a Mejorado",
+        "Fase 3+4: Alto usa bloom multi-pase, tono/nitidez/halos solares y cambia la imagen respecto a Mejorado",
         high_rt && diff_enh_high > 3_000
     );
 

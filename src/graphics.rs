@@ -6,16 +6,18 @@
 //!   el shader del mundo, tinte dimensión/hora/clima, postproceso 2D con
 //!   gradación de color, viñeta, agua, bloom suave, FXAA y efectos de
 //!   daño/fuego en pantalla.
-//! - [`GraphicsQuality::High`]: todo lo anterior con un pase final más
-//!   costoso: bloom de doble radio, mapeo tonal fílmico, nitidez adaptativa,
-//!   grano de película sutil, mayor ondulación subacuática y distorsión
-//!   térmica al arder.
+//! - [`GraphicsQuality::High`]: todo lo anterior con bloom **multi-pase**
+//!   (prefiltro + blur separable en cuarto de resolución), mapeo tonal
+//!   fílmico, nitidez adaptativa, grano de película sutil, mayor ondulación
+//!   subacuática, distorsión térmica al arder y **halo solar/lunar con
+//!   destello anamórfico y halos de lente** proyectados desde la cámara.
 //!
 //! La lógica pura (presets, valores, uniformes) vive aquí sin OpenGL para
 //! poder testearse de forma determinista; los shaders están en `main.rs`
 //! (`POSTPROCESS_*`) y en `world_gpu.rs` (niebla del mundo).
 
 use crate::world::Dim;
+use macroquad::prelude::Vec3;
 
 /// Preset de calidad gráfica seleccionable en Opciones.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,8 +98,13 @@ pub struct PostprocessUniforms {
     /// `ScreenFx`: x = destello de daño, y = ardiendo, z = salud baja
     /// (pulso rojo), w reservado.
     pub screen_fx: [f32; 4],
-    /// `TexelSize`: x = 1/ancho, y = 1/alto del render target, z/w reservados.
+    /// `TexelSize`: x = 1/ancho, y = 1/alto del render target, z = aspecto
+    /// (ancho/alto, para halos/rayos), w reservado.
     pub texel_size: [f32; 4],
+    /// `SunParams`: xy = posición del Sol/Luna en UV del render target
+    /// (0..1, origen inferior izquierdo GL), z = intensidad (0 = sin rayos),
+    /// w = visible (1) / oculto (0).
+    pub sun_params: [f32; 4],
 }
 
 /// Parámetros visuales de un frame (fog + grading + agua + postproceso).
@@ -267,9 +274,9 @@ impl VisualAtmosphere {
         v
     }
 
-    /// Atmósfera del preset «Alto» (Fase 1 + 2 + 3): bloom de doble radio,
-    /// mapeo tonal fílmico, nitidez adaptativa, grano sutil y agua/calor más
-    /// expresivos. Consume más muestras de textura y ALU en cada píxel.
+    /// Atmósfera del preset «Alto» (Fases 1–4): bloom multi-pase, mapeo
+    /// tonal fílmico, nitidez adaptativa, grano sutil, agua/calor más
+    /// expresivos y halo/destello solar con halos de lente.
     pub fn high(
         dim: Dim,
         tick: u32,
@@ -278,12 +285,12 @@ impl VisualAtmosphere {
         underwater: bool,
     ) -> Self {
         let mut v = Self::enhanced(dim, tick, precip, storm, underwater);
-        v.bloom_threshold = 0.65;
-        v.bloom_strength = 0.45;
-        v.bloom_radius = 4.0;
-        v.sharpen = 0.28;
+        v.bloom_threshold = 0.60;
+        v.bloom_strength = 0.55;
+        v.bloom_radius = 4.5;
+        v.sharpen = 0.32;
         v.tone_map = 0.65;
-        v.film_grain = 0.010;
+        v.film_grain = 0.008;
         v.saturation = (v.saturation + 0.03).min(1.15);
         v.contrast = (v.contrast + 0.03).min(1.12);
         v.vignette = (v.vignette + 0.03).min(0.34);
@@ -319,6 +326,7 @@ impl VisualAtmosphere {
         time: f32,
         texel: [f32; 2],
         screen_fx: [f32; 4],
+        sun_params: [f32; 4],
     ) -> PostprocessUniforms {
         PostprocessUniforms {
             grade_tint: [
@@ -351,11 +359,83 @@ impl VisualAtmosphere {
             texel_size: [
                 texel[0].max(1.0 / 16_384.0),
                 texel[1].max(1.0 / 16_384.0),
-                0.0,
+                (texel[1] / texel[0].max(1.0 / 16_384.0)).max(0.1),
                 0.0,
             ],
+            sun_params,
         }
     }
+}
+
+/// Proyecta el Sol (de día) o la Luna (de noche) a UV del render target para
+/// los rayos crepusculares/halo del preset Alto. Devuelve `[u, v, intensidad,
+/// visible]`; todo ceros si no hay astro visible (Nether/End, lluvia/tormenta,
+/// detrás de la cámara, bajo el horizonte o fuera de pantalla).
+///
+/// `u/v` usan el mismo espacio que el postproceso (origen inferior izquierdo:
+/// u=0 izquierda, v=0 abajo), derivado de la base de cámara (`forward`,
+/// `up_hint`), el FOV vertical y el aspecto. Es lógica pura (sin GL) para
+/// poder testearla y para no depender de la matriz de proyección del backend.
+pub fn sun_screen_params(
+    dim: Dim,
+    tick: u32,
+    precip: bool,
+    forward: Vec3,
+    up_hint: Vec3,
+    fov_y_rad: f32,
+    aspect: f32,
+) -> [f32; 4] {
+    if dim != Dim::Overworld || precip {
+        return [0.0; 4];
+    }
+    let fl = forward.length();
+    if fl < 1e-5 {
+        return [0.0; 4];
+    }
+    let f = forward / fl;
+    let right_raw = f.cross(up_hint);
+    let rl = right_raw.length();
+    if rl < 1e-4 {
+        // Mirando exactamente al cénit/nadir: base indeterminada.
+        return [0.0; 4];
+    }
+    let right = right_raw / rl;
+    let up = right.cross(f);
+
+    let day = crate::time::day_factor(tick);
+    let (sx, sy, sz) = crate::time::sun_dir(tick);
+    let (mx, my, mz) = crate::time::moon_dir(tick);
+    let (dir, intensity) = if sy > 0.03 && day > 0.05 {
+        (Vec3::new(sx, sy, sz), day)
+    } else if my > 0.03 {
+        (Vec3::new(mx, my, mz), (1.0 - day) * 0.55)
+    } else {
+        return [0.0; 4];
+    };
+    let dir = dir.normalize_or_zero();
+    if dir.length_squared() < 0.5 {
+        return [0.0; 4];
+    }
+    let dotf = dir.dot(f);
+    if dotf <= 0.05 {
+        return [0.0; 4];
+    }
+    let tan_y = (fov_y_rad * 0.5).tan().max(0.05);
+    let tan_x = tan_y * aspect.max(0.1);
+    let nx = dir.dot(right) / (dotf * tan_x);
+    let ny = dir.dot(up) / (dotf * tan_y);
+    if nx.abs() > 1.45 || ny.abs() > 1.45 {
+        return [0.0; 4];
+    }
+    let edge = ((1.45 - nx.abs()) / 0.45)
+        .clamp(0.0, 1.0)
+        .min(((1.45 - ny.abs()) / 0.45).clamp(0.0, 1.0));
+    let strength = intensity * edge;
+    if strength <= 0.01 {
+        return [0.0; 4];
+    }
+    // NDC (-1..1, y arriba) → UV del render target (0..1, y arriba).
+    [nx * 0.5 + 0.5, ny * 0.5 + 0.5, strength, 1.0]
 }
 
 /// Convierte el estado de juego en el `vec4` `ScreenFx` del postproceso:
@@ -431,7 +511,7 @@ mod tests {
         assert_eq!(v.sharpen, 0.0);
         assert_eq!(v.tone_map, 0.0);
         assert_eq!(v.film_grain, 0.0);
-        let u = v.postprocess_uniforms(1.5, [1.0 / 1280.0, 1.0 / 720.0], [0.0; 4]);
+        let u = v.postprocess_uniforms(1.5, [1.0 / 1280.0, 1.0 / 720.0], [0.0; 4], [0.0; 4]);
         assert_eq!(u.grade_tint, [1.0, 1.0, 1.0, 0.0]);
         assert_eq!(u.grade_adjust, [1.0, 1.0, 1.0, 0.0]);
         assert_eq!(u.water_color[3], 0.0);
@@ -493,7 +573,7 @@ mod tests {
         assert!(water.water_amount > 0.2 && water.water_amount < 0.5);
         assert_eq!(water.water_wobble, 1.0);
         assert!(water.vignette >= 0.26);
-        let u = water.postprocess_uniforms(3.0, [0.001, 0.002], [0.25, 0.5, 0.75, 0.0]);
+        let u = water.postprocess_uniforms(3.0, [0.001, 0.002], [0.25, 0.5, 0.75, 0.0], [0.0; 4]);
         assert!(u.water_color[3] > 0.2);
         assert_eq!(u.fx_params[0], 3.0);
         assert_eq!(u.fx_params[1], 1.0);
@@ -513,8 +593,11 @@ mod tests {
         assert!(h.film_grain > 0.0 && h.film_grain < 0.05);
         assert!(h.fog_strength > e.fog_strength && h.fog_strength <= 1.0);
         assert!(h.vignette >= e.vignette && h.vignette < 0.4);
-        let land_u = h.postprocess_uniforms(0.0, [0.001, 0.001], [0.0; 4]);
+        let sun_test = [0.25, 0.75, 0.8, 1.0];
+        let land_u = h.postprocess_uniforms(0.0, [0.001, 0.0005], [0.0; 4], sun_test);
         assert_eq!(land_u.detail_params[0], h.sharpen);
+        assert_eq!(land_u.sun_params, sun_test);
+        assert!((land_u.texel_size[2] - 0.5).abs() < 1e-5, "aspecto en TexelSize.z");
         assert_eq!(land_u.detail_params[1], h.tone_map);
         assert_eq!(land_u.detail_params[2], h.film_grain);
         assert_eq!(land_u.bloom_params[0], h.bloom_threshold);
@@ -552,5 +635,80 @@ mod tests {
         assert!((mid[2] - 0.5).abs() < 1e-6);
         assert_eq!(screen_fx_uniform(0.0, false, 0)[2], 0.0, "muerto no pulsa");
         assert_eq!(screen_fx_uniform(0.0, false, 7)[2], 0.0);
+    }
+
+    #[test]
+    fn sun_screen_projection_points_to_visible_celestial_in_uv_space() {
+        // Tick 1000: Sol por el este, sobre el horizonte (day_factor=1).
+        // Cámara mirando directamente al Sol: proyección al centro (0.5,0.5).
+        let (sx, sy, sz) = crate::time::sun_dir(1000);
+        let fwd = Vec3::new(sx, sy, sz);
+        let p = sun_screen_params(
+            Dim::Overworld,
+            1000,
+            false,
+            fwd,
+            Vec3::Y,
+            70.0f32.to_radians(),
+            16.0 / 9.0,
+        );
+        assert!((p[0] - 0.5).abs() < 0.02, "u centro: {}", p[0]);
+        assert!((p[1] - 0.5).abs() < 0.02, "v centro: {}", p[1]);
+        assert!(p[2] > 0.5, "intensidad diurna: {}", p[2]);
+        assert_eq!(p[3], 1.0);
+
+        // Mirando al lado opuesto: Sol detrás de la cámara → sin rayos.
+        assert_eq!(
+            sun_screen_params(
+                Dim::Overworld,
+                1000,
+                false,
+                -fwd,
+                Vec3::Y,
+                70.0f32.to_radians(),
+                16.0 / 9.0
+            ),
+            [0.0; 4]
+        );
+        // Nether/End y precipitación no tienen Sol visible.
+        for d in [Dim::Nether, Dim::End] {
+            assert_eq!(
+                sun_screen_params(
+                    d,
+                    1000,
+                    false,
+                    fwd,
+                    Vec3::Y,
+                    70.0f32.to_radians(),
+                    16.0 / 9.0
+                ),
+                [0.0; 4]
+            );
+        }
+        assert_eq!(
+            sun_screen_params(
+                Dim::Overworld,
+                1000,
+                true,
+                fwd,
+                Vec3::Y,
+                70.0f32.to_radians(),
+                16.0 / 9.0
+            ),
+            [0.0; 4]
+        );
+        // Noche (tick 18000): Luna en el cénit; cámara casi hacia arriba
+        // (ligeramente inclinada para tener base válida) ve la Luna.
+        let pn = sun_screen_params(
+            Dim::Overworld,
+            18000,
+            false,
+            Vec3::new(0.08, 0.995, 0.0),
+            Vec3::Y,
+            70.0f32.to_radians(),
+            16.0 / 9.0,
+        );
+        assert!(pn[2] > 0.1 && pn[2] < 0.6, "brillo lunar moderado: {}", pn[2]);
+        assert_eq!(pn[3], 1.0);
     }
 }
