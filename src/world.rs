@@ -357,8 +357,9 @@ pub struct World {
     /// Evita encolar cambios que vienen del propio servidor (aplicación de
     /// edits remotos / carga inicial) para no entrar en eco.
     pub net_suppress: bool,
-    /// Cambios de bloque locales pendientes de enviar al servidor.
-    pub net_outbox: Vec<(i32, i32, i32, u8)>,
+    /// Cambios de bloque locales pendientes de enviar al servidor:
+    /// (x, y, z, bloque_nuevo, bloque_anterior, variante_anterior).
+    pub net_outbox: Vec<(i32, i32, i32, u8, u8, u8)>,
     /// Edits remotos recibidos antes de generar su chunk dinámico; se
     /// aplican automáticamente al crear el chunk.
     pending_overrides: HashMap<(i32, i32), Vec<((i32, i32, i32), u8)>>,
@@ -1263,6 +1264,7 @@ impl World {
         let (lx, lz) = Self::local_xz(x, z);
         let yu = y as usize;
         let old = self.chunks[ci][Self::local_index(lx, yu, lz)];
+        let old_variant = self.variants.get(&(x, y, z)).copied().unwrap_or(0);
         self.chunks[ci][Self::local_index(lx, yu, lz)] = block;
         // Fase 13A (fuego): sincronizar el registro `fires` con el voxel.
         // FIRE→FIRE conserva la vida restante (no la reinicia); cualquier
@@ -1275,7 +1277,7 @@ impl World {
             self.fall_checks.insert((x, y + 1, z));
             self.fall_checks.insert((x, y, z));
             if self.net_client_mode && !self.net_suppress && self.net_outbox.len() < 8192 {
-                self.net_outbox.push((x, y, z, block));
+                self.net_outbox.push((x, y, z, block, old, old_variant));
             }
             let pos = (x, y, z);
             if old == crate::blocks::FIRE {
@@ -2212,7 +2214,7 @@ impl World {
     }
 
     /// Vacía la cola de cambios locales pendientes de enviar al servidor.
-    pub fn drain_net_outbox(&mut self) -> Vec<(i32, i32, i32, u8)> {
+    pub fn drain_net_outbox(&mut self) -> Vec<(i32, i32, i32, u8, u8, u8)> {
         std::mem::take(&mut self.net_outbox)
     }
 

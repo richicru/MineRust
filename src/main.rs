@@ -1196,8 +1196,36 @@ pub struct Boot {
     /// Nombre de jugador editable en Multijugador (su inventario se
     /// guarda por nombre en el servidor). Por defecto, el usuario del SO.
     pub player_name: String,
-    /// Foco del formulario Multijugador: false = campo IP, true = nombre.
-    pub mp_name_focused: bool,
+    /// Foco del formulario Multijugador: 0 = IP, 1 = nombre, 2 = contraseña.
+    pub mp_focus: u8,
+    /// Contraseña opcional de la cuenta multijugador (no se guarda en disco).
+    pub mp_password: String,
+    /// Servidores guardados/recientes del cliente.
+    pub mp_saved: Vec<net::SavedServer>,
+    /// Caché no bloqueante de pings/estado de servidores.
+    pub mp_ping: net::PingCache,
+    /// Escáner LAN (se crea al abrir Multijugador por primera vez).
+    pub mp_lan: Option<net::LanScanner>,
+    /// Temporizador para refrescar pings de la lista.
+    pub mp_ping_timer: f32,
+    /// Último enlace de invitación del servidor local creado.
+    pub mp_invite: String,
+    /// Ruta del archivo local de identidad/servidores del cliente.
+    pub client_data_path: std::path::PathBuf,
+    /// Entrada de chat abierta (tecla T en multijugador).
+    pub chat_open: bool,
+    /// Texto que se está escribiendo en el chat.
+    pub chat_input: String,
+    /// Desplazamiento del historial de chat (0 = último).
+    pub chat_scroll: usize,
+    /// Longitud del log de chat vista en el frame anterior (para novedades).
+    pub chat_last_seen: usize,
+    /// Segundos restantes del panel de normas/ayuda al entrar al servidor.
+    pub rules_overlay_timer: f32,
+    /// Ediciones de red por dimensión (clave (x,y,z) -> (block, variant)).
+    pub net_edits_by_dim: [std::collections::BTreeMap<(i32, i32, i32), (u8, u8)>; 3],
+    /// PvP activado por el servidor (estado compartido).
+    pub mp_pvp: bool,
     /// Estado/último mensaje de conexión multijugador para la UI.
     pub mp_status: String,
     /// Etiqueta del servidor conectado (HUD en partida).
@@ -1604,10 +1632,32 @@ impl Boot {
             world_rt: None,
             save_path: save::SAVE_PATH.to_string(),
             world_name: "Mundo principal".to_string(),
-            net: net::NetClient::new(),
+            net: {
+                let mut n = net::NetClient::new();
+                n.set_client_data_path(Some(net::default_client_data_path()));
+                n
+            },
             mp_address: "127.0.0.1:25565".to_string(),
             player_name: net::default_player_name(),
-            mp_name_focused: false,
+            mp_focus: 0,
+            mp_password: String::new(),
+            mp_saved: Vec::new(),
+            mp_ping: net::PingCache::new(),
+            mp_lan: None,
+            mp_ping_timer: 0.0,
+            mp_invite: String::new(),
+            client_data_path: net::default_client_data_path(),
+            chat_open: false,
+            chat_input: String::new(),
+            chat_scroll: 0,
+            chat_last_seen: 0,
+            rules_overlay_timer: 0.0,
+            net_edits_by_dim: [
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+            ],
+            mp_pvp: true,
             mp_status: String::new(),
             mp_server_label: String::new(),
             net_state_ms: 0,
@@ -2373,16 +2423,18 @@ impl Boot {
                         .map(|r| r.name.clone())
                         .collect();
                     let me = self.net.local_name();
+                    let role = self.net.local_role().name();
                     if names.is_empty() {
                         format!(
-                            "Multijugador · {} · {} (solo tú)",
-                            self.mp_server_label, me
+                            "Multijugador · {} · {} [{}] (solo tú)",
+                            self.mp_server_label, me, role
                         )
                     } else {
                         format!(
-                            "Multijugador · {} · {} jugadores (tú: {}; {})",
+                            "Multijugador · {} · {} jugadores [{}] (tú: {}; {})",
                             self.mp_server_label,
                             self.net.player_count(),
+                            role,
                             me,
                             names.join(", ")
                         )
@@ -2396,11 +2448,8 @@ impl Boot {
                     Color::new(0.98, 0.62, 0.52, 1.0)
                 };
                 draw_text(&line, 12.0, 22.0, 16.0, col);
-                if let Some((id, txt)) = self.net.chat_log().last() {
-                    let chat = format!("{}: {}", self.net.player_name_by_id(*id), txt);
-                    draw_text(&chat, 12.0, 42.0, 15.0, Color::new(0.95, 0.95, 0.9, 0.9));
-                }
             }
+            draw_net_chat_overlay(self);
         }
 
         // Fase 14C (wiki Ender Dragon): barra del jefe mientras el
@@ -3683,6 +3732,15 @@ pub fn start_new_world_named(
     boot.mp_server_label.clear();
     boot.mp_status.clear();
     boot.net_state_ms = 0;
+    for m in boot.net_edits_by_dim.iter_mut() { m.clear(); }
+    boot.chat_open = false;
+    boot.chat_input.clear();
+    boot.chat_scroll = 0;
+    boot.chat_last_seen = 0;
+    boot.rules_overlay_timer = 0.0;
+    boot.mp_password.clear();
+    boot.mp_invite.clear();
+    boot.mp_pvp = true;
     // Fase 17D: un mundo nuevo empieza SIN logros consecuídos.
     boot.achv = crate::achievements::Achievements::new();
     // Fase 8: un mundo nuevo empieza al inicio del día (tick 0, wiki
@@ -3787,10 +3845,275 @@ pub fn start_new_world_named(
     world_name
 }
 
+/// Aplica una edición de red a un mundo local (bloque + variante).
+fn apply_net_edit_to_world(world: &mut World, e: &net::BlockEdit) {
+    world.apply_network_block(e.x, e.y, e.z, e.block);
+    if blocks::needs_variant(e.block) {
+        world.set_variant(e.x, e.y, e.z, e.variant);
+    }
+}
+
+/// Aplica un mapa de ediciones (x,y,z)->(bloque,variante) a un mundo.
+fn apply_net_edit_map(
+    world: &mut World,
+    map: &std::collections::BTreeMap<(i32, i32, i32), (u8, u8)>,
+) {
+    if map.is_empty() {
+        return;
+    }
+    let raw: Vec<(i32, i32, i32, u8)> = map
+        .iter()
+        .map(|(&(x, y, z), &(block, _))| (x, y, z, block))
+        .collect();
+    world.apply_network_batch(&raw);
+    for (&(x, y, z), &(block, variant)) in map.iter() {
+        if blocks::needs_variant(block) {
+            world.set_variant(x, y, z, variant);
+        }
+    }
+}
+
+/// Registra una edición recibida del servidor en el mapa por dimensión y la
+/// aplica al mundo activo si corresponde.
+pub fn apply_network_edit(boot: &mut Boot, e: &net::BlockEdit) {
+    let dim = e.dim.min(2) as usize;
+    boot.net_edits_by_dim[dim].insert((e.x, e.y, e.z), (e.block, e.variant));
+    if e.dim == boot.dim.as_u8() {
+        apply_net_edit_to_world(&mut boot.world, e);
+    }
+}
+
+pub fn net_profile_from_boot(boot: &Boot) -> net::NetPlayerProfile {
+    let p = &boot.player;
+    net::NetPlayerProfile {
+        x: p.pos.x,
+        y: p.pos.y,
+        z: p.pos.z,
+        health: p.health,
+        hunger: boot.food.food,
+        saturation: boot.food.saturation,
+        exhaustion: boot.food.exhaustion,
+        xp: p.xp,
+        mode: if p.mode == GameMode::Creative { 1 } else { 0 },
+        dim: boot.dim.as_u8(),
+        spawn: [boot.spawn.x, boot.spawn.y, boot.spawn.z],
+        achievements: boot.achv.mask,
+        dead: p.dead,
+    }
+    .sanitized()
+}
+
+fn apply_net_world_state(boot: &mut Boot) {
+    let ws = boot.net.world_state();
+    if boot.time.tick != ws.time % 24000 {
+        boot.time.set_tick(ws.time);
+    }
+    boot.player.difficulty = match ws.difficulty {
+        0 => crate::difficulty::Difficulty::Peaceful,
+        1 => crate::difficulty::Difficulty::Easy,
+        3 => crate::difficulty::Difficulty::Hard,
+        _ => crate::difficulty::Difficulty::Normal,
+    };
+    let kind = match ws.weather_kind {
+        0 => crate::weather::Kind::Clear,
+        1 => crate::weather::Kind::Precip,
+        _ => crate::weather::Kind::Storm,
+    };
+    if boot.weather.kind != kind {
+        boot.weather.force(kind);
+    }
+    boot.mp_pvp = ws.pvp;
+}
+
+/// Entrada del chat multijugador en partida: T abre, Enter envía, Esc
+/// cierra, ↑/↓/RePág/AvPág recorren el historial; Ctrl+V/Cmd+V/Shift+Insert
+/// pegan. Mientras está abierto, el resto de entradas de juego se bloquean.
+pub fn handle_chat_input(boot: &mut Boot) {
+    if boot.screen != menu::Screen::Playing || !boot.net.is_connected() {
+        boot.chat_open = false;
+        boot.chat_scroll = 0;
+        boot.chat_input.clear();
+        return;
+    }
+    let len = boot.net.chat_log().len();
+    if len != boot.chat_last_seen {
+        boot.chat_last_seen = len;
+        boot.chat_scroll = 0;
+    }
+    if boot.chat_open {
+        let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
+        let cmd = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
+        let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+        if menu::paste_shortcut_pressed(
+            ctrl,
+            cmd,
+            shift,
+            is_key_pressed(KeyCode::V),
+            is_key_pressed(KeyCode::Insert),
+        ) {
+            if let Some(pasted) = macroquad::miniquad::window::clipboard_get() {
+                for c in pasted.chars() {
+                    if c.is_control() {
+                        continue;
+                    }
+                    if boot.chat_input.chars().count() >= net::MAX_CHAT_LEN {
+                        break;
+                    }
+                    boot.chat_input.push(c);
+                }
+            }
+            if ctrl || cmd {
+                while get_char_pressed().is_some() {}
+            }
+        }
+        while let Some(c) = get_char_pressed() {
+            if c.is_control() {
+                continue;
+            }
+            if boot.chat_input.chars().count() < net::MAX_CHAT_LEN {
+                boot.chat_input.push(c);
+            }
+        }
+        if is_key_pressed(KeyCode::Backspace) {
+            boot.chat_input.pop();
+        }
+        let max_scroll = len.saturating_sub(1);
+        if is_key_pressed(KeyCode::Up) {
+            boot.chat_scroll = (boot.chat_scroll + 1).min(max_scroll);
+        }
+        if is_key_pressed(KeyCode::Down) {
+            boot.chat_scroll = boot.chat_scroll.saturating_sub(1);
+        }
+        if is_key_pressed(KeyCode::PageUp) {
+            boot.chat_scroll = (boot.chat_scroll + 8).min(max_scroll);
+        }
+        if is_key_pressed(KeyCode::PageDown) {
+            boot.chat_scroll = boot.chat_scroll.saturating_sub(8);
+        }
+        if is_key_pressed(KeyCode::Enter) {
+            let text = boot.chat_input.trim().to_string();
+            if !text.is_empty() {
+                boot.net.send_chat(&text);
+            }
+            boot.chat_input.clear();
+            boot.chat_open = false;
+            boot.chat_scroll = 0;
+        }
+        if is_key_pressed(KeyCode::Escape) {
+            boot.chat_input.clear();
+            boot.chat_open = false;
+            boot.chat_scroll = 0;
+        }
+    } else if is_key_pressed(KeyCode::T) {
+        boot.chat_open = true;
+        boot.chat_input.clear();
+        boot.chat_scroll = 0;
+        boot.rules_overlay_timer = 0.0;
+        while get_char_pressed().is_some() {}
+    }
+    if boot.rules_overlay_timer > 0.0 {
+        boot.rules_overlay_timer =
+            (boot.rules_overlay_timer - get_frame_time().clamp(0.0, 0.05)).max(0.0);
+        if !boot.chat_open && is_key_pressed(KeyCode::H) {
+            boot.rules_overlay_timer = 0.0;
+        }
+    }
+}
+
+fn draw_net_chat_overlay(boot: &crate::Boot) {
+    let sw = screen_width();
+    let sh = screen_height();
+    let log = boot.net.chat_log();
+    if !log.is_empty()
+        && boot.net.is_connected()
+        && (boot.chat_open || boot.rules_overlay_timer <= 0.0)
+    {
+        let max_lines = if boot.chat_open { 10usize } else { 6usize };
+        let end = log.len().saturating_sub(boot.chat_scroll.min(log.len().saturating_sub(1)));
+        let start = end.saturating_sub(max_lines);
+        let slice = &log[start..end];
+        let mut lines: Vec<String> = Vec::with_capacity(slice.len());
+        let mut max_w = 0.0f32;
+        for (id, txt) in slice {
+            let line = if *id == 0 {
+                txt.clone()
+            } else {
+                format!("{}: {}", boot.net.player_name_by_id(*id), txt)
+            };
+            let w = measure_text(&line, None, 15, 1.0).width;
+            if w > max_w {
+                max_w = w;
+            }
+            lines.push(line);
+        }
+        let box_w = (max_w + 16.0).min(sw - 16.0);
+        let box_h = lines.len() as f32 * 18.0 + 8.0;
+        draw_rectangle(6.0, 32.0, box_w, box_h, Color::new(0.0, 0.0, 0.0, 0.38));
+        let mut y = 49.0;
+        for line in &lines {
+            draw_text(line, 12.0, y, 15.0, Color::new(0.96, 0.96, 0.92, 0.95));
+            y += 18.0;
+        }
+    }
+    if boot.chat_open {
+        let bw = (sw - 120.0).min(760.0).max(360.0);
+        let bx = (sw - bw) / 2.0;
+        let by = (sh - 280.0).max(110.0);
+        draw_rectangle(bx, by, bw, 42.0, Color::new(0.05, 0.06, 0.09, 0.92));
+        draw_rectangle_lines(bx, by, bw, 42.0, 2.0, Color::new(0.45, 0.85, 1.0, 1.0));
+        let text = format!("Chat: {}|", boot.chat_input);
+        draw_text(&text, bx + 12.0, by + 27.0, 20.0, WHITE);
+        let hint = "Enter: enviar · Esc: cerrar · Arriba/Abajo: historial · /help: comandos · /msg <jugador> <texto>";
+        let hw = measure_text(hint, None, 13, 1.0).width;
+        draw_text(hint, (sw - hw) / 2.0, by + 60.0, 13.0, Color::new(0.78, 0.84, 0.92, 0.85));
+    }
+    if boot.rules_overlay_timer > 0.0 && boot.net.is_connected() {
+        let pw = 560.0f32.min(sw - 24.0);
+        let px = sw - pw - 12.0;
+        let py = 34.0;
+        let ph = 152.0;
+        draw_rectangle(px, py, pw, ph, Color::new(0.04, 0.06, 0.10, 0.82));
+        draw_rectangle_lines(px, py, pw, ph, 2.0, Color::new(0.55, 0.75, 0.95, 0.9));
+        let lines = [
+            format!("Bienvenido/a, {} · MineRust multijugador", boot.net.local_name()),
+            "Normas: respeta a los demás, no griefes ni robes.".to_string(),
+            "Spawn protegido 33×33 · inventario y armadura por nombre.".to_string(),
+            "Controles: T chat · E inventario · 1-9 hotbar · M silenciar.".to_string(),
+            "Objetivo inicial: madera, herramientas y refugio; explora y construye.".to_string(),
+            "Pulsa H para cerrar esta ayuda · /help muestra comandos.".to_string(),
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            let col = if i == 0 {
+                Color::new(0.95, 0.98, 1.0, 1.0)
+            } else {
+                Color::new(0.82, 0.88, 0.95, 0.95)
+            };
+            draw_text(line, px + 14.0, py + 24.0 + i as f32 * 21.0, 15.0, col);
+        }
+    }
+}
+
+fn record_played_server(boot: &Boot, info: &net::WelcomeInfo) {
+    let addr = boot.net.address().trim();
+    if addr.is_empty() || addr.starts_with("local:") {
+        return;
+    }
+    let mut data = net::ClientData::load(&boot.client_data_path);
+    data.record_server(
+        addr,
+        &info.name,
+        &info.motd,
+        boot.net.player_count().min(u16::MAX as usize) as u16,
+        info.max_players,
+    );
+    let _ = data.save(&boot.client_data_path);
+}
+
 /// Aplica los eventos de red pendientes (no bloqueante) y, si la conexión
 /// termina el handshake, construye el mundo multijugador y entra a jugar.
 pub fn poll_network(boot: &mut Boot) {
     let events = boot.net.poll();
+    let mut disconnect_after = false;
     for ev in events {
         match ev {
             net::NetEvent::Joined { info, edits } => {
@@ -3798,18 +4121,37 @@ pub fn poll_network(boot: &mut Boot) {
             }
             net::NetEvent::Block(e) => {
                 if boot.net.is_connected() {
-                    boot.world.apply_network_block(e.x, e.y, e.z, e.block);
+                    apply_network_edit(boot, &e);
+                }
+            }
+            net::NetEvent::World(ws) => {
+                boot.mp_pvp = ws.pvp;
+            }
+            net::NetEvent::Corrected(st) => {
+                if boot.net.is_connected() {
+                    if st.dim != boot.dim.as_u8() {
+                        switch_dimension(boot, Dim::from_u8(st.dim));
+                    }
+                    boot.player.pos = vec3(st.x, st.y, st.z);
+                    boot.player.vel = Vec3::ZERO;
+                    boot.player.fall_distance = 0.0;
+                    boot.player.on_ground = true;
                 }
             }
             net::NetEvent::Error(msg) => {
                 boot.mp_status = format!("Error: {}", msg);
+                disconnect_after = true;
             }
             net::NetEvent::Disconnected(msg) => {
                 boot.world.net_client_mode = false;
                 let _ = boot.world.drain_net_outbox();
                 boot.mp_status = format!("Desconectado: {}", msg);
+                disconnect_after = true;
             }
         }
+    }
+    if disconnect_after {
+        boot.net.disconnect();
     }
 }
 
@@ -3906,19 +4248,8 @@ fn pump_net_playing(boot: &mut Boot, dt: f32) {
         let _ = boot.world.drain_net_outbox();
         return;
     }
-    let outbox = boot.world.drain_net_outbox();
-    if !outbox.is_empty() {
-        let mut dedup: std::collections::BTreeMap<(i32, i32, i32), u8> =
-            std::collections::BTreeMap::new();
-        for (x, y, z, b) in outbox {
-            dedup.insert((x, y, z), b);
-        }
-        for ((x, y, z), block) in dedup.into_iter().take(512) {
-            boot.net.send_block(net::BlockEdit { x, y, z, block });
-        }
-    }
-    let inv_to_send = net_inventory_from_inventory(&boot.inventory, &boot.player.armor);
-    boot.net.sync_inventory(inv_to_send);
+    // El estado del jugador va ANTES que las ediciones del mismo frame: el
+    // servidor valida alcance/posición con su último estado conocido.
     boot.net_state_ms = boot.net_state_ms.saturating_add((dt.max(0.0) * 1000.0).round() as u32);
     if boot.net_state_ms >= net::STATE_MS {
         boot.net_state_ms = 0;
@@ -3949,29 +4280,67 @@ fn pump_net_playing(boot: &mut Boot, dt: f32) {
             dim: boot.dim.as_u8(),
         });
     }
+    apply_net_world_state(boot);
+    let inv_to_send = net_inventory_from_inventory(&boot.inventory, &boot.player.armor);
+    boot.net.sync_inventory(inv_to_send);
+    boot.net.sync_profile(net_profile_from_boot(boot));
+    for (x, y, z, block, old_block, old_variant) in boot.world.drain_net_outbox() {
+        // Protección del spawn también en cliente: si un jugador normal
+        // intenta editar dentro del radio protegido, se revierte al instante
+        // (el servidor rechazaría la edición igualmente).
+        let radius = boot.net.world_state().spawn_protection as i32;
+        let protected = boot.dim == Dim::Overworld
+            && radius > 0
+            && !boot.net.local_role().at_least(net::Role::Mod)
+            && (x - 96).abs() <= radius
+            && (z - 96).abs() <= radius;
+        if protected {
+            boot.world.apply_network_block(x, y, z, old_block);
+            if blocks::needs_variant(old_block) {
+                boot.world.set_variant(x, y, z, old_variant);
+            }
+            continue;
+        }
+        let variant = boot.world.variant_at(x, y, z).min(15);
+        boot.net.send_block(net::BlockEdit {
+            x,
+            y,
+            z,
+            block,
+            variant,
+            dim: boot.dim.as_u8(),
+        });
+    }
 }
 
 /// Construye el mundo del servidor (misma semilla determinista + edits) y
 /// entra en pantalla de juego como cliente multijugador.
 pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net::BlockEdit]) {
     let seed = info.seed;
+    let mut edits_by_dim: [std::collections::BTreeMap<(i32, i32, i32), (u8, u8)>; 3] = [
+        std::collections::BTreeMap::new(),
+        std::collections::BTreeMap::new(),
+        std::collections::BTreeMap::new(),
+    ];
+    for e in edits {
+        edits_by_dim[e.dim.min(2) as usize].insert((e.x, e.y, e.z), (e.block, e.variant));
+    }
+    boot.net_edits_by_dim = edits_by_dim;
     let mut world = World::new(seed);
-    let raw: Vec<(i32, i32, i32, u8)> = edits
-        .iter()
-        .map(|e| (e.x, e.y, e.z, e.block))
-        .collect();
-    world.apply_network_batch(&raw);
+    apply_net_edit_map(&mut world, &boot.net_edits_by_dim[0]);
     world.net_client_mode = true;
     let spawn_x = (world::WORLD_SIZE_X / 2) as i32;
     let spawn_z = (world::WORLD_SIZE_Z / 2) as i32;
     let spawn_h = world.height_at(spawn_x as usize, spawn_z as usize);
     let spawn = vec3(spawn_x as f32 + 0.5, spawn_h as f32 + 1.0, spawn_z as f32 + 0.5);
+    let mut nether = World::new_nether(World::nether_seed(seed));
+    apply_net_edit_map(&mut nether, &boot.net_edits_by_dim[1]);
+    nether.net_client_mode = true;
+    let mut end_world = World::new_end(seed);
+    apply_net_edit_map(&mut end_world, &boot.net_edits_by_dim[2]);
+    end_world.net_client_mode = true;
     boot.world = world;
-    boot.parks = [
-        None,
-        Some(World::new_nether(World::nether_seed(seed))),
-        Some(World::new_end(seed)),
-    ];
+    boot.parks = [None, Some(nether), Some(end_world)];
     boot.dim = Dim::Overworld;
     boot.portal_charge = 0.0;
     boot.portal_must_exit = false;
@@ -3980,12 +4349,14 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
     let mut player = Player::new(spawn);
     player.difficulty = keep_difficulty;
     boot.player = player;
-    boot.achv = crate::achievements::Achievements::new();
+    boot.achv = crate::achievements::Achievements::with_mask(info.profile.achievements);
     boot.time = TimeState::new();
-    boot.time.set_tick(info.world_time);
+    boot.time.set_tick(info.world.time);
     boot.relight_queue.clear();
-    boot.meshes = (0..boot.world.chunk_count()).map(|_| Vec::new()).collect();
-    boot.fluid_meshes = (0..boot.world.chunk_count()).map(|_| Vec::new()).collect();
+    if boot.world.chunk_count() != boot.meshes.len() {
+        boot.meshes = (0..boot.world.chunk_count()).map(|_| Vec::new()).collect();
+        boot.fluid_meshes = (0..boot.world.chunk_count()).map(|_| Vec::new()).collect();
+    }
     boot.world_gpu.mark_all_dirty(boot.world.chunk_count());
     let sky = boot.internal_sky();
     remesh_dirty(
@@ -4026,6 +4397,11 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
     boot.fire_tick = 0;
     boot.block_tick_ms = 0;
     boot.weather = crate::weather::WeatherState::new(seed);
+    boot.weather.force(match info.world.weather_kind {
+        0 => crate::weather::Kind::Clear,
+        1 => crate::weather::Kind::Precip,
+        _ => crate::weather::Kind::Storm,
+    });
     boot.weather_tick_ms = 0;
     boot.mobs = mobs::MobManager::new(seed as u64 ^ 0xFA5E_10A0);
     boot.hardcore = false;
@@ -4038,15 +4414,6 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
     boot.pending_world_name.clear();
     boot.menu_error = None;
     boot.menu_notice = None;
-    boot.chunk_stream = chunk_stream::ChunkStreamer::from_world_pos(spawn.x, spawn.z);
-    {
-        let cx = (spawn.x.floor() as i32).div_euclid(16);
-        let cz = (spawn.z.floor() as i32).div_euclid(16);
-        let r = boot.chunk_stream.radius;
-        boot.chunk_stream = chunk_stream::ChunkStreamer::new(r, cx, cz);
-        boot.chunk_stream.reset_to_world(&boot.world, cx, cz);
-    }
-    boot.active_chunks = boot.chunk_stream.loaded_count;
     boot.creative_search.clear();
     boot.creative_search_focused = false;
     boot.creative_category = 0;
@@ -4054,23 +4421,79 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
     boot.craft_grid = [Slot::EMPTY; 9];
     boot.miner.reset();
     boot.slot = 0;
-    boot.net_state_ms = 0;
-    boot.world_name = format!("Multijugador {}", boot.net.address());
+    boot.net_state_ms = net::STATE_MS;
+    boot.chat_open = false;
+    boot.chat_input.clear();
+    boot.chat_scroll = 0;
+    boot.mp_pvp = info.world.pvp;
     boot.mp_server_label = boot.net.address().to_string();
+    boot.rules_overlay_timer = if info.profile_initialized { 0.0 } else { 16.0 };
+    // Restaura perfil persistente (posición, vida, hambre, XP, modo, cama,
+    // logros y dimensión) si la cuenta ya jugó antes.
+    if info.profile_initialized {
+        let prof = info.profile;
+        boot.spawn = vec3(prof.spawn[0], prof.spawn[1], prof.spawn[2]);
+        boot.player.health = if prof.dead { 0 } else { prof.health.max(1) };
+        boot.player.mode = if prof.mode == 1 { GameMode::Creative } else { GameMode::Survival };
+        boot.player.xp = prof.xp;
+        boot.player.dead = prof.dead;
+        boot.food.food = prof.hunger;
+        boot.food.saturation = prof.saturation;
+        boot.food.exhaustion = prof.exhaustion;
+        boot.player.pos = vec3(prof.x, prof.y, prof.z);
+        boot.player.vel = Vec3::ZERO;
+        boot.player.on_ground = true;
+        boot.player.fall_distance = 0.0;
+        let target_dim = Dim::from_u8(prof.dim);
+        if target_dim != Dim::Overworld {
+            boot.screen = menu::Screen::Playing;
+            switch_dimension(boot, target_dim);
+        }
+        // El jugador que murió no reaparece automáticamente: verá la
+        // pantalla de muerte y podrá pulsar Espacio para respawnear.
+        if boot.player.dead {
+            boot.player.health = 0;
+        }
+    }
+    boot.chunk_stream = chunk_stream::ChunkStreamer::from_world_pos(boot.player.pos.x, boot.player.pos.z);
+    {
+        let cx = (boot.player.pos.x.floor() as i32).div_euclid(16);
+        let cz = (boot.player.pos.z.floor() as i32).div_euclid(16);
+        let r = boot.chunk_stream.radius;
+        boot.chunk_stream = chunk_stream::ChunkStreamer::new(r, cx, cz);
+        boot.chunk_stream.reset_to_world(&boot.world, cx, cz);
+    }
+    boot.active_chunks = boot.chunk_stream.loaded_count;
+    boot.world_name = format!("Multijugador {}", boot.net.address());
     boot.mp_status = format!(
-        "Conectado a {} como {} ({} jugador(es)) — semilla {}",
+        "Conectado a {} como {} [{}] ({} jugador(es)) · semilla {}",
         boot.mp_server_label,
         net::sanitize_name(&boot.player_name),
+        boot.net.local_role().name(),
         boot.net.player_count(),
         seed
     );
+    boot.chat_last_seen = boot.net.chat_log().len();
     boot.screen = menu::Screen::Playing;
     boot.menu_sel = 0;
+    apply_net_world_state(boot);
+    // El servidor debe conocer la posición real del jugador antes de aceptar
+    // sus primeras ediciones (la protección de alcance usa su estado).
+    if boot.net.is_connected() {
+        boot.net.send_teleport(
+            boot.player.pos.x,
+            boot.player.pos.y,
+            boot.player.pos.z,
+            boot.dim.as_u8(),
+        );
+    }
+    record_played_server(boot, info);
     println!(
-        "[multijugador] conectado a {} como {} (#{}) — semilla {}, {} edits, spawn ({},{}) y={}",
+        "[multijugador] conectado a {} como {} [{}] ({}) · semilla {}, {} edits, spawn ({},{}) y={}",
         boot.mp_server_label,
         net::sanitize_name(&boot.player_name),
-        info.player_id,
+        boot.net.local_role().name(),
+        boot.net.account_id(),
         seed,
         edits.len(),
         spawn_x,
@@ -4089,6 +4512,14 @@ pub fn load_save_into_boot(boot: &mut Boot, path: &str) -> Result<String, String
     boot.mp_server_label.clear();
     boot.mp_status.clear();
     boot.net_state_ms = 0;
+    for m in boot.net_edits_by_dim.iter_mut() { m.clear(); }
+    boot.chat_open = false;
+    boot.chat_input.clear();
+    boot.chat_scroll = 0;
+    boot.chat_last_seen = 0;
+    boot.rules_overlay_timer = 0.0;
+    boot.mp_password.clear();
+    boot.mp_invite.clear();
     let mut extra_ow = std::mem::take(&mut data.extra_chunks[0]);
     let mut extra_ne = std::mem::take(&mut data.extra_chunks[1]);
     let mut extra_en = std::mem::take(&mut data.extra_chunks[2]);
@@ -4492,6 +4923,14 @@ pub fn respawn_from_death(boot: &mut Boot) {
         switch_dimension(boot, Dim::Overworld);
     }
     boot.player.respawn(boot.spawn);
+    if boot.net.is_connected() {
+        boot.net.send_teleport(
+            boot.player.pos.x,
+            boot.player.pos.y,
+            boot.player.pos.z,
+            boot.dim.as_u8(),
+        );
+    }
     // Fase 15A: la soltura de orbes por muerte es one-shot — se
     // rearma para la próxima muerte.
     boot.xp_death_handled = false;
@@ -4718,6 +5157,25 @@ pub fn switch_dimension(boot: &mut Boot, to: Dim) {
     // estado neutral).
     boot.mobs.remove_foreign(to);
     boot.mobs.clear_pigman_aggro();
+    if boot.net.is_connected() {
+        // Reaplicar ediciones de red de la dimensión destino (las que
+        // llegaron mientras estaba aparcada) y avisar del cambio.
+        {
+            let map = &boot.net_edits_by_dim[to.index()];
+            for (&(x, y, z), &(block, variant)) in map.iter() {
+                boot.world.apply_network_block(x, y, z, block);
+                if blocks::needs_variant(block) {
+                    boot.world.set_variant(x, y, z, variant);
+                }
+            }
+        }
+        boot.net.send_teleport(
+            boot.player.pos.x,
+            boot.player.pos.y,
+            boot.player.pos.z,
+            to.as_u8(),
+        );
+    }
 }
 
 /// Regenera el mundo de la dimensión `dim` desde cero (determinista).
@@ -5356,7 +5814,7 @@ async fn main() {
                 boot.mouse_grabbed,
             );
             boot.last_mouse_px = mp;
-            if boot.screen == menu::Screen::Playing {
+            if boot.screen == menu::Screen::Playing && !boot.chat_open {
                 boot.player.look(d.x * boot.sens_mult, d.y * boot.sens_mult);
             }
         }
@@ -5456,6 +5914,7 @@ async fn main() {
         poll_network(&mut boot);
         boot.net.update_animations(dt);
         pump_net_playing(&mut boot, dt);
+        handle_chat_input(&mut boot);
 
         // --- Cuenta atrás de teclas virtuales (IA) ---
         for (_, n) in held.iter_mut() {
@@ -5492,10 +5951,10 @@ async fn main() {
             // del frame (el render lo vuelve a llamar de forma idempotente).
             boot.sync_chunk_stream();
             // --- Teclas de sensibilidad ---
-            if is_key_pressed(KeyCode::LeftBracket) {
+            if !boot.chat_open && is_key_pressed(KeyCode::LeftBracket) {
                 boot.sens_mult = (boot.sens_mult / 1.25).max(0.1);
             }
-            if is_key_pressed(KeyCode::RightBracket) {
+            if !boot.chat_open && is_key_pressed(KeyCode::RightBracket) {
                 boot.sens_mult = (boot.sens_mult * 1.25).min(10.0);
             }
 
@@ -5511,21 +5970,21 @@ async fn main() {
             let fwd = boot.player.horizontal_forward();
             let right = boot.player.right();
             let mut wish = vec3(0.0, 0.0, 0.0);
-            if is_key_down(KeyCode::W) || held_w {
+            if !boot.chat_open && (is_key_down(KeyCode::W) || held_w) {
                 wish += fwd;
             }
-            if is_key_down(KeyCode::S) || held_s {
+            if !boot.chat_open && (is_key_down(KeyCode::S) || held_s) {
                 wish -= fwd;
             }
-            if is_key_down(KeyCode::D) || held_d {
+            if !boot.chat_open && (is_key_down(KeyCode::D) || held_d) {
                 wish += right;
             }
-            if is_key_down(KeyCode::A) || held_a {
+            if !boot.chat_open && (is_key_down(KeyCode::A) || held_a) {
                 wish -= right;
             }
-            let sprint_want = is_key_down(KeyCode::LeftShift) || held_shift;
-            let up = is_key_down(KeyCode::Space) || held_space;
-            let down = is_key_down(KeyCode::LeftControl) || held_ctrl;
+            let sprint_want = !boot.chat_open && (is_key_down(KeyCode::LeftShift) || held_shift);
+            let up = !boot.chat_open && (is_key_down(KeyCode::Space) || held_space);
+            let down = !boot.chat_open && (is_key_down(KeyCode::LeftControl) || held_ctrl);
             // Fase 9 (wiki Hunger § Sprinting): esprintar requiere hambre
             // ≥ 7; por debajo se pierde hasta recuperarla. Agacharse
             // (Ctrl sin volar) impide esprintar.
@@ -5533,10 +5992,10 @@ async fn main() {
 
             // Corrección C3: F3 (como el depurador de Minecraft) alterna el
             // overlay de depuración; oculto por defecto.
-            if is_key_pressed(KeyCode::F3) {
+            if !boot.chat_open && is_key_pressed(KeyCode::F3) {
                 boot.debug_hud = !boot.debug_hud;
             }
-            if is_key_pressed(KeyCode::F) && !boot.player.dead {
+            if !boot.chat_open && is_key_pressed(KeyCode::F) && !boot.player.dead {
                 // El vuelo solo está disponible en creativo (wiki Game mode).
                 if boot.player.mode == crate::player::GameMode::Creative {
                     boot.player.flying = !boot.player.flying;
@@ -5548,17 +6007,17 @@ async fn main() {
             // supervivencia <-> creativo con G queda SOLO para las sesiones
             // de testeo con IA (MC_AI=1, que la usan con entrada real:
             // ai_probe/selftest). En una partida normal G no hace nada.
-            if ai_mode && is_key_pressed(KeyCode::G) && !boot.player.dead {
+            if ai_mode && !boot.chat_open && is_key_pressed(KeyCode::G) && !boot.player.dead {
                 boot.player.set_mode(boot.player.mode.other());
             }
-            if is_key_pressed(KeyCode::E) && !boot.player.dead {
+            if !boot.chat_open && is_key_pressed(KeyCode::E) && !boot.player.dead {
                 // Wiki Inventory: la tecla E abre el inventario.
                 boot.screen = menu::Screen::Inventory;
                 // Fase 17D (wiki Achievement): abrir el inventario
                 // dispara Taking Inventory (cualquier modo — wiki).
                 boot.achv.on_inventory_open();
             }
-            if is_key_pressed(KeyCode::Escape) {
+            if !boot.chat_open && is_key_pressed(KeyCode::Escape) {
                 // Wiki Game Menu: Esc pausa el juego y abre el menú de pausa
                 // (no sale: para salir está "Guardar y salir" / "Salir").
                 boot.screen = menu::Screen::Paused;
@@ -5580,7 +6039,10 @@ async fn main() {
                 } else {
                     // Pantalla de muerte: física congelada; Espacio o clic
                     // izq. respawn en el punto de aparición del mundo.
-                    if is_key_pressed(KeyCode::Space) || is_mouse_button_pressed(MouseButton::Left) {
+                    if !boot.chat_open
+                        && (is_key_pressed(KeyCode::Space)
+                            || is_mouse_button_pressed(MouseButton::Left))
+                    {
                         respawn_from_death(&mut boot);
                     }
                 }
@@ -5741,7 +6203,7 @@ async fn main() {
                 // Mejora 1 (MC 1.0: «pick block» en creativo): clic central
                 // sobre un bloque copia su forma de ítem a la ranura
                 // seleccionada con pila completa (64 / 1).
-                if creative && is_mouse_button_pressed(MouseButton::Middle) {
+                if !boot.chat_open && creative && is_mouse_button_pressed(MouseButton::Middle) {
                     if let Some(h) = hit {
                         let b = boot.world.get(h.block.x, h.block.y, h.block.z);
                         if let Some(slot) = creative::pick_block_slot(b) {
@@ -5751,7 +6213,7 @@ async fn main() {
                 }
                 let sel = boot.inventory.selected(boot.slot);
                 let tool = items::tool_info(sel.item);
-                if is_mouse_button_pressed(MouseButton::Left) {
+                if !boot.chat_open && is_mouse_button_pressed(MouseButton::Left) {
                     // Bug #1 (MC 1.0): todo clic izquierdo mueve el brazo
                     // (ataque a mobs/vagonetas, rotura instantánea, o al
                     // aire — en el vanilla también se golpea al aire).
@@ -5953,7 +6415,7 @@ async fn main() {
                     }
                 }
                 // Minado con el clic mantenido (Fase 6).
-                if !creative && is_mouse_button_down(MouseButton::Left) {
+                if !boot.chat_open && !creative && is_mouse_button_down(MouseButton::Left) {
                     if let Some(h) = hit {
                         let id = boot.world.get(h.block.x, h.block.y, h.block.z);
                         // Fase 11 (wiki Water): minar bajo el agua es 5×
@@ -6031,7 +6493,7 @@ async fn main() {
                 } else {
                     boot.miner.reset();
                 }
-                if is_mouse_button_pressed(MouseButton::Right) {
+                if !boot.chat_open && is_mouse_button_pressed(MouseButton::Right) {
                     // Bug #1 (MC 1.0): el clic derecho también mueve el
                     // brazo (interactuar, colocar, comer, encender...).
                     boot.swing = SWING_DUR;
@@ -6193,24 +6655,34 @@ async fn main() {
                                 ) {
                                     // Fase 13A (wiki Flint and Steel): el clic
                                     // se consume (coloca fuego o no pasa nada).
-                                } else if !try_interact(
-                                    &mut boot.world,
-                                    h,
-                                    &mut boot.screen,
-                                    &mut boot.open_furnace,
-                                    &mut boot.open_chest,
-                                    &mut boot.open_enchant,
-                                    &mut boot.open_brewing,
-                                    &mut boot.jukeboxes,
-                                    &mut boot.time,
-                                    &mut boot.spawn,
-                                    &mut boot.inventory,
-                                    boot.slot,
-                                    creative,
-                                    &mut boot.mobs,
-                                    &mut boot.drops,
-                                    &mut boot.player,
-                                ) {
+                                } else if {
+                                    if boot.net.is_connected()
+                                        && boot.dim == Dim::Overworld
+                                        && boot.time.can_sleep()
+                                        && boot.world.get(h.block.x, h.block.y, h.block.z)
+                                            == blocks::BED
+                                    {
+                                        boot.net.send_sleep();
+                                    }
+                                    !try_interact(
+                                        &mut boot.world,
+                                        h,
+                                        &mut boot.screen,
+                                        &mut boot.open_furnace,
+                                        &mut boot.open_chest,
+                                        &mut boot.open_enchant,
+                                        &mut boot.open_brewing,
+                                        &mut boot.jukeboxes,
+                                        &mut boot.time,
+                                        &mut boot.spawn,
+                                        &mut boot.inventory,
+                                        boot.slot,
+                                        creative,
+                                        &mut boot.mobs,
+                                        &mut boot.drops,
+                                        &mut boot.player,
+                                    )
+                                } {
                                     // Fase 14B (wiki Ender Pearl / Eye of
                                     // Ender): los lanzables se LANZAN con el
                                     // clic derecho cuando el bloque no los
@@ -6298,22 +6770,24 @@ async fn main() {
                 }
                 // Fase 16A (wiki Bow 2011): soltar el clic derecho con
                 // el arco cargado DISPARA la flecha ("when released").
-                if is_mouse_button_released(MouseButton::Right) {
+                if !boot.chat_open && is_mouse_button_released(MouseButton::Right) {
                     try_bow_release(&mut boot);
                 }
             }
 
             // --- Hotbar: teclas 1-9 y rueda ---
-            for (i, key) in NUM_KEYS.iter().enumerate() {
-                if is_key_pressed(*key) {
-                    boot.slot = i;
+            if !boot.chat_open {
+                for (i, key) in NUM_KEYS.iter().enumerate() {
+                    if is_key_pressed(*key) {
+                        boot.slot = i;
+                    }
                 }
-            }
-            let wheel_y = mouse_wheel().1;
-            if wheel_y > 0.0 {
-                boot.slot = (boot.slot + inventory::HOTBAR_SLOTS - 1) % inventory::HOTBAR_SLOTS;
-            } else if wheel_y < 0.0 {
-                boot.slot = (boot.slot + 1) % inventory::HOTBAR_SLOTS;
+                let wheel_y = mouse_wheel().1;
+                if wheel_y > 0.0 {
+                    boot.slot = (boot.slot + inventory::HOTBAR_SLOTS - 1) % inventory::HOTBAR_SLOTS;
+                } else if wheel_y < 0.0 {
+                    boot.slot = (boot.slot + 1) % inventory::HOTBAR_SLOTS;
+                }
             }
         } else if boot.screen == menu::Screen::Inventory {
             // --- Inventario abierto (Fase 4): mundo congelado; clics en
@@ -11919,6 +12393,22 @@ mod tests {
         // (brillo, > 0.5 → se queda); el resto de tiles con transparencia
         // son binarios 0/255 (ver test de la política de alfa en
         // textures.rs). Por eso el umbral 0.5 es correcto.
+    }
+
+    #[test]
+    fn starter_kit_uses_real_item_ids_and_durabilities() {
+        let kit = net::starter_kit_inventory();
+        assert_eq!(kit.slots[0].item, items::WOODEN_PICKAXE);
+        assert_eq!(kit.slots[0].dur, items::max_durability(items::WOODEN_PICKAXE));
+        assert_eq!(kit.slots[1].item, items::WOODEN_AXE);
+        assert_eq!(kit.slots[2].item, items::WOODEN_SHOVEL);
+        assert_eq!(kit.slots[3].item, items::WOODEN_SWORD);
+        assert_eq!(kit.slots[1].dur, items::max_durability(items::WOODEN_AXE));
+        assert_eq!(kit.slots[4].item, items::BREAD);
+        assert_eq!(kit.slots[5].item, blocks::TORCH as u16);
+        assert_eq!(kit.slots[7].item, blocks::COBBLESTONE as u16);
+        assert!(kit.slots[..8].iter().all(|s| s.item != 0 && s.count > 0));
+        assert!(kit.slots[8..].iter().all(|s| s.is_empty()));
     }
 
     #[test]

@@ -48,21 +48,28 @@ incluye ningún recurso de Mojang/Microsoft.
   recibir un golpe tienen **animación de daño** (tinte rojo, squash e
   inclinación hacia atrás en la dirección del empuje) y **retroceso físico**
   suave con fricción.
-- **Multijugador básico y eficiente**: servidor dedicado **headless**
-  (`minerust-servidor`, sin ventana ni OpenGL; `./jugar.sh --server`), opción
-  **Crear servidor y jugar** en el menú Multijugador y conexión por
-  **IP:puerto**, que se puede **pegar** con `Ctrl+V` (Windows/Linux), `Cmd+V`
-  (macOS) o `Shift+Insert` (X11/terminales) mediante el portapapeles del
-  sistema. Cada jugador elige su **nombre** en el menú Multijugador y el
-  servidor guarda su **inventario por nombre** (ranuras, cursor y armadura
-  equipada): al reconectar con el mismo nombre lo recupera, y al morir pierde
-  sus objetos soltándolos en el suelo. Los clientes comparten el mundo
-  determinista (sin transferir chunks), replican ediciones de bloques y
-  sincronizan posiciones a 20 Hz con un protocolo TCP binario compacto
-  (v2, compatible con guardados de servidor v1). Los jugadores remotos tienen
-  **skin básica original** con cara por defecto, **nombre encima de la
-  cabeza**, orientación según hacia dónde miran y **brazos/piernas articulados**
-  que se balancean al andar y con mayor amplitud al esprintar.
+- **Multijugador Fase 1 (protocolo v3 cifrado)**: servidor dedicado
+  **headless** (`minerust-servidor`, sin ventana ni OpenGL; `./jugar.sh --server`),
+  opción **Crear servidor y jugar** en el menú Multijugador y conexión por
+  **IP:puerto** o invitación `minerust://`, con pegado multiplataforma
+  (`Ctrl+V`, `Cmd+V`, `Shift+Insert`). El menú incluye **nombre y contraseña
+  opcional**, lista de **servidores guardados y LAN** con ping/MOTD/versión,
+  botones **Reconectar** y **Copiar invitación**, y descubrimiento multicast
+  en la red local. El transporte usa **X25519 + ChaCha20-Poly1305** (claves de
+  sesión con HKDF, huella TOFU del servidor) y cuentas persistentes con **ID,
+  token de dispositivo o contraseña**; el servidor guarda por cuenta
+  **posición, vida, hambre, XP, modo, cama/spawn, logros, inventario, cursor y
+  armadura**, ediciones por **dimensión con variante** (Nether/End incluidos),
+  tiempo, clima y dificultad compartidos. Incluye **chat en partida (T)**
+  con historial desplazable, `/msg`, canal de equipo (`/team`, `/t`), comandos
+  de administración, **roles** (propietario/admin/mod/jugador), whitelist,
+  bans, mute, `server.properties`, consola con comandos, copias `.bak`
+  rotativas/`backup`/`restore`, parada segura con SIGINT, **protección de
+  spawn 33×33**, kit inicial, panel de normas y **guardado MRSV v3**
+  retrocompatible con v1/v2. Los jugadores remotos tienen **skin básica
+  original** con cara por defecto, **nombre encima de la cabeza**, orientación
+  según hacia dónde miran y **brazos/piernas articulados** que se balancean al
+  andar y con mayor amplitud al esprintar.
 - **Audio original procedural**: música ambiental, melodías propias para cada
   disco de música y efectos de romper/colocar/daño/recoger/clic, sintetizados
   en WAV y reproducidos con el reproductor del sistema (`paplay`/`aplay`/
@@ -132,17 +139,17 @@ incluye ningún recurso de Mojang/Microsoft.
   **Jugar** se pide un nombre para el mundo nuevo. En pausa están **Guardar
   mundo**, **Guardar como...** (crea o actualiza un mundo con ese nombre en
   `mundos/`) y **Guardar y salir**. Cada guardado nuevo graba en sus metadatos
-  el **nombre del mundo** y la **versión del juego** (`v0.4.0`) además del
+  el **nombre del mundo** y la **versión del juego** (`v0.5.0`) además del
   formato (`v25`), y la lista muestra ambos datos en cada fila. El guardado
   clásico `mundo.mcworld` y los guardados antiguos siguen cargando (se marcan
   como «sin versión registrada»).
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (19-dic-2026): `cargo test` **730/730**
-> (723 del juego + 7 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
-> **896/896** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
-> pueden variar al añadir tests.
+> Estado de pruebas en el último cierre (19-dic-2026): `cargo test` **738/738**
+> (724 del juego + 14 de red/cripto), `selftest_bugs.py` **24/24**,
+> `MC_AUTOTEST=1` **896/896** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
+> Las cifras pueden variar al añadir tests.
 
 ## Controles
 
@@ -159,6 +166,7 @@ incluye ningún recurso de Mojang/Microsoft.
 | Clic central (creativo) | Copiar el bloque apuntado a la ranura seleccionada |
 | `1`–`9` o rueda | Elegir ranura de la hotbar |
 | `E` | Inventario (en creativo: catálogo con buscador y categorías) / cerrar GUI |
+| `T` | Abrir el chat multijugador (Enter envía · Esc cierra · ↑/↓ historial) |
 | `Ctrl+V` / `Cmd+V` / `Shift+Insert` | Pegar en los campos de texto (IP:puerto, nombre de jugador y nombre de mundo) |
 | `[` `]` | Bajar / subir sensibilidad del ratón |
 | `Esc` | Pausa / volver |
@@ -234,7 +242,7 @@ automáticamente el camino de respaldo y sigue funcionando. En `llvmpipe`
 ## Descargas (sin instalar Rust)
 
 En **[Releases](https://github.com/richicru/MineRust/releases/latest)** están los
-binarios de la versión **v0.4.0**, compilados automáticamente en GitHub Actions
+binarios de la versión **v0.5.0**, compilados automáticamente en GitHub Actions
 para cada sistema (no hace falta instalar Rust, Cargo ni ningún entorno de
 desarrollo):
 
@@ -299,11 +307,15 @@ las partidas son locales y están excluidas de Git.
 ### Crear un servidor
 
 **Servidor local desde el juego**: en el menú principal entra en
-**Multijugador**, escribe una dirección (por defecto `127.0.0.1:25565`) y
-pulsa **Crear servidor y jugar**. Se inicia un servidor en segundo plano en
-`0.0.0.0:puerto` (guardando ediciones en `servidor.mcworld`) y el juego se
-conecta automáticamente como cliente. Otros jugadores de la red local pueden
-conectarse con la IP de tu equipo y ese puerto.
+**Multijugador**, escribe una dirección (por defecto `127.0.0.1:25565`) y pulsa
+**Crear servidor y jugar**. Se inicia un servidor en segundo plano en
+`0.0.0.0:puerto` (guardando en `servidor.mcworld`, con `servidor.properties`
+opcional) y el juego se conecta automáticamente como cliente. La pantalla
+muestra el enlace de invitación `minerust://IP:puerto`; el botón **Copiar
+invitación** lo copia al portapapeles y otros jugadores pueden pegarlo
+directamente en el campo de dirección. El servidor anuncia su presencia por
+LAN multicast (`224.0.2.60:4445`), de modo que los clientes en la misma red lo
+ven en la lista sin escribir la IP.
 
 **Servidor dedicado headless** (sin ventana ni OpenGL, pensado para consumir
 muy poca CPU/RAM):
@@ -315,52 +327,99 @@ muy poca CPU/RAM):
 ./target/release/minerust-servidor --help
 ```
 
-Opciones: `--bind <ip>` (defecto `0.0.0.0`), `--port <puerto>` (defecto
-`25565`), `--seed <u32>`, `--max-players <1-16>`, `--world <ruta>` (defecto
-`servidor.mcworld`), `--no-save`, `--motd <texto>`. El guardado del servidor
-es compacto (formato `MRSV` v2: semilla + tiempo + ediciones de bloques +
-inventarios por nombre de jugador; escritura atómica cada 5 s si hay cambios
-y al parar; los guardados v1 siguen cargando). En primer plano acepta `stop`
-por consola.
+Opciones CLI: `--config <ruta>` (defecto `server.properties`),
+`--bind <ip>` (defecto `0.0.0.0`), `--port <puerto>` (defecto `25565`),
+`--seed <u32>`, `--max-players <1-16>`, `--world <ruta>` (defecto
+`servidor.mcworld`), `--no-save`, `--motd <texto>`, `--whitelist`,
+`--spawn-protection <n>`, `--difficulty <peaceful|easy|normal|hard>`,
+`--pvp <on|off>`, `--no-lan`. Si `server.properties` no existe se crea con
+valores por defecto; el archivo admiten claves como `server-ip`, `server-port`,
+`max-players`, `motd`, `level-name`, `level-seed`, `white-list`,
+`enforce-whitelist`, `spawn-protection` (radio en bloques, 16 = 33×33),
+`pvp`, `difficulty`, `gamemode`, `backup-count` y `lan-announce`.
+
+**Consola**: acepta `help`, `status`, `list`, `say <texto>`, `seed`,
+`motd <texto>`, `time get|set|add`, `weather <clear|rain|storm>`,
+`difficulty`, `pvp on|off`, `kick <jugador> [motivo]`,
+`ban <jugador> [motivo]`, `pardon <jugador>`, `mute`/`unmute`,
+`op <jugador> [player|mod|admin|owner]`, `deop`, `reset <jugador>`,
+`whitelist on|off|add|remove|list`, `save`, `backup`,
+`restore [copia|latest]` y `stop`. Ctrl+C (SIGINT/SIGTERM en Unix) guarda y
+detiene de forma segura. `save` escribe de forma atómica en el formato
+`MRSV` v3 (semilla, tiempo, ediciones por dimensión con variante, perfiles,
+inventarios, cuentas, whitelist/bans/mute y clave de identidad del servidor)
+y rota copias `.bak`/`.bak.N`; `backup` crea una instantánea con marca de
+tiempo y `restore` recarga una copia en caliente.
 
 ### Conectarse
 
 En el juego: **Multijugador** → escribe o **pega** (`Ctrl+V` / `Cmd+V` /
-`Shift+Insert`) la `IP:puerto` (si omites el puerto se usa `25565`), elige tu
-**nombre de jugador** con `Tab` o clic en el segundo campo (por defecto, el
-usuario del sistema) → **Conectar** (o Enter). El campo de dirección admite
-dominios, IPv4, IPv6 entre corchetes (`[::1]:25565`) y descarta espacios o
-caracteres inválidos; el nombre admite letras, números, `_` y `-` (máx. 16).
-Al conectar se muestra arriba a la izquierda el estado del servidor, tu nombre
-y la lista de jugadores; los jugadores remotos se dibujan en el mundo y las
-ediciones de bloques se replican entre todos.
+`Shift+Insert`) la `IP:puerto` (si omites el puerto se usa `25565`) o una
+invitación `minerust://IP:puerto`. El campo de dirección admite dominios, IPv4
+e IPv6 entre corchetes (`[::1]:25565`) y descarta espacios o caracteres
+inválidos. Con `Tab` o clic pasas entre **dirección**, **nombre de jugador**
+(por defecto el usuario del sistema; letras, números, `_` y `-`, máx. 16,
+saneado) y **contraseña opcional** (ASCII imprimible, máx. 64; nunca se guarda
+en claro en disco). Debajo, la lista de **servidores guardados y LAN** muestra
+MOTD, versión, jugadores y latencia; un clic rellena los campos. **Conectar**
+(o Enter) inicia la conexión, **Reconectar** usa el último servidor guardado
+(o los campos actuales) y **Cancelar** vuelve al menú principal. En partida,
+`Esc` abre la pausa multijugador con **Desconectar del servidor**; al volver a
+Multijugador el servidor aparece en la lista para reconectar. Si la conexión
+falla, la pantalla recuerda revisar IP/puerto, firewall y reenvío TCP del
+router o usar una VPN LAN (ZeroTier/Tailscale).
 
-El **inventario del jugador se guarda por nombre en el servidor** (ranuras,
-pila del cursor y armadura equipada): al reconectar con el mismo nombre se
-recupera automáticamente, y otro nombre empieza con inventario vacío. Si el
-nombre ya está en uso, el servidor asigna un sufijo para no mezclar partidas.
-Al morir, el inventario se vacía (también en el servidor) y los objetos caen
-al suelo con un retardo de recogida de 2 s.
+### Cuentas, seguridad y persistencia
 
-### Diseño eficiente y alcance
-
-- El servidor **no mantiene el mundo entero en memoria**: solo semilla, mapa
-  de ediciones y estados de jugadores (decenas de KB para un servidor
-  vacío). Los clientes regeneran el terreno determinista con la semilla y
-  aplican las ediciones recibidas, así que **no se transfieren chunks**.
-- TCP binario con frames `[len u16][tipo u8][payload]`, little-endian,
-  `TCP_NODELAY`, snapshots de jugadores a 20 Hz, edits en lotes iniciales y
-  E/S no bloqueante con buffers acotados en el servidor (sin busy-wait). El
-  protocolo v2 añade `C_INVENTORY` y `S_WELCOME` con nombre asignado e
-  inventario persistido; los guardados de servidor v1 migran al cargar.
-- El cliente sigue enviando estado/edits aunque tengas abierto el inventario,
-  la pausa u otro menú, y su hilo de red repite un **keepalive** cada 500 ms:
-  minimizar o perder el foco no provoca desconexiones por inactividad (timeout
-  del servidor amplio, 300 s).
-- Alcance de esta versión básica: ediciones de bloques, posiciones/orientación
-  de jugadores, hasta 16 jugadores, chat en protocolo e inventario/armadura
-  persistidos por nombre en el servidor. El Nether/End y las entidades del
-  mundo (mobs, drops en el suelo) no se sincronizan todavía entre clientes.
+- **Transporte cifrado**: el cliente genera una clave efímera X25519, se
+  establece una clave de sesión con el servidor (HKDF-SHA256) y todo el
+  tráfico posterior viaja cifrado y autenticado con ChaCha20-Poly1305. El
+  cliente guarda la huella del servidor (TOFU) en `.minerust_client.dat`: si
+  cambia, se rechaza la conexión para evitar suplantaciones. Las credenciales
+  se intercambian ya dentro del canal cifrado.
+- **Cuentas por nombre**: el servidor genera un ID persistente por nombre y un
+  token de dispositivo; al primer ingreso desde un equipo el cliente guarda el
+  token, y en equipos nuevos se puede usar la contraseña opcional (hash
+  PBKDF2-HMAC-SHA256 con sal). Si nadie ha reclamado un nombre, se crea la
+  cuenta; si ya existe y no coincides ni por token ni por contraseña, el
+  servidor rechaza el ingreso y un admin puede usar `/reset <nombre>`. La
+  primera cuenta del servidor es **propietario**. Dos jugadores no pueden usar
+  el mismo nombre a la vez.
+- **Roles y moderación**: `propietario`, `admin`, `mod` y `jugador`; whitelist
+  por nombre (`white-list` + `--whitelist`), bans persistentes, mute, kick,
+  `/op`/`/deop`, logs de conexiones/chat/comandos en la consola y timeouts de
+  handshake para clientes no autenticados. Los comandos por chat incluyen
+  `/help`, `/list`, `/seed`, `/motd`, `/me`, `/msg` (`/tell`/`/w`), `/team`
+  (`create|join|leave|list`) y `/t` para el canal de equipo, `/time`,
+  `/weather`, `/tp`, `/kick`, `/mute`/`/unmute`, `/ban`/`/pardon`,
+  `/op`/`/deop`, `/whitelist`, `/save`, `/backup`, `/restore` y `/stop` con
+  permisos por rol.
+- **Perfil persistente por cuenta**: al reconectar se recuperan posición,
+  vida, hambre/saturación/agotamiento, XP, modo, punto de aparición/cama,
+  logros, dimensión activa, inventario (36 ranuras), pila del cursor y armadura
+  equipada. Al morir el inventario se vacía también en el servidor y los
+  objetos caen al suelo con 2 s de retardo. Un nombre nuevo empieza con el
+  **kit inicial** (pico/hacha/pala/espada de madera, pan, antorchas, tablones y
+  adoquines) y ve un panel de **normas, controles y primer objetivo**.
+- **Mundo compartido**: mundo determinista por semilla sin transferencia de
+  chunks; las ediciones replican bloque, **variante** (escaleras, losas,
+  calabazas…) y **dimensión** (Overworld, Nether y End), con lotes comprimidos
+  por delta+varint y streaming de alta sin el antiguo techo de 256 KiB (probado
+  con 30 000 ediciones). El servidor valida alcance, dimensión, límite de
+  ediciones, variantes, **protección de spawn 33×33** (los roles mod o
+  superiores pueden construir allí), posición anti-teletransporte y estado de
+  jugador; el cliente revierte sus propias ediciones protegidas. El tiempo,
+  clima, dificultad, PvP, dormir en cama y el mensaje del día se sincronizan
+  desde el servidor.
+- **Límite actual de la Fase 1**: la autoridad de servidor cubre bloques,
+  variantes/dimensiones, perfil/inventario, tiempo/clima, permisos y
+  protección del spawn. La simulación de **mobs, contenedores (cofres,
+  hornos, brewing, jukeboxes, vagonetas), fluidos/TNT y drops del suelo** sigue
+  siendo local de cada cliente y no se comparte todavía entre jugadores; los
+  jugadores remotos se dibujan con skin básica, nombre, orientación y
+  animación de brazos/piernas. El chat es texto plano (sin prefijos de color
+  ni autocompletado); los equipos son de sesión y aún no persisten entre
+  reinicios.
 
 ## Audio
 
@@ -406,8 +465,9 @@ src/
   redstone.rs      redstone, puertas, trampillas, repetidores
   save.rs          guardado/carga MCBS v25 (mundos con nombre, versión, chunks dinámicos y .bak)
   menu.rs          menús, lista de mundos guardados, entrada de nombre y Multijugador
-  net.rs           protocolo TCP binario, servidor dedicado y cliente multijugador
-  lib.rs           biblioteca compartida (net) con el servidor headless
+  net.rs           protocolo TCP v3, identidades, chat, configuración, servidor dedicado y cliente
+  crypto.rs        SHA-256/HMAC/HKDF/PBKDF2, ChaCha20-Poly1305 y X25519 en Rust puro
+  lib.rs           biblioteca compartida (crypto + net) con el servidor headless
   bin/servidor.rs  binario `minerust-servidor` (servidor dedicado sin ventana)
   ai.rs            modo de pruebas por stdin (MC_AI=1)
   autotest.rs      autotest interno (MC_AUTOTEST=1)
@@ -423,7 +483,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (730 en el último cierre)
+cargo test                 # tests unitarios (738 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 

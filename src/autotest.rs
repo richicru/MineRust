@@ -16180,9 +16180,10 @@ pub async fn run(mut b: &mut Boot) -> i32 {
                 con.is_ok() && otro_join && vio_invitado && b.net.remote_count() >= 1
             );
             // Estado del invitado -> el anfitrión lo ve en remote_players.
+            // (114.5,34,102.5) está fuera de la protección 33×33 del spawn.
             otro.send_state(crate::net::PlayerNetState {
-                x: 101.5,
-                y: 30.0,
+                x: 114.5,
+                y: 34.0,
                 z: 102.5,
                 yaw: 0.0,
                 pitch: 0.0,
@@ -16193,7 +16194,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             for _ in 0..300 {
                 crate::poll_network(b);
                 if let Some(r) = b.net.remote_players().next() {
-                    if (r.state.x - 101.5).abs() < 0.05 && (r.state.z - 102.5).abs() < 0.05 {
+                    if (r.state.x - 114.5).abs() < 0.05 && (r.state.z - 102.5).abs() < 0.05 {
                         estado_ok = true;
                         break;
                     }
@@ -16201,31 +16202,54 @@ pub async fn run(mut b: &mut Boot) -> i32 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             check!("42: el estado del jugador remoto llega al anfitrión", estado_ok);
-            // Edit del invitado -> el mundo del anfitrión lo aplica.
+            // Edit del invitado (fuera del spawn protegido) -> el mundo del anfitrión lo aplica.
             let ed = crate::net::BlockEdit {
-                x: 96,
-                y: 40,
-                z: 96,
+                x: 114,
+                y: 34,
+                z: 102,
                 block: blocks::STONE,
+                variant: 0,
+                dim: 0,
             };
             otro.send_block(ed);
             let mut edit_ok = false;
             for _ in 0..300 {
                 crate::poll_network(b);
-                if b.world.get(96, 40, 96) == blocks::STONE {
+                if b.world.get(114, 34, 102) == blocks::STONE {
                     edit_ok = true;
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            // Edit local del anfitrión (World::set -> outbox -> pump -> servidor -> invitado).
-            b.world.set(96, 42, 96, blocks::STONE);
+            // Protección del spawn (33×33): una edición de un jugador normal
+            // dentro del radio 16 alrededor de (96,96) se rechaza.
+            let orig_prot = b.world.get(112, 34, 102);
+            otro.send_block(crate::net::BlockEdit {
+                x: 112,
+                y: 34,
+                z: 102,
+                block: blocks::STONE,
+                variant: 0,
+                dim: 0,
+            });
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            // Edit local del anfitrión (Owner: sobrevive a la protección; coordenadas
+            // junto al jugador para respetar el alcance del servidor).
+            let hx = b.player.pos.x.floor() as i32;
+            let hz = b.player.pos.z.floor() as i32;
+            let hy = (b.player.pos.y.floor() as i32 + 2).clamp(1, 60);
+            let host_block = if b.world.get(hx, hy, hz) == blocks::STONE {
+                blocks::COBBLESTONE
+            } else {
+                blocks::STONE
+            };
+            b.world.set(hx, hy, hz, host_block);
             crate::pump_net_playing(b, 0.05);
             let mut otro_recibio = false;
             for _ in 0..300 {
                 for ev in otro.poll() {
                     if let crate::net::NetEvent::Block(e) = ev {
-                        if e.x == 96 && e.y == 42 && e.z == 96 && e.block == blocks::STONE {
+                        if e.x == hx && e.y == hy && e.z == hz && e.block == host_block {
                             otro_recibio = true;
                         }
                     }
@@ -16236,10 +16260,11 @@ pub async fn run(mut b: &mut Boot) -> i32 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             crate::poll_network(b);
+            let spawn_prot_ok = b.world.get(112, 34, 102) == orig_prot;
             let _ = b.render();
             check!(
-                "42: edits de bloques se replican en ambos sentidos y renderizan",
-                edit_ok && otro_recibio && b.net.remote_count() >= 1
+                "42: edits de bloques se replican en ambos sentidos, renderizan y el spawn 33×33 protege a los jugadores",
+                edit_ok && otro_recibio && b.net.remote_count() >= 1 && spawn_prot_ok
             );
             // Regresión: una edición local con una pantalla abierta
             // (inventario/pausa) también se encola y llega al servidor; el
@@ -16247,13 +16272,14 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             // inactividad cuando el bucle no envía estados.
             let old_screen = b.screen;
             b.screen = Screen::Inventory;
-            b.world.set(97, 42, 96, blocks::STONE);
+            let ix = hx + 1;
+            b.world.set(ix, hy, hz, blocks::STONE);
             crate::pump_net_playing(b, 0.05);
             let mut inv_edit_ok = false;
             for _ in 0..300 {
                 for ev in otro.poll() {
                     if let crate::net::NetEvent::Block(e) = ev {
-                        if e.x == 97 && e.y == 42 && e.z == 96 && e.block == blocks::STONE {
+                        if e.x == ix && e.y == hy && e.z == hz && e.block == blocks::STONE {
                             inv_edit_ok = true;
                         }
                     }
@@ -16275,8 +16301,8 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             // (`break_with_tool`) encola el AIR en net_outbox y el pump lo
             // replica al otro cliente.
             let hit_break = RayHit {
-                block: IVec3::new(97, 42, 96),
-                adjacent: IVec3::new(97, 43, 96),
+                block: IVec3::new(ix, hy, hz),
+                adjacent: IVec3::new(ix, hy + 1, hz),
             };
             let broke42 = crate::break_with_tool(
                 &mut b.world,
@@ -16297,7 +16323,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             for _ in 0..300 {
                 for ev in otro.poll() {
                     if let crate::net::NetEvent::Block(e) = ev {
-                        if e.x == 97 && e.y == 42 && e.z == 96 && e.block == blocks::AIR {
+                        if e.x == ix && e.y == hy && e.z == hz && e.block == blocks::AIR {
                             break_recibido = true;
                         }
                     }
@@ -16310,7 +16336,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             check!(
                 "42: romper un bloque (break_with_tool) se replica como AIR al otro cliente",
                 broke42
-                    && b.world.get(97, 42, 96) == blocks::AIR
+                    && b.world.get(ix, hy, hz) == blocks::AIR
                     && break_recibido
             );
             // Fase 24: skin básica + animación remota (velocidad, sprint y
@@ -16405,14 +16431,19 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             };
             let mut p1 = crate::net::NetClient::new();
             let p1_ok = p1
-                .connect(&format!("127.0.0.1:{}", port), "Persistente")
+                .connect_with_password(
+                    &format!("127.0.0.1:{}", port),
+                    "Persistente",
+                    "clave42",
+                )
                 .is_ok();
             let mut p1_join = false;
             if p1_ok {
                 for _ in 0..400 {
                     for ev in p1.poll() {
                         if let crate::net::NetEvent::Joined { info, .. } = ev {
-                            p1_join = info.name == "Persistente" && info.inventory.is_empty();
+                            p1_join = info.name == "Persistente"
+                                && info.inventory == crate::net::starter_kit_inventory();
                         }
                     }
                     if p1_join {
@@ -16427,7 +16458,11 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             }
             let mut p2 = crate::net::NetClient::new();
             let p2_ok = p2
-                .connect(&format!("127.0.0.1:{}", port), "Persistente")
+                .connect_with_password(
+                    &format!("127.0.0.1:{}", port),
+                    "Persistente",
+                    "clave42",
+                )
                 .is_ok();
             let mut p2_inv = None;
             let mut p2_name = String::new();
@@ -16449,11 +16484,13 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             let ajeno_ok = ajeno
                 .connect(&format!("127.0.0.1:{}", port), "Ajeno")
                 .is_ok();
+            let mut ajeno_name = String::new();
             let mut ajeno_inv = None;
             if ajeno_ok {
                 for _ in 0..400 {
                     for ev in ajeno.poll() {
                         if let crate::net::NetEvent::Joined { info, .. } = ev {
+                            ajeno_name = info.name.clone();
                             ajeno_inv = Some(info.inventory);
                         }
                     }
@@ -16467,12 +16504,14 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             ajeno.disconnect();
             std::thread::sleep(std::time::Duration::from_millis(100));
             check!(
-                "42: inventario, cursor y armadura persisten por nombre al reconectar (otro nombre empieza vacío)",
+                "42: inventario, cursor y armadura persisten por nombre al reconectar (otro nombre empieza con kit inicial)",
                 p1_ok
                     && p1_join
+                    && p2_ok
                     && p2_name == "Persistente"
                     && p2_inv == Some(inv42.sanitized())
-                    && ajeno_inv.map(|i| i.is_empty()).unwrap_or(false)
+                    && ajeno_name == "Ajeno"
+                    && ajeno_inv == Some(crate::net::starter_kit_inventory())
             );
         } else {
             check!(

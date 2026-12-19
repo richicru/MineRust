@@ -205,6 +205,12 @@ pub enum MenuAction {
     ConnectServer,
     /// Crear un servidor local en segundo plano y conectarse a él.
     HostLocalServer,
+    /// Copiar el enlace de invitación `minerust://` actual al portapapeles.
+    CopyInvite,
+    /// Reconectar al servidor guardado más reciente (o a los campos actuales).
+    ReconnectServer,
+    /// Desconectar de la partida multijugador y volver al menú principal.
+    DisconnectServer,
     /// Cancelar/volver de Multijugador al menú principal.
     BackFromMultiplayer,
     /// Fase 17D (wiki Achievement): abrir el árbol de logros desde la
@@ -253,6 +259,25 @@ const BTN_GAP: f32 = 12.0;
 /// Lista de botones de la pantalla dada. El menú principal solo muestra
 /// "Continuar" si existe un archivo de guardado.
 pub fn buttons_for(screen: Screen, save_exists: bool) -> Vec<MenuButton> {
+    buttons_for_network(screen, save_exists, false)
+}
+
+/// Botones según la pantalla y si hay una partida multijugador conectada.
+/// En pausa multijugador se sustituyen las opciones de guardado local por
+/// «Desconectar del servidor».
+pub fn buttons_for_network(screen: Screen, save_exists: bool, connected: bool) -> Vec<MenuButton> {
+    if screen == Screen::Paused && connected {
+        return vec![
+            MenuButton { label: "Volver al juego", action: MenuAction::Resume },
+            MenuButton { label: "Opciones", action: MenuAction::OpenOptions },
+            MenuButton { label: "Logros", action: MenuAction::OpenAchievements },
+            MenuButton { label: "Desconectar del servidor", action: MenuAction::DisconnectServer },
+        ];
+    }
+    buttons_for_impl(screen, save_exists)
+}
+
+fn buttons_for_impl(screen: Screen, save_exists: bool) -> Vec<MenuButton> {
     match screen {
         Screen::MainMenu => {
             // Corrección B1: se usa el separador «·» (presente en la
@@ -807,7 +832,7 @@ pub fn paste_shortcut_pressed(
 
 /// Lee el portapapeles del sistema si se pulsó un atajo de pegado
 /// (miniquad lo soporta en X11, Wayland, Windows, macOS y Android).
-fn clipboard_paste_text() -> Option<String> {
+pub fn clipboard_paste_text() -> Option<String> {
     let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
     let cmd = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
     let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
@@ -846,83 +871,180 @@ pub fn sanitize_player_name_field(raw: &str, max_chars: usize) -> String {
         .collect()
 }
 
-/// Rectángulos de los campos de la pantalla Multijugador: [dirección, nombre].
-pub fn multiplayer_field_rects(sw: f32, _sh: f32) -> [Rect; 2] {
-    let bw = (sw - 140.0).min(620.0).max(360.0);
+/// Filtra la contraseña opcional del formulario Multijugador (ASCII
+/// imprimible sin espacios, máx. `max_chars`).
+pub fn sanitize_password_field(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_graphic())
+        .take(max_chars)
+        .collect()
+}
+
+/// Rectángulos de los campos de la pantalla Multijugador:
+/// [dirección, nombre, contraseña].
+pub fn multiplayer_field_rects(sw: f32, _sh: f32) -> [Rect; 3] {
+    let bw = (sw - 140.0).min(640.0).max(360.0);
     let bx = (sw - bw) / 2.0;
     [
-        Rect { x: bx, y: 114.0, w: bw, h: 44.0 },
-        Rect { x: bx, y: 188.0, w: bw, h: 44.0 },
+        Rect { x: bx, y: 104.0, w: bw, h: 40.0 },
+        Rect { x: bx, y: 162.0, w: bw, h: 40.0 },
+        Rect { x: bx, y: 220.0, w: bw, h: 40.0 },
     ]
 }
 
 /// Rectángulos de los botones de la pantalla Multijugador:
-/// [Conectar, Crear servidor y jugar, Cancelar].
-pub fn multiplayer_button_rects(sw: f32, sh: f32) -> [Rect; 3] {
-    let widths = [200.0f32, 280.0, 180.0];
-    let gap = 14.0f32;
-    let total: f32 = widths.iter().sum::<f32>() + gap * 2.0;
+/// [Conectar, Crear servidor y jugar, Reconectar, Copiar invitación, Cancelar].
+pub fn multiplayer_button_rects(sw: f32, sh: f32) -> [Rect; 5] {
+    let widths = [135.0f32, 215.0, 145.0, 165.0, 115.0];
+    let gap = 8.0f32;
+    let total: f32 = widths.iter().sum::<f32>() + gap * 4.0;
     let x0 = (sw - total) / 2.0;
-    let y = (sh * 0.62).clamp(320.0, (sh - 120.0).max(320.0));
-    let r0 = Rect { x: x0, y, w: widths[0], h: 42.0 };
-    let r1 = Rect { x: x0 + widths[0] + gap, y, w: widths[1], h: 42.0 };
-    let r2 = Rect {
-        x: x0 + widths[0] + widths[1] + gap * 2.0,
-        y,
-        w: widths[2],
-        h: 42.0,
-    };
-    [r0, r1, r2]
+    let y = (sh - 160.0).clamp(430.0, (sh - 86.0).max(430.0));
+    let mut x = x0;
+    let mut rects = [Rect { x: 0.0, y, w: 0.0, h: 40.0 }; 5];
+    for i in 0..5 {
+        rects[i] = Rect { x, y, w: widths[i], h: 40.0 };
+        x += widths[i] + gap;
+    }
+    rects
+}
+
+struct MpEntry {
+    address: String,
+    name: String,
+    motd: String,
+    lan: bool,
+}
+
+fn mp_entries(boot: &crate::Boot) -> Vec<MpEntry> {
+    let mut out: Vec<MpEntry> = Vec::new();
+    for s in boot.mp_saved.iter().take(4) {
+        if out.iter().any(|e| e.address == s.address) {
+            continue;
+        }
+        out.push(MpEntry {
+            address: s.address.clone(),
+            name: s.name.clone(),
+            motd: s.motd.clone(),
+            lan: false,
+        });
+    }
+    if let Some(lan) = &boot.mp_lan {
+        for s in lan.servers().into_iter().take(4) {
+            if out.iter().any(|e| e.address == s.address) {
+                continue;
+            }
+            out.push(MpEntry {
+                address: s.address,
+                name: String::new(),
+                motd: s.motd,
+                lan: true,
+            });
+        }
+    }
+    out
+}
+
+fn mp_row_limit(sw: f32, sh: f32) -> usize {
+    let buttons = multiplayer_button_rects(sw, sh);
+    let bottom = buttons[0].y - 92.0;
+    if bottom <= 316.0 {
+        0
+    } else {
+        (((bottom - 316.0) / 24.0).floor() as usize).min(6)
+    }
+}
+
+fn mp_row_rects(sw: f32, sh: f32) -> Vec<Rect> {
+    let n = mp_row_limit(sw, sh);
+    let bw = (sw - 100.0).min(780.0).max(360.0);
+    let bx = (sw - bw) / 2.0;
+    (0..n)
+        .map(|i| Rect { x: bx, y: 316.0 + i as f32 * 24.0, w: bw, h: 22.0 })
+        .collect()
 }
 
 /// Entrada de la pantalla [`Screen::Multiplayer`]: edición de los campos
-/// de dirección y nombre (Tab o clic cambia el foco; Ctrl/Cmd+V y
-/// Shift+Insert pegan desde el portapapeles del sistema), Enter/clic en
-/// Conectar, botón de servidor local y Esc/volver.
+/// de dirección, nombre y contraseña; Tab/clic cambia el foco; pegado
+/// multiplataforma; lista de servidores guardados y LAN con ping; botones
+/// Conectar / Crear servidor y jugar / Copiar invitación / Cancelar.
 pub fn handle_multiplayer_input(boot: &mut crate::Boot) -> MenuAction {
+    // Escáner LAN y pings periódicos (no bloquean el render).
+    if boot.mp_lan.is_none() {
+        boot.mp_lan = Some(crate::net::LanScanner::start());
+    }
+    boot.mp_ping_timer -= get_frame_time().clamp(0.0, 0.1);
+    if boot.mp_ping_timer <= 0.0 {
+        boot.mp_ping_timer = 2.0;
+        let mut targets: Vec<String> = Vec::new();
+        for s in boot.mp_saved.iter().take(6) {
+            targets.push(s.address.clone());
+        }
+        if let Some(lan) = &boot.mp_lan {
+            for s in lan.servers() {
+                targets.push(s.address);
+            }
+        }
+        let raw = boot.mp_address.trim();
+        let invite_addr = crate::net::parse_invite(raw).unwrap_or_else(|| raw.to_string());
+        if let Ok(addr) = crate::net::normalize_address(&invite_addr) {
+            targets.push(addr);
+        }
+        boot.mp_ping.refresh(&targets);
+    }
     let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
     let cmd = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
     let modifier = ctrl || cmd;
-    let name_focus = boot.mp_name_focused;
+    let focus = boot.mp_focus.min(2);
     if modifier && is_key_pressed(KeyCode::A) {
-        if name_focus {
-            boot.player_name.clear();
-        } else {
-            boot.mp_address.clear();
+        match focus {
+            0 => boot.mp_address.clear(),
+            1 => boot.player_name.clear(),
+            _ => boot.mp_password.clear(),
         }
     }
     if is_key_pressed(KeyCode::Backspace) {
-        if name_focus {
-            boot.player_name.pop();
-        } else {
-            boot.mp_address.pop();
+        match focus {
+            0 => { boot.mp_address.pop(); }
+            1 => { boot.player_name.pop(); }
+            _ => { boot.mp_password.pop(); }
         }
     }
-    if is_key_pressed(KeyCode::Tab)
-        || is_key_pressed(KeyCode::Down)
-        || is_key_pressed(KeyCode::Up)
-    {
-        boot.mp_name_focused = !boot.mp_name_focused;
+    if is_key_pressed(KeyCode::Tab) {
+        boot.mp_focus = (focus + 1) % 3;
     }
-    // Pegar: en estos campos simples el pegado reemplaza el contenido
-    // completo (cómodo para pegar una IP aunque el campo tuviera el valor
-    // por defecto). En Windows/Linux Ctrl+V, en macOS Cmd+V, y
-    // Shift+Insert en entornos X11/terminal.
+    if is_key_pressed(KeyCode::Down) {
+        boot.mp_focus = (focus + 1) % 3;
+    }
+    if is_key_pressed(KeyCode::Up) {
+        boot.mp_focus = (focus + 2) % 3;
+    }
+    // Pegar: Ctrl/Cmd+V o Shift+Insert. En dirección admite invitaciones
+    // `minerust://IP:puerto`; en nombre y contraseña reemplaza el campo.
     if let Some(pasted) = clipboard_paste_text() {
-        if boot.mp_name_focused {
-            let cleaned = sanitize_player_name_field(&pasted, crate::net::MAX_NAME_LEN);
-            if !cleaned.is_empty() {
-                boot.player_name = cleaned;
+        match focus {
+            0 => {
+                let raw = crate::net::parse_invite(&pasted).unwrap_or(pasted);
+                let cleaned = sanitize_address_field(&raw, 64);
+                if !cleaned.is_empty() {
+                    boot.mp_address = cleaned;
+                }
             }
-        } else {
-            let cleaned = sanitize_address_field(&pasted, 64);
-            if !cleaned.is_empty() {
-                boot.mp_address = cleaned;
+            1 => {
+                let cleaned = sanitize_player_name_field(&pasted, crate::net::MAX_NAME_LEN);
+                if !cleaned.is_empty() {
+                    boot.player_name = cleaned;
+                }
+            }
+            _ => {
+                let cleaned = sanitize_password_field(&pasted, crate::net::MAX_PASSWORD_LEN);
+                if !cleaned.is_empty() {
+                    boot.mp_password = cleaned;
+                }
             }
         }
     }
     if modifier {
-        // Con Ctrl/Cmd pulsado no se escriben letras (p. ej. Ctrl+A borra).
         while get_char_pressed().is_some() {}
     } else {
         while let Some(c) = get_char_pressed() {
@@ -931,15 +1053,28 @@ pub fn handle_multiplayer_input(boot: &mut crate::Boot) -> MenuAction {
             }
             let mut tmp = String::new();
             tmp.push(c);
-            if boot.mp_name_focused {
-                let cleaned = sanitize_player_name_field(&tmp, 1);
-                if !cleaned.is_empty() && boot.player_name.chars().count() < crate::net::MAX_NAME_LEN {
-                    boot.player_name.push_str(&cleaned);
+            match boot.mp_focus.min(2) {
+                0 => {
+                    let cleaned = sanitize_address_field(&tmp, 1);
+                    if !cleaned.is_empty() && boot.mp_address.chars().count() < 64 {
+                        boot.mp_address.push_str(&cleaned);
+                    }
                 }
-            } else {
-                let cleaned = sanitize_address_field(&tmp, 1);
-                if !cleaned.is_empty() && boot.mp_address.chars().count() < 64 {
-                    boot.mp_address.push_str(&cleaned);
+                1 => {
+                    let cleaned = sanitize_player_name_field(&tmp, 1);
+                    if !cleaned.is_empty()
+                        && boot.player_name.chars().count() < crate::net::MAX_NAME_LEN
+                    {
+                        boot.player_name.push_str(&cleaned);
+                    }
+                }
+                _ => {
+                    let cleaned = sanitize_password_field(&tmp, 1);
+                    if !cleaned.is_empty()
+                        && boot.mp_password.chars().count() < crate::net::MAX_PASSWORD_LEN
+                    {
+                        boot.mp_password.push_str(&cleaned);
+                    }
                 }
             }
         }
@@ -953,19 +1088,38 @@ pub fn handle_multiplayer_input(boot: &mut crate::Boot) -> MenuAction {
     }
     let (mx, my) = mouse_position();
     if is_mouse_button_pressed(MouseButton::Left) {
-        let fields = multiplayer_field_rects(screen_width(), screen_height());
+        let sw = screen_width();
+        let sh = screen_height();
+        let fields = multiplayer_field_rects(sw, sh);
         for (i, r) in fields.iter().enumerate() {
             if mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h {
-                boot.mp_name_focused = i == 1;
+                boot.mp_focus = i as u8;
             }
         }
-        let rects = multiplayer_button_rects(screen_width(), screen_height());
+        let entries = mp_entries(boot);
+        let rows = mp_row_rects(sw, sh);
+        for (i, r) in rows.iter().enumerate() {
+            if mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h {
+                if let Some(e) = entries.get(i) {
+                    boot.mp_address = e.address.clone();
+                    if !e.name.is_empty() {
+                        boot.player_name = e.name.clone();
+                    }
+                    boot.mp_focus = 0;
+                    boot.mp_status = format!("Servidor seleccionado: {}", e.address);
+                    boot.mp_ping_timer = 0.0;
+                }
+            }
+        }
+        let rects = multiplayer_button_rects(sw, sh);
         let actions = [
             MenuAction::ConnectServer,
             MenuAction::HostLocalServer,
+            MenuAction::ReconnectServer,
+            MenuAction::CopyInvite,
             MenuAction::BackFromMultiplayer,
         ];
-        for i in 0..3 {
+        for i in 0..5 {
             let r = rects[i];
             if mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h {
                 action = actions[i];
@@ -978,42 +1132,26 @@ pub fn handle_multiplayer_input(boot: &mut crate::Boot) -> MenuAction {
     action
 }
 
-/// Dibuja la pantalla Multijugador: campo de dirección, nombre de jugador,
-/// estado de conexión y botones Conectar / Crear servidor y jugar / Cancelar.
+/// Dibuja la pantalla Multijugador: campos de dirección/nombre/contraseña,
+/// servidores guardados/LAN con ping, estado y botones.
 fn draw_multiplayer_screen(boot: &crate::Boot) {
     let sw = screen_width();
     let sh = screen_height();
     draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.04, 0.05, 0.08, 1.0));
     let title = "Multijugador";
-    let tw = measure_text(title, None, 42, 1.0).width;
-    draw_text(title, (sw - tw) / 2.0, 54.0, 42.0, WHITE);
-    let sub = "Conéctate a un servidor existente o crea uno local en este equipo";
-    let swd = measure_text(sub, None, 16, 1.0).width;
-    draw_text(sub, (sw - swd) / 2.0, 80.0, 16.0, Color::new(0.8, 0.82, 0.86, 1.0));
+    let tw = measure_text(title, None, 40, 1.0).width;
+    draw_text(title, (sw - tw) / 2.0, 42.0, 40.0, WHITE);
+    let sub = "Conéctate por IP:puerto o pega una invitación minerust:// · también puedes crear un servidor local";
+    let swd = measure_text(sub, None, 15, 1.0).width;
+    draw_text(sub, (sw - swd) / 2.0, 66.0, 15.0, Color::new(0.8, 0.82, 0.86, 1.0));
 
-    let [addr_r, name_r] = multiplayer_field_rects(sw, sh);
+    let [addr_r, name_r, pass_r] = multiplayer_field_rects(sw, sh);
     let bx = addr_r.x;
     let bw = addr_r.w;
     let label_col = Color::new(0.78, 0.84, 0.92, 1.0);
     let hint_col = Color::new(0.56, 0.72, 0.82, 1.0);
+    let focus = boot.mp_focus.min(2);
 
-    // Etiqueta del campo de dirección + ayuda de pegado.
-    draw_text(
-        "Dirección del servidor (IP:puerto)",
-        bx,
-        addr_r.y - 7.0,
-        15.0,
-        label_col,
-    );
-    let paste_hint = "Pega con Ctrl+V / Cmd+V o Shift+Insert";
-    let phw = measure_text(paste_hint, None, 13, 1.0).width;
-    draw_text(
-        paste_hint,
-        bx + bw - phw,
-        addr_r.y - 7.0,
-        13.0,
-        Color::new(0.50, 0.62, 0.72, 1.0),
-    );
     let draw_field = |r: Rect,
                       focused: bool,
                       text: &str,
@@ -1044,24 +1182,35 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
         };
         draw_text(
             &shown,
-            r.x + 14.0,
-            r.y + r.h / 2.0 + font_size as f32 * 0.36,
+            r.x + 12.0,
+            r.y + r.h / 2.0 + font_size as f32 * 0.35,
             font_size as f32,
             col,
         );
     };
-    draw_field(
-        addr_r,
-        !boot.mp_name_focused,
-        &boot.mp_address,
-        "127.0.0.1:25565",
-        23,
-    );
+
     draw_text(
-        "Tu nombre de jugador (el inventario se guarda por nombre)",
+        "Dirección del servidor (IP:puerto) o invitación minerust://",
+        bx,
+        addr_r.y - 6.0,
+        14.0,
+        label_col,
+    );
+    let paste_hint = "Ctrl+V / Cmd+V / Shift+Insert: pegar";
+    let phw = measure_text(paste_hint, None, 12, 1.0).width;
+    draw_text(
+        paste_hint,
+        bx + bw - phw,
+        addr_r.y - 6.0,
+        12.0,
+        Color::new(0.50, 0.62, 0.72, 1.0),
+    );
+    draw_field(addr_r, focus == 0, &boot.mp_address, "127.0.0.1:25565", 21);
+    draw_text(
+        "Tu nombre de jugador (cuenta e inventario persistentes por nombre)",
         name_r.x,
-        name_r.y - 7.0,
-        15.0,
+        name_r.y - 6.0,
+        14.0,
         label_col,
     );
     let count_txt = format!(
@@ -1069,42 +1218,86 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
         boot.player_name.chars().count(),
         crate::net::MAX_NAME_LEN
     );
-    let ctw = measure_text(&count_txt, None, 13, 1.0).width;
+    let ctw = measure_text(&count_txt, None, 12, 1.0).width;
     draw_text(
         &count_txt,
         name_r.x + name_r.w - ctw,
-        name_r.y - 7.0,
-        13.0,
+        name_r.y - 6.0,
+        12.0,
         hint_col,
     );
-    draw_field(
-        name_r,
-        boot.mp_name_focused,
-        &boot.player_name,
-        "Jugador",
-        23,
+    draw_field(name_r, focus == 1, &boot.player_name, "Jugador", 21);
+    draw_text(
+        "Contraseña de la cuenta (opcional; se guarda un token de dispositivo)",
+        pass_r.x,
+        pass_r.y - 6.0,
+        14.0,
+        label_col,
     );
-
-    let info = "Al reconectar con el mismo nombre recuperas tu inventario; si mueres, tus objetos caen al suelo.";
-    let iw = measure_text(info, None, 14, 1.0).width;
+    let masked = "*".repeat(boot.mp_password.chars().count());
+    draw_field(
+        pass_r,
+        focus == 2,
+        &masked,
+        "Opcional · solo si tu nombre ya está registrado",
+        20,
+    );
+    let info = "El servidor guarda tu posición, vida, inventario y armadura por cuenta; si mueres sueltas tus objetos.";
+    let iw = measure_text(info, None, 13, 1.0).width;
     draw_text(
         info,
         (sw - iw) / 2.0,
-        name_r.y + name_r.h + 22.0,
-        14.0,
+        pass_r.y + pass_r.h + 18.0,
+        13.0,
         Color::new(0.68, 0.74, 0.82, 1.0),
     );
-    let dedicated = "Servidor dedicado: ./jugar.sh --server   ·   ./minerust-servidor --port 25565";
-    let dw = measure_text(dedicated, None, 13, 1.0).width;
+
+    // Lista de servidores guardados y descubiertos por LAN.
+    let entries = mp_entries(boot);
+    let rows = mp_row_rects(sw, sh);
     draw_text(
-        dedicated,
-        (sw - dw) / 2.0,
-        name_r.y + name_r.h + 42.0,
+        "Servidores guardados / LAN (clic para usar)",
+        bx,
+        306.0,
         13.0,
-        Color::new(0.56, 0.60, 0.68, 1.0),
+        Color::new(0.60, 0.68, 0.78, 1.0),
     );
+    let (mx, my) = mouse_position();
+    if entries.is_empty() {
+        draw_text(
+            "Aún no hay servidores guardados; escribe una IP o crea uno local.",
+            bx,
+            332.0,
+            14.0,
+            Color::new(0.50, 0.54, 0.62, 1.0),
+        );
+    }
+    for (i, r) in rows.iter().enumerate() {
+        let Some(e) = entries.get(i) else { break };
+        let hovered = mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
+        let bg = if hovered {
+            Color::new(0.17, 0.22, 0.30, 1.0)
+        } else {
+            Color::new(0.08, 0.10, 0.14, 1.0)
+        };
+        draw_rectangle(r.x, r.y, r.w, r.h, bg);
+        let tag = if e.lan { "LAN" } else { "Guardado" };
+        let nm = if e.name.is_empty() { "-" } else { e.name.as_str() };
+        let motd: String = e.motd.chars().take(26).collect();
+        let left = format!("[{}] {}  ·  {}  ·  {}", tag, e.address, nm, motd);
+        draw_text(&left, r.x + 8.0, r.y + 16.0, 14.0, Color::new(0.88, 0.92, 0.97, 1.0));
+        let ping = match boot.mp_ping.get(&e.address) {
+            Some(Ok(st)) => format!("{} · {}/{} · {} ms", st.version, st.players, st.max_players, st.latency_ms),
+            Some(Err(_)) => "sin respuesta".to_string(),
+            None => "consultando…".to_string(),
+        };
+        let pw = measure_text(&ping, None, 12, 1.0).width;
+        draw_text(&ping, r.x + r.w - pw - 8.0, r.y + 16.0, 12.0, hint_col);
+    }
+
+    let rects = multiplayer_button_rects(sw, sh);
     if !boot.mp_status.is_empty() {
-        let lines = wrap_text(&boot.mp_status, (sw - 100.0).min(900.0), 17);
+        let lines = wrap_text(&boot.mp_status, (sw - 120.0).min(960.0), 15);
         let err = boot.mp_status.starts_with("Error")
             || boot.mp_status.starts_with("No se pudo");
         let col = if err {
@@ -1112,17 +1305,21 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
         } else {
             Color::new(0.55, 0.90, 0.62, 1.0)
         };
-        let mut y = name_r.y + name_r.h + 70.0;
-        for line in lines {
-            let lw = measure_text(&line, None, 17, 1.0).width;
-            draw_text(&line, (sw - lw) / 2.0, y, 17.0, col);
-            y += 21.0;
+        let mut y = (rects[0].y - 76.0).max(340.0);
+        for line in lines.into_iter().take(3) {
+            let lw = measure_text(&line, None, 15, 1.0).width;
+            draw_text(&line, (sw - lw) / 2.0, y, 15.0, col);
+            y += 19.0;
         }
     }
-    let rects = multiplayer_button_rects(sw, sh);
-    let labels = ["Conectar", "Crear servidor y jugar", "Cancelar"];
-    let (mx, my) = mouse_position();
-    for i in 0..3 {
+    let labels = [
+        "Conectar",
+        "Crear servidor y jugar",
+        "Reconectar",
+        "Copiar invitación",
+        "Cancelar",
+    ];
+    for i in 0..5 {
         let r = rects[i];
         let hovered = mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
         let bg = if hovered {
@@ -1139,22 +1336,31 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
             2.0,
             if hovered { WHITE } else { Color::new(0.5, 0.55, 0.62, 1.0) },
         );
-        let lw = measure_text(labels[i], None, 18, 1.0).width;
+        let lw = measure_text(labels[i], None, 17, 1.0).width;
         draw_text(
             labels[i],
             r.x + (r.w - lw) / 2.0,
             r.y + r.h / 2.0 + 6.0,
-            18.0,
+            17.0,
             if hovered { WHITE } else { Color::new(0.85, 0.87, 0.9, 1.0) },
         );
     }
+    let diag = "Si no conecta: revisa IP/puerto, firewall y reenvío TCP del router, o usa una VPN LAN (ZeroTier/Tailscale).";
+    let dw = measure_text(diag, None, 12, 1.0).width;
+    draw_text(
+        diag,
+        (sw - dw) / 2.0,
+        sh - 44.0,
+        12.0,
+        Color::new(0.52, 0.58, 0.66, 1.0),
+    );
     let hint = menu_hint(Screen::Multiplayer);
-    let hw = measure_text(hint, None, 15, 1.0).width;
+    let hw = measure_text(hint, None, 14, 1.0).width;
     draw_text(
         hint,
         (sw - hw) / 2.0,
-        sh - 24.0,
-        15.0,
+        sh - 22.0,
+        14.0,
         Color::new(1.0, 1.0, 1.0, 0.5),
     );
 }
@@ -1364,7 +1570,11 @@ pub fn draw_menu(boot: &crate::Boot) {
         draw_multiplayer_screen(boot);
         return;
     }
-    let buttons = buttons_for(boot.screen, save::save_exists(&boot.save_path));
+    let buttons = buttons_for_network(
+        boot.screen,
+        save::save_exists(&boot.save_path),
+        boot.net.is_connected(),
+    );
 
     match boot.screen {
         Screen::MainMenu => {
@@ -1634,7 +1844,11 @@ fn wrap_text(text: &str, max_w: f32, size: u16) -> Vec<String> {
 pub fn handle_menu_input(boot: &mut crate::Boot) -> MenuAction {
     let sw = screen_width();
     let sh = screen_height();
-    let buttons = buttons_for(boot.screen, save::save_exists(&boot.save_path));
+    let buttons = buttons_for_network(
+        boot.screen,
+        save::save_exists(&boot.save_path),
+        boot.net.is_connected(),
+    );
     if buttons.is_empty() {
         return MenuAction::None;
     }
@@ -1705,6 +1919,33 @@ pub fn handle_menu_input(boot: &mut crate::Boot) -> MenuAction {
         boot.audio.play_cue(crate::audio::AudioCue::MenuClick);
     }
     action
+}
+
+fn connect_server_now(boot: &mut crate::Boot) {
+    let name = crate::net::sanitize_name(&boot.player_name);
+    boot.player_name = name.clone();
+    let raw = boot.mp_address.trim();
+    let addr = crate::net::parse_invite(raw).unwrap_or_else(|| raw.to_string());
+    let addr = match crate::net::normalize_address(&addr) {
+        Ok(a) => a,
+        Err(e) => {
+            boot.mp_status = format!("Error: {}", e);
+            return;
+        }
+    };
+    boot.mp_address = addr.clone();
+    match boot.net.connect_with_password(&addr, &name, &boot.mp_password) {
+        Ok(()) => {
+            boot.mp_status = format!(
+                "Conectando a {} como {}…",
+                boot.net.address(),
+                name
+            );
+        }
+        Err(e) => {
+            boot.mp_status = format!("Error: {}", e);
+        }
+    }
 }
 
 /// Aplica una acción de menú al estado del juego. `quit` se pone a true para
@@ -1830,64 +2071,117 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
         MenuAction::OpenMultiplayer => {
             boot.screen = Screen::Multiplayer;
             boot.menu_sel = 0;
-            boot.mp_name_focused = false;
+            boot.mp_focus = 0;
+            boot.mp_status.clear();
+            boot.menu_error = None;
+            boot.mp_invite.clear();
             if boot.player_name.trim().is_empty() {
                 boot.player_name = crate::net::default_player_name();
             }
-            boot.mp_status.clear();
-            boot.menu_error = None;
+            let data = crate::net::ClientData::load(&boot.client_data_path);
+            boot.mp_saved = data
+                .servers
+                .into_iter()
+                .filter(|s| !s.address.starts_with("local:"))
+                .take(8)
+                .collect();
+            boot.mp_ping_timer = 0.0;
+            if boot.mp_lan.is_none() {
+                boot.mp_lan = Some(crate::net::LanScanner::start());
+            }
         }
         MenuAction::BackFromMultiplayer => {
             boot.net.disconnect();
+            boot.mp_lan = None;
             boot.screen = Screen::MainMenu;
             boot.menu_sel = 0;
             boot.mp_status.clear();
+            boot.mp_password.clear();
         }
         MenuAction::ConnectServer => {
-            let name = crate::net::sanitize_name(&boot.player_name);
-            boot.player_name = name.clone();
-            match boot.net.connect(&boot.mp_address, &name) {
-                Ok(()) => {
-                    boot.mp_status = format!(
-                        "Conectando a {} como {}…",
-                        boot.net.address(),
-                        name
-                    );
+            connect_server_now(boot);
+        }
+        MenuAction::ReconnectServer => {
+            if let Some(last) = boot.mp_saved.first().cloned() {
+                boot.mp_address = last.address;
+                if !last.name.is_empty() {
+                    boot.player_name = last.name;
                 }
-                Err(e) => {
-                    boot.mp_status = format!("Error: {}", e);
-                }
+            } else if let Some(lan) = boot.mp_lan.as_ref().and_then(|l| l.servers().into_iter().next()) {
+                boot.mp_address = lan.address;
             }
+            connect_server_now(boot);
+        }
+        MenuAction::DisconnectServer => {
+            boot.net.disconnect();
+            boot.world.net_client_mode = false;
+            let _ = boot.world.drain_net_outbox();
+            boot.mp_lan = None;
+            boot.mp_status = "Desconectado del servidor.".to_string();
+            boot.chat_open = false;
+            boot.chat_input.clear();
+            boot.rules_overlay_timer = 0.0;
+            boot.screen = Screen::MainMenu;
+            boot.menu_sel = 0;
+            boot.menu_error = None;
+            boot.menu_notice = None;
         }
         MenuAction::HostLocalServer => {
             let name = crate::net::sanitize_name(&boot.player_name);
             boot.player_name = name.clone();
-            let port = boot
-                .mp_address
-                .trim()
+            let raw = boot.mp_address.trim();
+            let parsed_addr = crate::net::parse_invite(raw).unwrap_or_else(|| raw.to_string());
+            let port = parsed_addr
                 .rsplit(':')
                 .next()
                 .and_then(|s| s.parse::<u16>().ok())
                 .filter(|&p| p > 0)
                 .unwrap_or(crate::net::DEFAULT_PORT);
-            match boot.net.host_and_connect(
-                "0.0.0.0",
-                port,
-                Some("servidor.mcworld".to_string()),
-                None,
-                "MineRust servidor local",
-                &name,
-            ) {
+            let mut settings = crate::net::ServerSettings::load_file(std::path::Path::new(
+                "servidor.properties",
+            ))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+            settings.bind = "0.0.0.0".to_string();
+            settings.port = port;
+            settings.save_path = Some("servidor.mcworld".to_string());
+            if settings.motd.trim().is_empty() {
+                settings.motd = "MineRust servidor local".to_string();
+            }
+            settings.lan_announce = true;
+            settings.difficulty = boot.player.difficulty.to_u8();
+            match boot.net.host_and_connect_with_settings(&settings, &name, &boot.mp_password) {
                 Ok(addr) => {
+                    let real_port = boot.net.local_port().unwrap_or(port);
+                    let ip = crate::net::local_lan_ip()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "127.0.0.1".to_string());
+                    boot.mp_invite = crate::net::format_invite(&format!("{}:{}", ip, real_port));
+                    boot.mp_address = format!("127.0.0.1:{}", real_port);
                     boot.mp_status = format!(
-                        "Servidor local iniciado en {} — conectando…",
-                        addr
+                        "Servidor local iniciado en {} · invitación: {}",
+                        addr, boot.mp_invite
                     );
                 }
                 Err(e) => {
                     boot.mp_status = format!("No se pudo crear el servidor: {}", e);
                 }
             }
+        }
+        MenuAction::CopyInvite => {
+            let raw = boot.mp_address.trim();
+            let base = crate::net::parse_invite(raw).unwrap_or_else(|| raw.to_string());
+            let invite = if !boot.mp_invite.is_empty() {
+                boot.mp_invite.clone()
+            } else {
+                match crate::net::normalize_address(&base) {
+                    Ok(a) => crate::net::format_invite(&a),
+                    Err(_) => crate::net::format_invite(&base),
+                }
+            };
+            macroquad::miniquad::window::clipboard_set(&invite);
+            boot.mp_status = format!("Invitación copiada al portapapeles: {}", invite);
         }
         MenuAction::BackFromWorlds => {
             boot.screen = Screen::MainMenu;
@@ -2383,8 +2677,16 @@ mod tests {
         assert_eq!(sanitize_player_name_field("abcdefghijklmnopqrst", 16), "abcdefghijklmnop");
         assert_eq!(sanitize_player_name_field("!!!", 16), "");
         let fields = multiplayer_field_rects(1280.0, 720.0);
-        assert_eq!(fields.len(), 2);
-        assert!(fields[1].y > fields[0].y);
+        assert_eq!(fields.len(), 3);
+        assert!(fields[1].y > fields[0].y && fields[2].y > fields[1].y);
+        assert_eq!(sanitize_password_field("ab c\n!d", 3), "abc");
+        assert_eq!(sanitize_password_field("  ", 64), "");
+        let buttons = multiplayer_button_rects(1280.0, 720.0);
+        assert_eq!(buttons.len(), 5);
+        assert!(buttons.iter().all(|r| r.x >= 0.0 && r.x + r.w <= 1280.0));
+        let net_pause = buttons_for_network(Screen::Paused, true, true);
+        assert_eq!(net_pause.len(), 4);
+        assert!(net_pause.iter().any(|b| b.action == MenuAction::DisconnectServer));
         assert!(menu_hint(Screen::Multiplayer).contains("Ctrl+V"));
         assert!(menu_hint(Screen::Multiplayer).contains("Tab"));
     }
