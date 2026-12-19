@@ -2254,6 +2254,17 @@ pub fn dispatch(ctx: &mut AiCtx, cmd: &str) {
                     "AI> ERR respawn: mundo hardcore — no hay respawn".to_string(),
                 );
             } else {
+                if ctx.player.dead {
+                    let pos = ctx.player.pos;
+                    crate::drops::scatter_death_drops(
+                        ctx.drops,
+                        ctx.inventory,
+                        ctx.craft_grid,
+                        &mut ctx.player.armor,
+                        pos,
+                        ctx.dim,
+                    );
+                }
                 ctx.player.respawn(*ctx.spawn);
                 ctx.out.push(format!(
                     "AI> OK respawn ({:.1}, {:.1}, {:.1}) vida={}",

@@ -702,9 +702,10 @@ impl Player {
         self.lava_acc = 0.0;
         self.burn_acc = 0.0;
         // Fase 15B (documentado): al morir/respawn los efectos de
-        // poción se pierden (vanilla los borra al morir). La
-        // armadura EQUIPADA se conserva (Fase 16B; coherente con el
-        // clon conservando el inventario al morir).
+        // poción se pierden (vanilla los borra al morir). El inventario y
+        // la armadura equipada los suelta el llamador al morir
+        // (`drop_inventory_on_death` / `DropManager`): `respawn` no los
+        // toca para no duplicar drops si se invoca directamente.
         self.effects.clear();
     }
 

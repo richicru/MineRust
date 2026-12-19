@@ -912,6 +912,10 @@ pub struct Boot {
     /// se reinicia en [`respawn_from_death`]. NO se persiste
     /// (transitorio de UI).
     pub xp_death_handled: bool,
+    /// One-shot de soltura del inventario al morir (los objetos caen al
+    /// suelo y el inventario queda vacío). Se rearma en
+    /// [`respawn_from_death`]. NO se persiste.
+    pub inventory_death_handled: bool,
     /// Fase 14C: segundos transcurridos en la pantalla de créditos del
     /// End ([`menu::Screen::Credits`]) — mueve el desplazamiento del
     /// texto. Se resetea al entrar. NO se persiste (transitorio de UI).
@@ -1189,6 +1193,11 @@ pub struct Boot {
     pub net: net::NetClient,
     /// Dirección escrita en la pantalla Multijugador.
     pub mp_address: String,
+    /// Nombre de jugador editable en Multijugador (su inventario se
+    /// guarda por nombre en el servidor). Por defecto, el usuario del SO.
+    pub player_name: String,
+    /// Foco del formulario Multijugador: false = campo IP, true = nombre.
+    pub mp_name_focused: bool,
     /// Estado/último mensaje de conexión multijugador para la UI.
     pub mp_status: String,
     /// Etiqueta del servidor conectado (HUD en partida).
@@ -1479,6 +1488,7 @@ impl Boot {
             end_decor: false,
             dragon_dead: false,
             xp_death_handled: false,
+            inventory_death_handled: false,
             credits_t: 0.0,
             portal_charge: 0.0,
             portal_must_exit: false,
@@ -1596,6 +1606,8 @@ impl Boot {
             world_name: "Mundo principal".to_string(),
             net: net::NetClient::new(),
             mp_address: "127.0.0.1:25565".to_string(),
+            player_name: net::default_player_name(),
+            mp_name_focused: false,
             mp_status: String::new(),
             mp_server_label: String::new(),
             net_state_ms: 0,
@@ -2360,16 +2372,18 @@ impl Boot {
                         .remote_players()
                         .map(|r| r.name.clone())
                         .collect();
+                    let me = self.net.local_name();
                     if names.is_empty() {
                         format!(
-                            "Multijugador · {} · solo tú",
-                            self.mp_server_label
+                            "Multijugador · {} · {} (solo tú)",
+                            self.mp_server_label, me
                         )
                     } else {
                         format!(
-                            "Multijugador · {} · {} jugadores ({})",
+                            "Multijugador · {} · {} jugadores (tú: {}; {})",
                             self.mp_server_label,
                             self.net.player_count(),
+                            me,
                             names.join(", ")
                         )
                     }
@@ -3736,6 +3750,8 @@ pub fn start_new_world_named(
     boot.hardcore = hardcore;
     boot.loaded_from_file = false;
     boot.hardcore_death_handled = false;
+    boot.inventory_death_handled = false;
+    boot.xp_death_handled = false;
     boot.pending_hardcore = false;
     boot.pending_creative = false;
     boot.pending_world_name.clear();
@@ -3797,6 +3813,89 @@ pub fn poll_network(boot: &mut Boot) {
     }
 }
 
+/// Convierte el inventario y la armadura del cliente al formato neutral de
+/// `net` (para sincronizarlos con el servidor y persistirlos por nombre).
+pub fn net_inventory_from_inventory(
+    inv: &Inventory,
+    armor: &[Slot; items::ARMOR_PIECES],
+) -> net::NetInventory {
+    let mut out = net::NetInventory::empty();
+    let n = inventory::SLOTS.min(net::INVENTORY_SLOTS);
+    for i in 0..n {
+        let s = inv.slots[i];
+        out.slots[i] = net::NetSlot {
+            item: s.item,
+            count: s.count,
+            dur: s.dur,
+            ench: s.ench,
+        };
+    }
+    out.cursor = net::NetSlot {
+        item: inv.cursor.item,
+        count: inv.cursor.count,
+        dur: inv.cursor.dur,
+        ench: inv.cursor.ench,
+    };
+    let na = items::ARMOR_PIECES.min(net::ARMOR_SLOTS);
+    for i in 0..na {
+        let s = armor[i];
+        if s.item != 0 && s.count != 0 && items::is_armor(s.item) {
+            out.armor[i] = net::NetSlot {
+                item: s.item,
+                count: s.count,
+                dur: s.dur,
+                ench: s.ench,
+            };
+        }
+    }
+    out.sanitized()
+}
+
+/// Convierte el inventario recibido del servidor al inventario del juego.
+pub fn inventory_from_net_inventory(niv: &net::NetInventory) -> Inventory {
+    let mut inv = Inventory::new();
+    let n = inventory::SLOTS.min(net::INVENTORY_SLOTS);
+    for i in 0..n {
+        let s = niv.slots[i];
+        if s.item != 0 && s.count != 0 {
+            inv.slots[i] = Slot {
+                item: s.item,
+                count: s.count,
+                dur: s.dur,
+                ench: s.ench,
+            };
+        }
+    }
+    let c = niv.cursor;
+    if c.item != 0 && c.count != 0 {
+        inv.cursor = Slot {
+            item: c.item,
+            count: c.count,
+            dur: c.dur,
+            ench: c.ench,
+        };
+    }
+    inv
+}
+
+/// Convierte la armadura equipada recibida del servidor al formato del juego.
+pub fn armor_from_net_inventory(niv: &net::NetInventory) -> [Slot; items::ARMOR_PIECES] {
+    let mut armor = [Slot::EMPTY; items::ARMOR_PIECES];
+    let n = items::ARMOR_PIECES.min(net::ARMOR_SLOTS);
+    for i in 0..n {
+        let s = niv.armor[i];
+        if s.item != 0 && s.count != 0 && items::is_armor(s.item) {
+            armor[i] = Slot {
+                item: s.item,
+                count: s.count,
+                dur: s.dur,
+                ench: s.ench,
+            };
+        }
+    }
+    armor
+}
+
 /// Envía al servidor los edits locales pendientes (con deduplicación por
 /// celda) y el estado del jugador a 20 Hz. Se llama cada frame en CUALQUIER
 /// pantalla mientras haya conexión (no solo en Playing): abrir inventario,
@@ -3818,6 +3917,8 @@ fn pump_net_playing(boot: &mut Boot, dt: f32) {
             boot.net.send_block(net::BlockEdit { x, y, z, block });
         }
     }
+    let inv_to_send = net_inventory_from_inventory(&boot.inventory, &boot.player.armor);
+    boot.net.sync_inventory(inv_to_send);
     boot.net_state_ms = boot.net_state_ms.saturating_add((dt.max(0.0) * 1000.0).round() as u32);
     if boot.net_state_ms >= net::STATE_MS {
         boot.net_state_ms = 0;
@@ -3895,7 +3996,11 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
         sky,
         &mut boot.world_gpu,
     );
-    boot.inventory = Inventory::new();
+    boot.inventory = inventory_from_net_inventory(&info.inventory);
+    boot.player.armor = armor_from_net_inventory(&info.inventory);
+    if !info.name.is_empty() {
+        boot.player_name = net::sanitize_name(&info.name);
+    }
     boot.drops = DropManager::new();
     boot.food = FoodState::new();
     boot.furnaces = crate::furnace::FurnaceRegistry::new();
@@ -3926,6 +4031,8 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
     boot.hardcore = false;
     boot.loaded_from_file = false;
     boot.hardcore_death_handled = false;
+    boot.xp_death_handled = false;
+    boot.inventory_death_handled = false;
     boot.pending_hardcore = false;
     boot.pending_creative = false;
     boot.pending_world_name.clear();
@@ -3951,16 +4058,18 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
     boot.world_name = format!("Multijugador {}", boot.net.address());
     boot.mp_server_label = boot.net.address().to_string();
     boot.mp_status = format!(
-        "Conectado a {} ({} jugador(es)) — semilla {}",
+        "Conectado a {} como {} ({} jugador(es)) — semilla {}",
         boot.mp_server_label,
+        net::sanitize_name(&boot.player_name),
         boot.net.player_count(),
         seed
     );
     boot.screen = menu::Screen::Playing;
     boot.menu_sel = 0;
     println!(
-        "[multijugador] conectado a {} como jugador #{} — semilla {}, {} edits, spawn ({},{}) y={}",
+        "[multijugador] conectado a {} como {} (#{}) — semilla {}, {} edits, spawn ({},{}) y={}",
         boot.mp_server_label,
+        net::sanitize_name(&boot.player_name),
         info.player_id,
         seed,
         edits.len(),
@@ -4163,6 +4272,7 @@ pub fn load_save_into_boot(boot: &mut Boot, path: &str) -> Result<String, String
     boot.mobs.xp.clear();
     boot.mobs.xp.dim = dim;
     boot.xp_death_handled = false;
+    boot.inventory_death_handled = false;
     // Hornos (Fase 7): estado completo (ranuras, llama, progreso). Los
     // guardados legacy (v2-v4) no los traían: registro vacío.
     boot.furnaces = data.furnaces.into_iter().collect();
@@ -4304,6 +4414,7 @@ pub fn tick_hardcore_death(boot: &mut Boot) {
         return;
     }
     boot.hardcore_death_handled = true;
+    drop_inventory_on_death(boot);
     if boot.loaded_from_file {
         let p = boot.save_path.clone();
         match save_boot_to(boot, &p) {
@@ -4335,6 +4446,38 @@ fn dismount_if_riding(boot: &mut Boot) {
     }
 }
 
+/// Al morir el jugador pierde TODO su inventario (ranuras, cursor,
+/// armadura equipada y rejilla de crafteo) y lo deja como drops en el
+/// suelo, en la posición y dimensión de la muerte. One-shot por muerte
+/// (`inventory_death_handled`); devuelve cuántas pilas soltó.
+pub fn drop_inventory_on_death(boot: &mut Boot) -> usize {
+    if !boot.player.dead || boot.inventory_death_handled {
+        return 0;
+    }
+    boot.inventory_death_handled = true;
+    let p = boot.player.pos;
+    let dim = boot.dim;
+    let mut count = crate::drops::scatter_death_drops(
+        &mut boot.drops,
+        &mut boot.inventory,
+        &mut boot.craft_grid,
+        &mut boot.player.armor,
+        p,
+        dim,
+    );
+    // La ranura de la mesa de encantamiento también es del jugador: si
+    // muere con ella abierta, su contenido cae al suelo (no reaparece en
+    // el inventario al cerrar la GUI o cambiar de dimensión).
+    if !boot.ench_item.is_empty() {
+        let extra = boot.ench_item;
+        boot.ench_item = Slot::EMPTY;
+        if crate::drops::spawn_death_slot(&mut boot.drops, extra, count, p) {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Fase 13C/14A (wiki The Nether: "If the player dies in the Nether, ...
 /// the player respawns in the overworld."; el End se comporta igual —
 /// simplificación documentada, el wiki 2011 no da regla propia):
@@ -4342,6 +4485,9 @@ fn dismount_if_riding(boot: &mut Boot) {
 /// se vuelve al Overworld ANTES de respawnar (sin portal de por medio
 /// — es un respawn directo).
 pub fn respawn_from_death(boot: &mut Boot) {
+    // Soltar el inventario en la dimensión y posición de la muerte antes de
+    // volver al Overworld (también cubre llamadas directas en tests/IA).
+    drop_inventory_on_death(boot);
     if boot.dim != Dim::Overworld {
         switch_dimension(boot, Dim::Overworld);
     }
@@ -4349,6 +4495,7 @@ pub fn respawn_from_death(boot: &mut Boot) {
     // Fase 15A: la soltura de orbes por muerte es one-shot — se
     // rearma para la próxima muerte.
     boot.xp_death_handled = false;
+    boot.inventory_death_handled = false;
     // Fase 17A: el one-shot de muerte hardcore se rearma por simetría
     // (en hardcore nunca se llega aquí — no hay respawn — pero si el
     // flag quedara a true tras una muerte, una partida futura sin
@@ -5285,7 +5432,14 @@ async fn main() {
                     swing: boot.swing,
                     out: &mut out,
                 };
+                let is_respawn_cmd = cmd.split_whitespace().next() == Some("respawn");
                 ai::dispatch(&mut ctx, &cmd);
+                if is_respawn_cmd && !boot.hardcore && !boot.player.dead {
+                    // El comando IA `respawn` revive directamente; rearmar
+                    // los one-shot de muerte igual que respawn_from_death.
+                    boot.inventory_death_handled = false;
+                    boot.xp_death_handled = false;
+                }
             }
             for line in &out {
                 println!("{}", line);
@@ -6329,6 +6483,9 @@ async fn main() {
             if half > 0 {
                 boot.mobs.xp.spawn_value(boot.player.pos, half);
             }
+        }
+        if boot.player.dead && !boot.inventory_death_handled {
+            drop_inventory_on_death(&mut boot);
         }
 
         // --- Mobs (Fase 10; wiki Mob): 20 ticks de juego por segundo, con
@@ -11762,6 +11919,47 @@ mod tests {
         // (brillo, > 0.5 → se queda); el resto de tiles con transparencia
         // son binarios 0/255 (ver test de la política de alfa en
         // textures.rs). Por eso el umbral 0.5 es correcto.
+    }
+
+    #[test]
+    fn net_inventory_conversion_roundtrip_preserves_slots_and_cursor() {
+        let mut inv = Inventory::new();
+        inv.slots[0] = Slot::of(blocks::DIRT as u16, 17);
+        inv.slots[35] = Slot {
+            item: items::DIAMOND_PICKAXE,
+            count: 1,
+            dur: 234,
+            ench: 0x1234_5678_9ABC,
+        };
+        inv.cursor = Slot::of(items::COAL, 5);
+        let mut armor = [Slot::EMPTY; items::ARMOR_PIECES];
+        armor[1] = Slot {
+            item: items::IRON_CHESTPLATE,
+            count: 1,
+            dur: 123,
+            ench: 0x42,
+        };
+        armor[3] = Slot::of(blocks::DIRT as u16, 3); // basura no-armadura: se ignora
+        let ni = net_inventory_from_inventory(&inv, &armor);
+        assert_eq!(ni.slots[0].item, blocks::DIRT as u16);
+        assert_eq!(ni.slots[35].dur, 234);
+        assert_eq!(ni.slots[35].ench, 0x1234_5678_9ABC);
+        assert_eq!(ni.cursor.item, items::COAL);
+        assert_eq!(ni.armor[1].item, items::IRON_CHESTPLATE);
+        assert_eq!(ni.armor[1].dur, 123);
+        assert!(ni.armor[3].is_empty(), "solo se envía armadura válida");
+        let back = inventory_from_net_inventory(&ni);
+        assert_eq!(back.slots, inv.slots);
+        assert_eq!(back.cursor, inv.cursor);
+        let armor_back = armor_from_net_inventory(&ni);
+        assert_eq!(armor_back[1].item, items::IRON_CHESTPLATE);
+        assert_eq!(armor_back[1].dur, 123);
+        assert_eq!(armor_back[1].ench, 0x42);
+        assert!(armor_back[3].is_empty());
+        let empty = net_inventory_from_inventory(&Inventory::new(), &[Slot::EMPTY; items::ARMOR_PIECES]);
+        assert!(empty.is_empty(), "inventario vacío se serializa vacío");
+        assert!(inventory_from_net_inventory(&empty).is_empty());
+        assert!(armor_from_net_inventory(&empty).iter().all(|s| s.is_empty()));
     }
 
     #[test]

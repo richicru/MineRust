@@ -11262,7 +11262,14 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     start_new_world(b, false);
     let out_state2 = ai_cmd(b, "state");
     b.hardcore_death_handled = true; // simula un one-shot previo
-    b.player.damage(999);
+    b.inventory = Inventory::new();
+    b.inventory.slots[0] = Slot::of(items::DIAMOND_PICKAXE, 1);
+    b.player.armor[1] = Slot::of(items::IRON_CHESTPLATE, 1);
+    b.drops.clear();
+    // Golpe letal pequeño (1 HP): 999 de daño desgastaría y rompería la
+    // armadura en el mismo golpe, y una pieza rota no se suelta.
+    b.player.health = 1;
+    b.player.damage(1);
     respawn_from_death(b);
     check!(
         "17A: survival — STATE \"hardcore\":false, muerte→respawn intacto y one-shot rearmed",
@@ -11273,6 +11280,14 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             && !b.player.dead
             && b.player.health == crate::player::MAX_HEALTH
             && !b.hardcore_death_handled
+    );
+    check!(
+        "17A: al morir suelta inventario y armadura al suelo (con retardo) y queda vacío",
+        b.inventory.is_empty()
+            && b.player.armor.iter().all(|s| s.is_empty())
+            && b.drops.drops.iter().filter(|d| d.pickup_delay > 0.0).count() >= 2
+            && b.drops.drops.iter().any(|d| d.item == items::DIAMOND_PICKAXE)
+            && b.drops.drops.iter().any(|d| d.item == items::IRON_CHESTPLATE)
     );
 
     // (k) Save survival normal: el byte hardcore al final vale 0.
@@ -16365,6 +16380,100 @@ pub async fn run(mut b: &mut Boot) -> i32 {
                 remote_anim_ok
             );
             otro.disconnect();
+            // Inventario por nombre (protocolo/guardado v2): un cliente
+            // sincroniza inventario, cursor y armadura; al reconectar con
+            // el mismo nombre el servidor se los devuelve, y otro nombre
+            // distinto empieza vacío.
+            let mut inv42 = crate::net::NetInventory::empty();
+            inv42.slots[2] = crate::net::NetSlot {
+                item: items::DIAMOND_PICKAXE,
+                count: 1,
+                dur: 77,
+                ench: 0xABC,
+            };
+            inv42.armor[1] = crate::net::NetSlot {
+                item: items::IRON_CHESTPLATE,
+                count: 1,
+                dur: 50,
+                ench: 0,
+            };
+            inv42.cursor = crate::net::NetSlot {
+                item: items::COAL,
+                count: 4,
+                dur: 0,
+                ench: 0,
+            };
+            let mut p1 = crate::net::NetClient::new();
+            let p1_ok = p1
+                .connect(&format!("127.0.0.1:{}", port), "Persistente")
+                .is_ok();
+            let mut p1_join = false;
+            if p1_ok {
+                for _ in 0..400 {
+                    for ev in p1.poll() {
+                        if let crate::net::NetEvent::Joined { info, .. } = ev {
+                            p1_join = info.name == "Persistente" && info.inventory.is_empty();
+                        }
+                    }
+                    if p1_join {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                p1.sync_inventory(inv42.clone());
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                p1.disconnect();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            let mut p2 = crate::net::NetClient::new();
+            let p2_ok = p2
+                .connect(&format!("127.0.0.1:{}", port), "Persistente")
+                .is_ok();
+            let mut p2_inv = None;
+            let mut p2_name = String::new();
+            if p2_ok {
+                for _ in 0..400 {
+                    for ev in p2.poll() {
+                        if let crate::net::NetEvent::Joined { info, .. } = ev {
+                            p2_name = info.name.clone();
+                            p2_inv = Some(info.inventory);
+                        }
+                    }
+                    if p2_inv.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            let mut ajeno = crate::net::NetClient::new();
+            let ajeno_ok = ajeno
+                .connect(&format!("127.0.0.1:{}", port), "Ajeno")
+                .is_ok();
+            let mut ajeno_inv = None;
+            if ajeno_ok {
+                for _ in 0..400 {
+                    for ev in ajeno.poll() {
+                        if let crate::net::NetEvent::Joined { info, .. } = ev {
+                            ajeno_inv = Some(info.inventory);
+                        }
+                    }
+                    if ajeno_inv.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            p2.disconnect();
+            ajeno.disconnect();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            check!(
+                "42: inventario, cursor y armadura persisten por nombre al reconectar (otro nombre empieza vacío)",
+                p1_ok
+                    && p1_join
+                    && p2_name == "Persistente"
+                    && p2_inv == Some(inv42.sanitized())
+                    && ajeno_inv.map(|i| i.is_empty()).unwrap_or(false)
+            );
         } else {
             check!(
                 "42: segundo cliente se conecta y ambos se ven (snapshots 20 Hz)",

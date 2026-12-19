@@ -540,8 +540,8 @@ pub fn menu_hint(screen: Screen) -> &'static str {
         Screen::GameOver => "Haz clic en «Borrar el mundo» para eliminar la partida y volver al menú",
         Screen::ConfirmOverwrite => "W/S o ratón: seleccionar · Enter o clic: activar · Esc: cancelar",
         Screen::Worlds => "W/S o ratón: seleccionar · Enter o clic: cargar · Esc: volver",
-        Screen::WorldName => "Escribe el nombre · Ctrl+A: borrar · Enter: confirmar · Esc: cancelar",
-        Screen::Multiplayer => "Dirección IP:puerto · Ctrl+A: borrar · Enter: conectar · Esc: volver",
+        Screen::WorldName => "Escribe el nombre · Ctrl+V/Cmd+V: pegar · Ctrl+A: borrar · Enter: confirmar · Esc: cancelar",
+        Screen::Multiplayer => "Tab: cambiar campo · Ctrl+V/Cmd+V o Shift+Insert: pegar · Ctrl+A: borrar · Enter: conectar · Esc: volver",
         _ => "W/S o ratón: seleccionar · Enter o clic: activar · Esc: volver",
     }
 }
@@ -733,14 +733,26 @@ pub fn handle_world_name_input(boot: &mut crate::Boot) -> MenuAction {
     let sw = screen_width();
     let sh = screen_height();
     let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
-    if ctrl && is_key_pressed(KeyCode::A) {
+    let cmd = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
+    let modifier = ctrl || cmd;
+    if modifier && is_key_pressed(KeyCode::A) {
         boot.name_input.clear();
     }
     if is_key_pressed(KeyCode::Backspace) {
         boot.name_input.pop();
     }
-    if ctrl {
-        // Con Ctrl pulsado no se escriben letras (p. ej. Ctrl+A borra).
+    // Pegar con Ctrl+V / Cmd+V / Shift+Insert (multiplataforma vía miniquad).
+    if let Some(pasted) = clipboard_paste_text() {
+        let room = save::MAX_WORLD_NAME_CHARS.saturating_sub(boot.name_input.chars().count());
+        let cleaned: String = pasted
+            .chars()
+            .filter(|&c| c != '\n' && c != '\r' && !c.is_control() && c != '"' && c != '\\')
+            .take(room)
+            .collect();
+        boot.name_input.push_str(&cleaned);
+    }
+    if modifier {
+        // Con Ctrl/Cmd pulsado no se escriben letras (p. ej. Ctrl+A borra).
         while get_char_pressed().is_some() {}
     } else {
         while let Some(c) = get_char_pressed() {
@@ -780,6 +792,70 @@ pub fn handle_world_name_input(boot: &mut crate::Boot) -> MenuAction {
     action
 }
 
+/// ¿La combinación de teclas actual corresponde a un atajo de pegado
+/// habitual? Cubre Windows/Linux (Ctrl+V), macOS (Cmd+V) y X11/terminales
+/// (Shift+Insert). Función pura testeable.
+pub fn paste_shortcut_pressed(
+    ctrl: bool,
+    cmd: bool,
+    shift: bool,
+    v_pressed: bool,
+    insert_pressed: bool,
+) -> bool {
+    (v_pressed && (ctrl || cmd)) || (insert_pressed && shift && !ctrl && !cmd)
+}
+
+/// Lee el portapapeles del sistema si se pulsó un atajo de pegado
+/// (miniquad lo soporta en X11, Wayland, Windows, macOS y Android).
+fn clipboard_paste_text() -> Option<String> {
+    let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
+    let cmd = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
+    let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+    if !paste_shortcut_pressed(
+        ctrl,
+        cmd,
+        shift,
+        is_key_pressed(KeyCode::V),
+        is_key_pressed(KeyCode::Insert),
+    ) {
+        return None;
+    }
+    macroquad::miniquad::window::clipboard_get()
+}
+
+/// Filtra texto pegado/escrito para el campo de dirección IP:puerto
+/// (admite letras/números de host, `.`, `:`, `-`, `_`, `[`, `]` y `%` de
+/// IPv6; descarta espacios, saltos de línea y caracteres de control).
+pub fn sanitize_address_field(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .filter(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '[' | ']' | '%')
+        })
+        .take(max_chars)
+        .collect()
+}
+
+/// Filtra texto para el nombre de jugador (letras ASCII, números, `_` y
+/// `-`; máximo `max_chars`). No sustituye vacío por «Jugador»: el campo
+/// puede quedar vacío mientras se edita; se sanea al conectar.
+pub fn sanitize_player_name_field(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(max_chars)
+        .collect()
+}
+
+/// Rectángulos de los campos de la pantalla Multijugador: [dirección, nombre].
+pub fn multiplayer_field_rects(sw: f32, _sh: f32) -> [Rect; 2] {
+    let bw = (sw - 140.0).min(620.0).max(360.0);
+    let bx = (sw - bw) / 2.0;
+    [
+        Rect { x: bx, y: 114.0, w: bw, h: 44.0 },
+        Rect { x: bx, y: 188.0, w: bw, h: 44.0 },
+    ]
+}
+
 /// Rectángulos de los botones de la pantalla Multijugador:
 /// [Conectar, Crear servidor y jugar, Cancelar].
 pub fn multiplayer_button_rects(sw: f32, sh: f32) -> [Rect; 3] {
@@ -787,7 +863,7 @@ pub fn multiplayer_button_rects(sw: f32, sh: f32) -> [Rect; 3] {
     let gap = 14.0f32;
     let total: f32 = widths.iter().sum::<f32>() + gap * 2.0;
     let x0 = (sw - total) / 2.0;
-    let y = (sh * 0.55).clamp(300.0, (sh - 170.0).max(300.0));
+    let y = (sh * 0.62).clamp(320.0, (sh - 120.0).max(320.0));
     let r0 = Rect { x: x0, y, w: widths[0], h: 42.0 };
     let r1 = Rect { x: x0 + widths[0] + gap, y, w: widths[1], h: 42.0 };
     let r2 = Rect {
@@ -799,23 +875,71 @@ pub fn multiplayer_button_rects(sw: f32, sh: f32) -> [Rect; 3] {
     [r0, r1, r2]
 }
 
-/// Entrada de la pantalla [`Screen::Multiplayer`]: edición del campo de
-/// dirección, Enter/clic en Conectar, botón de servidor local y Esc/volver.
+/// Entrada de la pantalla [`Screen::Multiplayer`]: edición de los campos
+/// de dirección y nombre (Tab o clic cambia el foco; Ctrl/Cmd+V y
+/// Shift+Insert pegan desde el portapapeles del sistema), Enter/clic en
+/// Conectar, botón de servidor local y Esc/volver.
 pub fn handle_multiplayer_input(boot: &mut crate::Boot) -> MenuAction {
     let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
-    if ctrl && is_key_pressed(KeyCode::A) {
-        boot.mp_address.clear();
+    let cmd = is_key_down(KeyCode::LeftSuper) || is_key_down(KeyCode::RightSuper);
+    let modifier = ctrl || cmd;
+    let name_focus = boot.mp_name_focused;
+    if modifier && is_key_pressed(KeyCode::A) {
+        if name_focus {
+            boot.player_name.clear();
+        } else {
+            boot.mp_address.clear();
+        }
     }
     if is_key_pressed(KeyCode::Backspace) {
-        boot.mp_address.pop();
+        if name_focus {
+            boot.player_name.pop();
+        } else {
+            boot.mp_address.pop();
+        }
     }
-    if ctrl {
+    if is_key_pressed(KeyCode::Tab)
+        || is_key_pressed(KeyCode::Down)
+        || is_key_pressed(KeyCode::Up)
+    {
+        boot.mp_name_focused = !boot.mp_name_focused;
+    }
+    // Pegar: en estos campos simples el pegado reemplaza el contenido
+    // completo (cómodo para pegar una IP aunque el campo tuviera el valor
+    // por defecto). En Windows/Linux Ctrl+V, en macOS Cmd+V, y
+    // Shift+Insert en entornos X11/terminal.
+    if let Some(pasted) = clipboard_paste_text() {
+        if boot.mp_name_focused {
+            let cleaned = sanitize_player_name_field(&pasted, crate::net::MAX_NAME_LEN);
+            if !cleaned.is_empty() {
+                boot.player_name = cleaned;
+            }
+        } else {
+            let cleaned = sanitize_address_field(&pasted, 64);
+            if !cleaned.is_empty() {
+                boot.mp_address = cleaned;
+            }
+        }
+    }
+    if modifier {
+        // Con Ctrl/Cmd pulsado no se escriben letras (p. ej. Ctrl+A borra).
         while get_char_pressed().is_some() {}
     } else {
         while let Some(c) = get_char_pressed() {
-            if !c.is_control() && c != '"' && c != '\\' && c != ' ' {
-                if boot.mp_address.chars().count() < 64 {
-                    boot.mp_address.push(c);
+            if c.is_control() {
+                continue;
+            }
+            let mut tmp = String::new();
+            tmp.push(c);
+            if boot.mp_name_focused {
+                let cleaned = sanitize_player_name_field(&tmp, 1);
+                if !cleaned.is_empty() && boot.player_name.chars().count() < crate::net::MAX_NAME_LEN {
+                    boot.player_name.push_str(&cleaned);
+                }
+            } else {
+                let cleaned = sanitize_address_field(&tmp, 1);
+                if !cleaned.is_empty() && boot.mp_address.chars().count() < 64 {
+                    boot.mp_address.push_str(&cleaned);
                 }
             }
         }
@@ -827,14 +951,20 @@ pub fn handle_multiplayer_input(boot: &mut crate::Boot) -> MenuAction {
     if is_key_pressed(KeyCode::Escape) {
         action = MenuAction::BackFromMultiplayer;
     }
-    let rects = multiplayer_button_rects(screen_width(), screen_height());
-    let actions = [
-        MenuAction::ConnectServer,
-        MenuAction::HostLocalServer,
-        MenuAction::BackFromMultiplayer,
-    ];
     let (mx, my) = mouse_position();
     if is_mouse_button_pressed(MouseButton::Left) {
+        let fields = multiplayer_field_rects(screen_width(), screen_height());
+        for (i, r) in fields.iter().enumerate() {
+            if mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h {
+                boot.mp_name_focused = i == 1;
+            }
+        }
+        let rects = multiplayer_button_rects(screen_width(), screen_height());
+        let actions = [
+            MenuAction::ConnectServer,
+            MenuAction::HostLocalServer,
+            MenuAction::BackFromMultiplayer,
+        ];
         for i in 0..3 {
             let r = rects[i];
             if mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h {
@@ -855,54 +985,137 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
     let sh = screen_height();
     draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.04, 0.05, 0.08, 1.0));
     let title = "Multijugador";
-    let tw = measure_text(title, None, 46, 1.0).width;
-    draw_text(title, (sw - tw) / 2.0, 72.0, 46.0, WHITE);
+    let tw = measure_text(title, None, 42, 1.0).width;
+    draw_text(title, (sw - tw) / 2.0, 54.0, 42.0, WHITE);
     let sub = "Conéctate a un servidor existente o crea uno local en este equipo";
-    let swd = measure_text(sub, None, 18, 1.0).width;
-    draw_text(sub, (sw - swd) / 2.0, 106.0, 18.0, Color::new(0.8, 0.82, 0.86, 1.0));
+    let swd = measure_text(sub, None, 16, 1.0).width;
+    draw_text(sub, (sw - swd) / 2.0, 80.0, 16.0, Color::new(0.8, 0.82, 0.86, 1.0));
 
-    let bw = (sw - 140.0).min(620.0).max(360.0);
-    let bx = (sw - bw) / 2.0;
-    let by = 160.0f32;
-    let bh = 54.0f32;
-    draw_rectangle(bx, by, bw, bh, Color::new(0.09, 0.10, 0.13, 1.0));
-    draw_rectangle_lines(bx, by, bw, bh, 2.0, Color::new(0.75, 0.82, 0.95, 1.0));
-    let (shown, col) = if boot.mp_address.is_empty() {
-        ("127.0.0.1:25565".to_string(), Color::new(0.5, 0.53, 0.58, 1.0))
-    } else {
-        (format!("{}|", boot.mp_address), WHITE)
-    };
-    draw_text(&shown, bx + 16.0, by + 36.0, 24.0, col);
-    let label = format!("Campo de dirección (IP:puerto)  ·  Jugador: {}", crate::net::default_player_name());
-    let lw = measure_text(&label, None, 15, 1.0).width;
+    let [addr_r, name_r] = multiplayer_field_rects(sw, sh);
+    let bx = addr_r.x;
+    let bw = addr_r.w;
+    let label_col = Color::new(0.78, 0.84, 0.92, 1.0);
+    let hint_col = Color::new(0.56, 0.72, 0.82, 1.0);
+
+    // Etiqueta del campo de dirección + ayuda de pegado.
     draw_text(
-        &label,
-        (sw - lw) / 2.0,
-        by + bh + 24.0,
+        "Dirección del servidor (IP:puerto)",
+        bx,
+        addr_r.y - 7.0,
         15.0,
+        label_col,
+    );
+    let paste_hint = "Pega con Ctrl+V / Cmd+V o Shift+Insert";
+    let phw = measure_text(paste_hint, None, 13, 1.0).width;
+    draw_text(
+        paste_hint,
+        bx + bw - phw,
+        addr_r.y - 7.0,
+        13.0,
+        Color::new(0.50, 0.62, 0.72, 1.0),
+    );
+    let draw_field = |r: Rect,
+                      focused: bool,
+                      text: &str,
+                      placeholder: &str,
+                      font_size: u16| {
+        let bg = if focused {
+            Color::new(0.11, 0.13, 0.18, 1.0)
+        } else {
+            Color::new(0.08, 0.09, 0.12, 1.0)
+        };
+        draw_rectangle(r.x, r.y, r.w, r.h, bg);
+        let border = if focused {
+            Color::new(0.45, 0.85, 1.0, 1.0)
+        } else {
+            Color::new(0.42, 0.48, 0.57, 1.0)
+        };
+        draw_rectangle_lines(r.x, r.y, r.w, r.h, if focused { 2.0 } else { 1.5 }, border);
+        let (shown, col) = if text.is_empty() {
+            if focused {
+                ("|".to_string(), WHITE)
+            } else {
+                (placeholder.to_string(), Color::new(0.45, 0.49, 0.55, 1.0))
+            }
+        } else if focused {
+            (format!("{}|", text), WHITE)
+        } else {
+            (text.to_string(), Color::new(0.92, 0.94, 0.97, 1.0))
+        };
+        draw_text(
+            &shown,
+            r.x + 14.0,
+            r.y + r.h / 2.0 + font_size as f32 * 0.36,
+            font_size as f32,
+            col,
+        );
+    };
+    draw_field(
+        addr_r,
+        !boot.mp_name_focused,
+        &boot.mp_address,
+        "127.0.0.1:25565",
+        23,
+    );
+    draw_text(
+        "Tu nombre de jugador (el inventario se guarda por nombre)",
+        name_r.x,
+        name_r.y - 7.0,
+        15.0,
+        label_col,
+    );
+    let count_txt = format!(
+        "{}/{}",
+        boot.player_name.chars().count(),
+        crate::net::MAX_NAME_LEN
+    );
+    let ctw = measure_text(&count_txt, None, 13, 1.0).width;
+    draw_text(
+        &count_txt,
+        name_r.x + name_r.w - ctw,
+        name_r.y - 7.0,
+        13.0,
+        hint_col,
+    );
+    draw_field(
+        name_r,
+        boot.mp_name_focused,
+        &boot.player_name,
+        "Jugador",
+        23,
+    );
+
+    let info = "Al reconectar con el mismo nombre recuperas tu inventario; si mueres, tus objetos caen al suelo.";
+    let iw = measure_text(info, None, 14, 1.0).width;
+    draw_text(
+        info,
+        (sw - iw) / 2.0,
+        name_r.y + name_r.h + 22.0,
+        14.0,
         Color::new(0.68, 0.74, 0.82, 1.0),
     );
     let dedicated = "Servidor dedicado: ./jugar.sh --server   ·   ./minerust-servidor --port 25565";
-    let dw = measure_text(dedicated, None, 14, 1.0).width;
+    let dw = measure_text(dedicated, None, 13, 1.0).width;
     draw_text(
         dedicated,
         (sw - dw) / 2.0,
-        by + bh + 46.0,
-        14.0,
-        Color::new(0.58, 0.62, 0.70, 1.0),
+        name_r.y + name_r.h + 42.0,
+        13.0,
+        Color::new(0.56, 0.60, 0.68, 1.0),
     );
     if !boot.mp_status.is_empty() {
         let lines = wrap_text(&boot.mp_status, (sw - 100.0).min(900.0), 17);
-        let mut y = by + bh + 74.0;
+        let err = boot.mp_status.starts_with("Error")
+            || boot.mp_status.starts_with("No se pudo");
+        let col = if err {
+            Color::new(0.98, 0.58, 0.50, 1.0)
+        } else {
+            Color::new(0.55, 0.90, 0.62, 1.0)
+        };
+        let mut y = name_r.y + name_r.h + 70.0;
         for line in lines {
             let lw = measure_text(&line, None, 17, 1.0).width;
-            draw_text(
-                &line,
-                (sw - lw) / 2.0,
-                y,
-                17.0,
-                Color::new(0.55, 0.90, 0.62, 1.0),
-            );
+            draw_text(&line, (sw - lw) / 2.0, y, 17.0, col);
             y += 21.0;
         }
     }
@@ -1617,6 +1830,10 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
         MenuAction::OpenMultiplayer => {
             boot.screen = Screen::Multiplayer;
             boot.menu_sel = 0;
+            boot.mp_name_focused = false;
+            if boot.player_name.trim().is_empty() {
+                boot.player_name = crate::net::default_player_name();
+            }
             boot.mp_status.clear();
             boot.menu_error = None;
         }
@@ -1627,10 +1844,15 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
             boot.mp_status.clear();
         }
         MenuAction::ConnectServer => {
-            let name = crate::net::default_player_name();
+            let name = crate::net::sanitize_name(&boot.player_name);
+            boot.player_name = name.clone();
             match boot.net.connect(&boot.mp_address, &name) {
                 Ok(()) => {
-                    boot.mp_status = format!("Conectando a {}…", boot.net.address());
+                    boot.mp_status = format!(
+                        "Conectando a {} como {}…",
+                        boot.net.address(),
+                        name
+                    );
                 }
                 Err(e) => {
                     boot.mp_status = format!("Error: {}", e);
@@ -1638,7 +1860,8 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
             }
         }
         MenuAction::HostLocalServer => {
-            let name = crate::net::default_player_name();
+            let name = crate::net::sanitize_name(&boot.player_name);
+            boot.player_name = name.clone();
             let port = boot
                 .mp_address
                 .trim()
@@ -2132,6 +2355,40 @@ mod tests {
     /// Varios mundos con nombre: textos de la pantalla de nombre, ayudas
     /// y que la lista de mundos no use botones genéricos (se navega con
     /// W/S/Enter/Esc y ratón sobre las filas).
+    #[test]
+    fn multiplayer_paste_shortcuts_and_field_sanitizers() {
+        // Atajos multiplataforma: Ctrl+V (Windows/Linux), Cmd+V (macOS),
+        // Shift+Insert (X11/terminales).
+        assert!(paste_shortcut_pressed(true, false, false, true, false));
+        assert!(paste_shortcut_pressed(false, true, false, true, false));
+        assert!(paste_shortcut_pressed(false, false, true, false, true));
+        assert!(!paste_shortcut_pressed(false, true, false, false, true));
+        assert!(!paste_shortcut_pressed(false, false, true, true, false));
+        // Direcciones: IP, dominio, IPv6 y espacios/saltos de línea.
+        assert_eq!(
+            sanitize_address_field("  192.168.1.42:25565\n", 64),
+            "192.168.1.42:25565"
+        );
+        assert_eq!(
+            sanitize_address_field("mi-servidor.example:1234", 64),
+            "mi-servidor.example:1234"
+        );
+        assert_eq!(
+            sanitize_address_field("[2001:db8::1]:25565", 64),
+            "[2001:db8::1]:25565"
+        );
+        assert_eq!(sanitize_address_field("1.2.3.4 5", 4), "1.2.");
+        // Nombres: letras/números/_/- filtrando símbolos y espacios.
+        assert_eq!(sanitize_player_name_field("  Ana_01!! ", 16), "Ana_01");
+        assert_eq!(sanitize_player_name_field("abcdefghijklmnopqrst", 16), "abcdefghijklmnop");
+        assert_eq!(sanitize_player_name_field("!!!", 16), "");
+        let fields = multiplayer_field_rects(1280.0, 720.0);
+        assert_eq!(fields.len(), 2);
+        assert!(fields[1].y > fields[0].y);
+        assert!(menu_hint(Screen::Multiplayer).contains("Ctrl+V"));
+        assert!(menu_hint(Screen::Multiplayer).contains("Tab"));
+    }
+
     #[test]
     fn world_name_and_worlds_screen_contract() {
         assert_eq!(NamePurpose::NewSurvival.title(), "Nuevo mundo");

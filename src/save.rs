@@ -1515,6 +1515,7 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
                 ench,
                 age,
                 dim,
+                pickup_delay: 0.0,
             });
         }
         (

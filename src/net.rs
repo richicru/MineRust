@@ -26,7 +26,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 25565;
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_PLAYERS: usize = 16;
 pub const MAX_NAME_LEN: usize = 16;
 pub const MAX_MOTD_LEN: usize = 64;
@@ -62,6 +62,7 @@ const C_STATE: u8 = 2;
 const C_BLOCK: u8 = 3;
 const C_CHAT: u8 = 4;
 const C_DISCONNECT: u8 = 5;
+const C_INVENTORY: u8 = 6;
 const S_WELCOME: u8 = 10;
 const S_JOIN: u8 = 11;
 const S_LEAVE: u8 = 12;
@@ -73,7 +74,8 @@ const S_CHAT: u8 = 17;
 const S_ERROR: u8 = 18;
 
 const SAVE_MAGIC: &[u8; 4] = b"MRSV";
-const SAVE_VERSION: u8 = 1;
+const SAVE_VERSION: u8 = 2;
+const LEGACY_SAVE_VERSION: u8 = 1;
 
 /// Cambio de bloque replicado por el servidor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +84,79 @@ pub struct BlockEdit {
     pub y: i32,
     pub z: i32,
     pub block: u8,
+}
+
+/// Número de ranuras del inventario (9 de hotbar + 27 principales).
+pub const INVENTORY_SLOTS: usize = 36;
+/// Piezas de armadura equipada (yelmo, pechera, pantalones, botas).
+pub const ARMOR_SLOTS: usize = 4;
+
+/// Ranura de inventario en el protocolo/guardado del servidor (independiente
+/// de los tipos del cliente para que la librería `net` siga sin OpenGL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetSlot {
+    pub item: u16,
+    pub count: u8,
+    pub dur: u16,
+    pub ench: u64,
+}
+
+impl Default for NetSlot {
+    fn default() -> Self {
+        NetSlot::EMPTY
+    }
+}
+
+impl NetSlot {
+    pub const EMPTY: NetSlot = NetSlot { item: 0, count: 0, dur: 0, ench: 0 };
+    pub fn is_empty(&self) -> bool {
+        self.item == 0 || self.count == 0
+    }
+}
+
+/// Inventario multijugador: 36 ranuras, pila del cursor y armadura equipada.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetInventory {
+    pub slots: [NetSlot; INVENTORY_SLOTS],
+    pub cursor: NetSlot,
+    pub armor: [NetSlot; ARMOR_SLOTS],
+}
+
+impl Default for NetInventory {
+    fn default() -> Self {
+        NetInventory::empty()
+    }
+}
+
+impl NetInventory {
+    pub fn empty() -> Self {
+        NetInventory {
+            slots: [NetSlot::EMPTY; INVENTORY_SLOTS],
+            cursor: NetSlot::EMPTY,
+            armor: [NetSlot::EMPTY; ARMOR_SLOTS],
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.cursor.is_empty()
+            && self.slots.iter().all(|s| s.is_empty())
+            && self.armor.iter().all(|s| s.is_empty())
+    }
+    /// Normaliza ranuras vacías/inconsistentes (item 0 o count 0 → EMPTY).
+    pub fn sanitized(&self) -> Self {
+        let clean = |s: NetSlot| if s.is_empty() { NetSlot::EMPTY } else { s };
+        let mut out = NetInventory {
+            slots: [NetSlot::EMPTY; INVENTORY_SLOTS],
+            cursor: clean(self.cursor),
+            armor: [NetSlot::EMPTY; ARMOR_SLOTS],
+        };
+        for (i, s) in self.slots.iter().enumerate() {
+            out.slots[i] = clean(*s);
+        }
+        for (i, s) in self.armor.iter().enumerate() {
+            out.armor[i] = clean(*s);
+        }
+        out
+    }
 }
 
 /// Estado de un jugador enviado a 20 Hz.
@@ -224,6 +299,11 @@ pub struct WelcomeInfo {
     pub world_time: u32,
     pub max_players: u8,
     pub motd: String,
+    /// Nombre asignado por el servidor (puede llevar sufijo si ya estaba
+    /// en uso al conectar).
+    pub name: String,
+    /// Inventario persistido del jugador para ese nombre.
+    pub inventory: NetInventory,
 }
 
 #[derive(Debug)]
@@ -327,6 +407,11 @@ impl<'a> Cursor<'a> {
     fn i32(&mut self) -> Option<i32> {
         Some(self.u32()? as i32)
     }
+    fn u64(&mut self) -> Option<u64> {
+        let v = u64::from_le_bytes(self.b.get(self.o..self.o + 8)?.try_into().ok()?);
+        self.o += 8;
+        Some(v)
+    }
     fn f32(&mut self) -> Option<f32> {
         Some(f32::from_bits(self.u32()?))
     }
@@ -392,6 +477,45 @@ fn frame_block(e: &BlockEdit) -> Vec<u8> {
     frame(S_BLOCK, &p)
 }
 
+fn push_net_slot(buf: &mut Vec<u8>, s: NetSlot) {
+    buf.extend_from_slice(&s.item.to_le_bytes());
+    buf.push(s.count);
+    buf.extend_from_slice(&s.dur.to_le_bytes());
+    buf.extend_from_slice(&s.ench.to_le_bytes());
+}
+
+fn read_net_slot(cur: &mut Cursor) -> Option<NetSlot> {
+    let item = cur.u16()?;
+    let count = cur.u8()?;
+    let dur = cur.u16()?;
+    let ench = cur.u64()?;
+    let s = NetSlot { item, count, dur, ench };
+    Some(if s.is_empty() { NetSlot::EMPTY } else { s })
+}
+
+fn push_net_inventory(buf: &mut Vec<u8>, inv: &NetInventory) {
+    let inv = inv.sanitized();
+    for s in inv.slots.iter().copied() {
+        push_net_slot(buf, s);
+    }
+    push_net_slot(buf, inv.cursor);
+    for s in inv.armor.iter().copied() {
+        push_net_slot(buf, s);
+    }
+}
+
+fn read_net_inventory(cur: &mut Cursor) -> Option<NetInventory> {
+    let mut inv = NetInventory::empty();
+    for slot in inv.slots.iter_mut() {
+        *slot = read_net_slot(cur)?;
+    }
+    inv.cursor = read_net_slot(cur)?;
+    for slot in inv.armor.iter_mut() {
+        *slot = read_net_slot(cur)?;
+    }
+    Some(inv.sanitized())
+}
+
 // ---------------------------------------------------------------------------
 // Guardado compacto del servidor
 // ---------------------------------------------------------------------------
@@ -400,6 +524,7 @@ struct ServerSave {
     seed: u32,
     world_time: u32,
     edits: HashMap<(i32, i32, i32), u8>,
+    inventories: HashMap<String, NetInventory>,
 }
 
 fn load_server_save(path: &std::path::Path) -> Result<Option<ServerSave>, String> {
@@ -412,7 +537,7 @@ fn load_server_save(path: &std::path::Path) -> Result<Option<ServerSave>, String
         return Err(format!("guardado de servidor inválido: '{}'", path.display()));
     }
     let ver = data[4];
-    if ver != SAVE_VERSION {
+    if ver != SAVE_VERSION && ver != LEGACY_SAVE_VERSION {
         return Err(format!("versión de guardado de servidor no soportada: {}", ver));
     }
     let seed = u32::from_le_bytes(data[5..9].try_into().unwrap());
@@ -421,7 +546,10 @@ fn load_server_save(path: &std::path::Path) -> Result<Option<ServerSave>, String
     let need = 17usize
         .checked_add(n.checked_mul(10).ok_or("guardado de servidor demasiado grande")?)
         .ok_or("guardado de servidor demasiado grande")?;
-    if data.len() != need {
+    if ver == LEGACY_SAVE_VERSION && data.len() != need {
+        return Err("guardado de servidor truncado o con tamaño inconsistente".to_string());
+    }
+    if data.len() < need {
         return Err("guardado de servidor truncado o con tamaño inconsistente".to_string());
     }
     let mut edits = HashMap::with_capacity(n);
@@ -436,7 +564,37 @@ fn load_server_save(path: &std::path::Path) -> Result<Option<ServerSave>, String
             edits.insert((x, y, z), block);
         }
     }
-    Ok(Some(ServerSave { seed, world_time: world_time % 24000, edits }))
+    let mut inventories = HashMap::new();
+    if ver >= 2 {
+        let mut cur = Cursor::new(&data[off..]);
+        let Some(n_inv) = cur.u32() else {
+            return Err("guardado de servidor truncado (inventarios)".to_string());
+        };
+        if n_inv as usize > 4096 {
+            return Err("guardado de servidor con demasiados inventarios".to_string());
+        }
+        for _ in 0..n_inv {
+            let Some(raw_name) = cur.string() else {
+                return Err("guardado de servidor corrupto (nombre de jugador)".to_string());
+            };
+            let Some(inv) = read_net_inventory(&mut cur) else {
+                return Err("guardado de servidor corrupto (inventario)".to_string());
+            };
+            let name = sanitize_name(&raw_name);
+            if !inv.is_empty() {
+                inventories.insert(name, inv);
+            }
+        }
+        if !cur.done() {
+            return Err("guardado de servidor con bytes sobrantes".to_string());
+        }
+    }
+    Ok(Some(ServerSave {
+        seed,
+        world_time: world_time % 24000,
+        edits,
+        inventories,
+    }))
 }
 
 fn save_server_world(
@@ -444,6 +602,7 @@ fn save_server_world(
     seed: u32,
     world_time: u32,
     edits: &HashMap<(i32, i32, i32), u8>,
+    inventories: &HashMap<String, NetInventory>,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -452,7 +611,13 @@ fn save_server_world(
     }
     let mut keys: Vec<&(i32, i32, i32)> = edits.keys().collect();
     keys.sort_unstable();
-    let mut buf = Vec::with_capacity(17 + keys.len() * 10);
+    let mut inv_names: Vec<&String> = inventories
+        .iter()
+        .filter(|(_, inv)| !inv.is_empty())
+        .map(|(k, _)| k)
+        .collect();
+    inv_names.sort();
+    let mut buf = Vec::with_capacity(21 + keys.len() * 10 + inv_names.len() * 560);
     buf.extend_from_slice(SAVE_MAGIC);
     buf.push(SAVE_VERSION);
     buf.extend_from_slice(&seed.to_le_bytes());
@@ -463,6 +628,12 @@ fn save_server_world(
         buf.push(y.clamp(0, 255) as u8);
         buf.extend_from_slice(&z.to_le_bytes());
         buf.push(edits[&(x, y, z)]);
+    }
+    // Inventarios por nombre (v2).
+    buf.extend_from_slice(&(inv_names.len() as u32).to_le_bytes());
+    for name in &inv_names {
+        push_str(&mut buf, name);
+        push_net_inventory(&mut buf, &inventories[*name]);
     }
     let tmp = path.with_extension("mcworld.tmp");
     {
@@ -510,6 +681,8 @@ struct ServerState {
     seed: u32,
     world_time: u32,
     edits: HashMap<(i32, i32, i32), u8>,
+    /// Inventarios persistidos por nombre de jugador (v2).
+    inventories: HashMap<String, NetInventory>,
     clients: Vec<ClientConn>,
     next_id: u32,
     max_players: usize,
@@ -531,11 +704,13 @@ impl ServerState {
         let mut seed = seed_opt.unwrap_or(1337);
         let mut world_time = 0u32;
         let mut edits = HashMap::new();
+        let mut inventories = HashMap::new();
         if let Some(path) = &save_path {
             if let Some(save) = load_server_save(path)? {
                 seed = save.seed;
                 world_time = save.world_time;
                 edits = save.edits;
+                inventories = save.inventories;
                 if let Some(s) = seed_opt {
                     // Si se pasa --seed explícito con un mundo ya guardado,
                     // se respeta la semilla guardada para no corromper edits.
@@ -548,6 +723,7 @@ impl ServerState {
             seed,
             world_time,
             edits,
+            inventories,
             clients: Vec::new(),
             next_id: 1,
             max_players: max_players.clamp(1, MAX_PLAYERS),
@@ -721,12 +897,20 @@ impl ServerState {
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
             let color = player_color(id);
+            let inventory = self
+                .inventories
+                .get(&name)
+                .cloned()
+                .unwrap_or_default()
+                .sanitized();
             let welcome_info = WelcomeInfo {
                 player_id: id,
                 seed: self.seed,
                 world_time: self.world_time,
                 max_players: self.max_players as u8,
                 motd: self.motd.clone(),
+                name: name.clone(),
+                inventory: inventory.clone(),
             };
             // Bienvenida.
             let mut wp = Vec::new();
@@ -736,6 +920,7 @@ impl ServerState {
             wp.extend_from_slice(&welcome_info.world_time.to_le_bytes());
             wp.push(welcome_info.max_players);
             push_str(&mut wp, &welcome_info.motd);
+            push_net_inventory(&mut wp, &welcome_info.inventory);
             let welcome_frame = frame(S_WELCOME, &wp);
             // Lista de jugadores existentes (incluido el nuevo, para que el
             // cliente tenga nombres/colores de todos).
@@ -839,6 +1024,22 @@ impl ServerState {
                     push_str(&mut cp, &txt);
                     let f = frame(S_CHAT, &cp);
                     self.queue_to_all(&f);
+                }
+            }
+            C_INVENTORY => {
+                if let Some(inv) = read_net_inventory(&mut cur) {
+                    if cur.done() {
+                        let name = self.clients[ci].name.clone();
+                        let inv = inv.sanitized();
+                        if inv.is_empty() {
+                            if self.inventories.remove(&name).is_some() {
+                                self.dirty_save = true;
+                            }
+                        } else if self.inventories.get(&name) != Some(&inv) {
+                            self.inventories.insert(name, inv);
+                            self.dirty_save = true;
+                        }
+                    }
                 }
             }
             C_DISCONNECT => {
@@ -953,7 +1154,13 @@ impl ServerState {
                 // si nunca hubo edits no hace falta tocar el archivo.
             }
             if self.dirty_save {
-                match save_server_world(path, self.seed, self.world_time, &self.edits) {
+                match save_server_world(
+                    path,
+                    self.seed,
+                    self.world_time,
+                    &self.edits,
+                    &self.inventories,
+                ) {
                     Ok(()) => {
                         self.dirty_save = false;
                         self.last_save = Instant::now();
@@ -1063,6 +1270,7 @@ impl Drop for LocalServer {
 enum ClientCmd {
     State(PlayerNetState),
     Block(BlockEdit),
+    Inventory(NetInventory),
     Chat(String),
     Disconnect,
 }
@@ -1133,6 +1341,7 @@ fn client_thread(
 
     let mut read_buf: Vec<u8> = Vec::new();
     let mut info: Option<WelcomeInfo> = None;
+    let mut local_name: Option<String> = None;
     let mut edits: Vec<BlockEdit> = Vec::new();
     let mut remotes: BTreeMap<u32, RemotePlayer> = BTreeMap::new();
 
@@ -1196,18 +1405,24 @@ fn client_thread(
                 let Some(world_time) = cur.u32() else { fail("bienvenida inválida".into()); return };
                 let Some(max_players) = cur.u8() else { fail("bienvenida inválida".into()); return };
                 let Some(motd) = cur.string() else { fail("bienvenida inválida".into()); return };
+                let inventory = read_net_inventory(&mut cur).unwrap_or_default();
                 info = Some(WelcomeInfo {
                     player_id,
                     seed,
                     world_time,
                     max_players,
                     motd,
+                    name: String::new(),
+                    inventory,
                 });
             }
             S_JOIN => {
                 if let (Some(id), Some(r), Some(g), Some(b), Some(nm)) =
                     (cur.u32(), cur.u8(), cur.u8(), cur.u8(), cur.string())
                 {
+                    if info.as_ref().map(|i| i.player_id) == Some(id) {
+                        local_name = Some(nm.clone());
+                    }
                     remotes.insert(
                         id,
                         RemotePlayer::new(
@@ -1237,10 +1452,13 @@ fn client_thread(
             _ => {}
         }
     }
-    let Some(info) = info else {
+    let Some(mut info) = info else {
         fail("el servidor no envió bienvenida".to_string());
         return;
     };
+    if let Some(nm) = local_name {
+        info.name = nm;
+    }
     let _ = tx_ev.send(RawEvent::Joined {
         info: info.clone(),
         edits,
@@ -1271,6 +1489,11 @@ fn client_thread(
                             let mut p = Vec::with_capacity(10);
                             push_edit(&mut p, &e);
                             frame(C_BLOCK, &p)
+                        }
+                        ClientCmd::Inventory(inv) => {
+                            let mut p = Vec::with_capacity((INVENTORY_SLOTS + ARMOR_SLOTS + 1) * 13 + 16);
+                            push_net_inventory(&mut p, &inv);
+                            frame(C_INVENTORY, &p)
                         }
                         ClientCmd::Chat(txt) => {
                             let mut p = Vec::new();
@@ -1417,6 +1640,10 @@ pub struct NetClient {
     local_server: Option<LocalServer>,
     local_port: Option<u16>,
     chat: Vec<(u32, String)>,
+    /// Nombre asignado por el servidor (o el pedido mientras conecta).
+    local_name: String,
+    /// Último inventario enviado al servidor (evita tráfico redundante).
+    last_inventory: Option<NetInventory>,
 }
 
 impl Default for NetClient {
@@ -1440,6 +1667,8 @@ impl NetClient {
             local_server: None,
             local_port: None,
             chat: Vec::new(),
+            local_name: String::new(),
+            last_inventory: None,
         }
     }
 
@@ -1465,6 +1694,11 @@ impl NetClient {
 
     pub fn local_port(&self) -> Option<u16> {
         self.local_port
+    }
+
+    /// Nombre con el que estamos conectados (asignado por el servidor).
+    pub fn local_name(&self) -> &str {
+        &self.local_name
     }
 
     pub fn remote_players(&self) -> impl Iterator<Item = &RemotePlayer> {
@@ -1513,6 +1747,8 @@ impl NetClient {
         let stop = self.stop.clone();
         let addr_thread = addr.clone();
         let name_thread = sanitize_name(name);
+        self.local_name = name_thread.clone();
+        self.last_inventory = None;
         thread::Builder::new()
             .name("minerust-client-net".to_string())
             .spawn(move || client_thread(addr_thread, name_thread, rx_cmd, tx_ev, stop))
@@ -1578,6 +1814,8 @@ impl NetClient {
         self.chat.clear();
         self.local_server = None;
         self.local_port = None;
+        self.local_name.clear();
+        self.last_inventory = None;
     }
 
     pub fn send_state(&self, state: PlayerNetState) {
@@ -1604,6 +1842,24 @@ impl NetClient {
         }
         if let Some(tx) = &self.tx_cmd {
             let _ = tx.send(ClientCmd::Chat(text.chars().take(200).collect()));
+        }
+    }
+
+    /// Sincroniza el inventario local con el servidor solo si cambió. El
+    /// servidor lo guarda por nombre de jugador y lo devuelve al reconectar.
+    pub fn sync_inventory(&mut self, inv: NetInventory) {
+        if !self.connected {
+            self.last_inventory = None;
+            return;
+        }
+        let inv = inv.sanitized();
+        if self.last_inventory.as_ref() == Some(&inv) {
+            return;
+        }
+        if let Some(tx) = &self.tx_cmd {
+            if tx.send(ClientCmd::Inventory(inv.clone())).is_ok() {
+                self.last_inventory = Some(inv);
+            }
         }
     }
 
@@ -1635,6 +1891,10 @@ impl NetClient {
                     self.connected = true;
                     self.player_id = Some(info.player_id);
                     self.seed = Some(info.seed);
+                    if !info.name.is_empty() {
+                        self.local_name = info.name.clone();
+                    }
+                    self.last_inventory = None;
                     self.remote.clear();
                     for r in remotes {
                         if r.id != info.player_id {
@@ -1644,7 +1904,9 @@ impl NetClient {
                     out.push(NetEvent::Joined { info, edits });
                 }
                 RawEvent::Join(r) => {
-                    if Some(r.id) != self.player_id {
+                    if Some(r.id) == self.player_id {
+                        self.local_name = r.name;
+                    } else {
                         self.remote
                             .entry(r.id)
                             .and_modify(|old| {
@@ -1681,6 +1943,7 @@ impl NetClient {
                     self.connecting = false;
                     self.connected = false;
                     self.remote.clear();
+                    self.last_inventory = None;
                     if was_active {
                         out.push(NetEvent::Disconnected(reason));
                     }
@@ -1690,6 +1953,7 @@ impl NetClient {
                     self.connecting = false;
                     self.connected = false;
                     self.remote.clear();
+                    self.last_inventory = None;
                     if was_active || !reason.is_empty() {
                         out.push(NetEvent::Error(reason));
                     }
@@ -1909,6 +2173,8 @@ mod tests {
         assert_eq!(info_a.seed, 1337);
         assert_eq!(info_a.max_players, 4);
         assert!(edits0.is_empty());
+        assert_eq!(info_a.name, "Ana");
+        assert!(info_a.inventory.is_empty(), "inventario nuevo vacío");
         assert!(a.is_connected());
 
         let mut b = NetClient::new();
@@ -1999,6 +2265,142 @@ mod tests {
         }
         c.disconnect();
         srv2.stop();
+        let _ = std::fs::remove_file(&save);
+    }
+
+    #[test]
+    fn inventario_por_nombre_persiste_y_se_aisla() {
+        let save = tmp_file("inv");
+        let _ = std::fs::remove_file(&save);
+        let mut srv = LocalServer::start(
+            "127.0.0.1",
+            0,
+            Some(1337),
+            4,
+            Some(save.clone()),
+            "test",
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", srv.addr.port());
+        let mut ana = NetClient::new();
+        ana.connect(&addr, "Ana").unwrap();
+        match wait_joined(&mut ana, Duration::from_secs(3)).unwrap() {
+            NetEvent::Joined { info, .. } => {
+                assert_eq!(info.name, "Ana");
+                assert!(info.inventory.is_empty());
+            }
+            other => panic!("evento inesperado: {:?}", other),
+        }
+        let mut inv = NetInventory::empty();
+        inv.slots[0] = NetSlot { item: 3, count: 12, dur: 0, ench: 0 };
+        inv.slots[35] = NetSlot { item: 150, count: 1, dur: 77, ench: 0xCAFE };
+        inv.cursor = NetSlot { item: 5, count: 2, dur: 0, ench: 0 };
+        inv.armor[1] = NetSlot { item: 151, count: 1, dur: 55, ench: 0x1234 };
+        ana.sync_inventory(inv.clone());
+        // El servidor procesa el C_INVENTORY en su siguiente tick (50 ms).
+        thread::sleep(Duration::from_millis(180));
+        ana.disconnect();
+        thread::sleep(Duration::from_millis(80));
+        srv.stop();
+        assert!(save.exists());
+
+        // Reiniciar: Ana recupera su inventario por nombre; Beto está vacío.
+        let mut srv2 = LocalServer::start(
+            "127.0.0.1",
+            0,
+            Some(999),
+            4,
+            Some(save.clone()),
+            "test",
+        )
+        .unwrap();
+        let addr2 = format!("127.0.0.1:{}", srv2.addr.port());
+        let mut ana2 = NetClient::new();
+        ana2.connect(&addr2, "Ana").unwrap();
+        match wait_joined(&mut ana2, Duration::from_secs(3)).unwrap() {
+            NetEvent::Joined { info, .. } => {
+                assert_eq!(info.name, "Ana");
+                assert_eq!(info.inventory, inv.sanitized(), "inventario de Ana persistido");
+            }
+            other => panic!("evento inesperado: {:?}", other),
+        }
+        let mut beto = NetClient::new();
+        beto.connect(&addr2, "Beto").unwrap();
+        match wait_joined(&mut beto, Duration::from_secs(3)).unwrap() {
+            NetEvent::Joined { info, .. } => {
+                assert_eq!(info.name, "Beto");
+                assert!(info.inventory.is_empty(), "el inventario es por nombre");
+            }
+            other => panic!("evento inesperado: {:?}", other),
+        }
+        // Simular muerte de Ana: sincroniza inventario vacío y se guarda vacío.
+        ana2.sync_inventory(NetInventory::empty());
+        thread::sleep(Duration::from_millis(180));
+        ana2.disconnect();
+        beto.disconnect();
+        thread::sleep(Duration::from_millis(80));
+        srv2.stop();
+
+        let mut srv3 = LocalServer::start(
+            "127.0.0.1",
+            0,
+            Some(999),
+            4,
+            Some(save.clone()),
+            "test",
+        )
+        .unwrap();
+        let mut ana3 = NetClient::new();
+        ana3.connect(&format!("127.0.0.1:{}", srv3.addr.port()), "Ana").unwrap();
+        match wait_joined(&mut ana3, Duration::from_secs(3)).unwrap() {
+            NetEvent::Joined { info, .. } => {
+                assert_eq!(info.name, "Ana");
+                assert!(info.inventory.is_empty(), "inventario vaciado tras muerte");
+            }
+            other => panic!("evento inesperado: {:?}", other),
+        }
+        ana3.disconnect();
+        srv3.stop();
+        let _ = std::fs::remove_file(&save);
+        let _ = std::fs::remove_file(format!("{}.tmp", save.display()));
+    }
+
+    #[test]
+    fn guardado_de_servidor_v1_sigue_cargando() {
+        let save = tmp_file("v1");
+        let mut data = Vec::new();
+        data.extend_from_slice(SAVE_MAGIC);
+        data.push(LEGACY_SAVE_VERSION);
+        data.extend_from_slice(&4242u32.to_le_bytes());
+        data.extend_from_slice(&6000u32.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes()); // 1 edit
+        data.extend_from_slice(&10i32.to_le_bytes());
+        data.push(20);
+        data.extend_from_slice(&30i32.to_le_bytes());
+        data.push(1);
+        std::fs::write(&save, &data).unwrap();
+        let mut srv = LocalServer::start(
+            "127.0.0.1",
+            0,
+            Some(999),
+            4,
+            Some(save.clone()),
+            "test",
+        )
+        .unwrap();
+        let mut c = NetClient::new();
+        c.connect(&format!("127.0.0.1:{}", srv.addr.port()), "Viejo").unwrap();
+        match wait_joined(&mut c, Duration::from_secs(3)).unwrap() {
+            NetEvent::Joined { info, edits } => {
+                assert_eq!(info.seed, 4242, "semilla v1 conservada");
+                assert!(info.world_time >= 6000 && info.world_time < 6100);
+                assert!(edits.iter().any(|e| e.x == 10 && e.y == 20 && e.z == 30 && e.block == 1));
+                assert!(info.inventory.is_empty());
+            }
+            other => panic!("evento inesperado: {:?}", other),
+        }
+        c.disconnect();
+        srv.stop();
         let _ = std::fs::remove_file(&save);
     }
 

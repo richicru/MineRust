@@ -14,7 +14,7 @@
 
 use macroquad::math::{vec3, Vec3};
 
-use crate::inventory::Inventory;
+use crate::inventory::{Inventory, Slot};
 use crate::player::Player;
 use crate::world::World;
 
@@ -58,6 +58,11 @@ pub struct ItemDrop {
     /// jugador vuelva. Se persiste (save.rs v13: 0/1/2); los legacy
     /// migran con Overworld.
     pub dim: crate::world::Dim,
+    /// Retardo de recogida en segundos (0 = inmediato). Los objetos que
+    /// suelta el jugador al morir usan un retardo para que no se recojan
+    /// al instante si reaparece en el mismo punto. Transitorio: no se
+    /// persiste (los guardados cargan 0).
+    pub pickup_delay: f32,
 }
 
 /// Gestor de drops del mundo.
@@ -108,6 +113,20 @@ impl DropManager {
     /// encantamientos `ench` (Fase 15A: los ítems encantados tirados al
     /// suelo mantienen sus encantamientos y su brillo).
     pub fn spawn_full(&mut self, pos: Vec3, item: u16, count: u8, dur: u16, ench: u64) {
+        self.spawn_full_delayed(pos, item, count, dur, ench, 0.0);
+    }
+
+    /// Como [`spawn_full`] pero con retardo de recogida (`pickup_delay`
+    /// segundos): se usa para los objetos soltados al morir el jugador.
+    pub fn spawn_full_delayed(
+        &mut self,
+        pos: Vec3,
+        item: u16,
+        count: u8,
+        dur: u16,
+        ench: u64,
+        pickup_delay: f32,
+    ) {
         if item == 0 || count == 0 {
             return;
         }
@@ -120,6 +139,7 @@ impl DropManager {
             ench,
             age: 0.0,
             dim: self.dim,
+            pickup_delay: pickup_delay.max(0.0),
         });
         if self.drops.len() > MAX_DROPS {
             let excess = self.drops.len() - MAX_DROPS;
@@ -153,6 +173,9 @@ impl DropManager {
                 continue;
             }
             d.age += dt;
+            if d.pickup_delay > 0.0 {
+                d.pickup_delay = (d.pickup_delay - dt).max(0.0);
+            }
 
             // Despawn a los 5 minutos (wiki Item (entity)).
             if d.age > MAX_AGE {
@@ -186,7 +209,7 @@ impl DropManager {
             // Recogida por contacto (vanilla 1.0: el ítem NO vuela hacia el
             // jugador —yace donde cayó—; se recoge cuando la caja del
             // jugador toca la caja del ítem).
-            if Self::touches_player(d.pos, player) {
+            if d.pickup_delay <= 0.0 && Self::touches_player(d.pos, player) {
                 // Fase 17D: el contacto cuenta como recogida para los
                 // logros (aunque el inventario solo trague una parte).
                 picked.push(d.item);
@@ -273,6 +296,85 @@ impl DropManager {
 #[inline]
 pub fn spawn_pos(bx: i32, by: i32, bz: i32) -> Vec3 {
     vec3(bx as f32 + 0.5, by as f32 + 0.5, bz as f32 + 0.5)
+}
+
+/// Retardo (segundos) antes de poder recoger los objetos soltados al morir.
+pub const DEATH_DROP_PICKUP_DELAY: f32 = 2.0;
+
+/// Suelta TODO el inventario (ranuras, cursor, armadura equipada y rejilla
+/// de crafteo) como drops alrededor de `pos` en la dimensión `dim`, con
+/// retardo de recogida, y deja esas estructuras vacías. Devuelve cuántas
+/// pilas soltó. Compartido por la muerte del jugador (main.rs) y el comando
+/// IA `respawn` (ai.rs).
+pub fn spawn_death_slot(
+    drops: &mut DropManager,
+    slot: Slot,
+    index: usize,
+    pos: Vec3,
+) -> bool {
+    if slot.is_empty() {
+        return false;
+    }
+    let ang = index as f32 * 2.3999632; // ángulo áureo: reparto determinista
+    let r = 0.18 + 0.10 * (index % 4) as f32;
+    let p = vec3(
+        pos.x + ang.cos() * r,
+        pos.y + 0.75 + 0.04 * (index % 5) as f32,
+        pos.z + ang.sin() * r,
+    );
+    drops.spawn_full_delayed(
+        p,
+        slot.item,
+        slot.count,
+        slot.dur,
+        slot.ench,
+        DEATH_DROP_PICKUP_DELAY,
+    );
+    true
+}
+
+pub fn scatter_death_drops(
+    drops: &mut DropManager,
+    inventory: &mut Inventory,
+    craft_grid: &mut [Slot; 9],
+    armor: &mut [Slot; crate::items::ARMOR_PIECES],
+    pos: Vec3,
+    dim: crate::world::Dim,
+) -> usize {
+    drops.dim = dim;
+    let mut pending: Vec<Slot> = Vec::new();
+    for s in inventory.slots.iter() {
+        if !s.is_empty() {
+            pending.push(*s);
+        }
+    }
+    if !inventory.cursor.is_empty() {
+        pending.push(inventory.cursor);
+    }
+    for s in armor.iter() {
+        if !s.is_empty() && crate::items::is_armor(s.item) {
+            pending.push(*s);
+        }
+    }
+    for s in craft_grid.iter() {
+        if !s.is_empty() {
+            pending.push(*s);
+        }
+    }
+    *inventory = Inventory::new();
+    for s in armor.iter_mut() {
+        *s = Slot::EMPTY;
+    }
+    for s in craft_grid.iter_mut() {
+        *s = Slot::EMPTY;
+    }
+    let mut count = 0usize;
+    for slot in pending {
+        if spawn_death_slot(drops, slot, count, pos) {
+            count += 1;
+        }
+    }
+    count
 }
 
 #[cfg(test)]
@@ -431,6 +533,69 @@ mod tests {
         dm.spawn(vec3(0.0, 0.0, 0.0), 0, 1); // ítem inválido
         dm.spawn(vec3(0.0, 0.0, 0.0), blocks::STONE as u16, 0); // cantidad 0
         assert!(dm.is_empty());
+    }
+
+    #[test]
+    fn death_drop_scatters_all_inventory_armor_and_cursor() {
+        let mut drops = DropManager::new();
+        let mut inv = Inventory::new();
+        inv.slots[0] = Slot::of(crate::blocks::DIRT as u16, 7);
+        inv.slots[10] = Slot { item: crate::items::DIAMOND_PICKAXE, count: 1, dur: 90, ench: 0x55 };
+        inv.cursor = Slot::of(crate::items::COAL, 3);
+        let mut grid = [Slot::EMPTY; 9];
+        grid[2] = Slot::of(crate::blocks::STONE as u16, 4);
+        let mut armor = [Slot::EMPTY; crate::items::ARMOR_PIECES];
+        armor[1] = Slot::of(crate::items::IRON_CHESTPLATE, 1);
+        let n = scatter_death_drops(
+            &mut drops,
+            &mut inv,
+            &mut grid,
+            &mut armor,
+            vec3(5.5, 20.0, 5.5),
+            crate::world::Dim::Nether,
+        );
+        assert_eq!(n, 5, "dirt + pico + cursor + rejilla + armadura");
+        assert!(inv.is_empty(), "inventario vacío tras morir");
+        assert!(armor.iter().all(|s| s.is_empty()));
+        assert!(grid.iter().all(|s| s.is_empty()));
+        assert_eq!(drops.dim, crate::world::Dim::Nether);
+        assert_eq!(drops.len(), 5);
+        assert!(drops.drops.iter().all(|d| d.pickup_delay == DEATH_DROP_PICKUP_DELAY));
+        assert!(drops
+            .drops
+            .iter()
+            .any(|d| d.item == crate::items::DIAMOND_PICKAXE && d.dur == 90 && d.ench == 0x55));
+        assert!(drops
+            .drops
+            .iter()
+            .any(|d| d.item == crate::items::IRON_CHESTPLATE));
+        // Los objetos caen cerca de la posición de la muerte y con retardo.
+        assert!(drops
+            .drops
+            .iter()
+            .all(|d| (d.pos.x - 5.5).abs() < 1.0 && (d.pos.z - 5.5).abs() < 1.0));
+    }
+
+    #[test]
+    fn delayed_drop_is_not_picked_up_until_delay_expires() {
+        let w = test_world();
+        let p = player_at(4.5, 20.0, 4.5);
+        let mut dm = DropManager::new();
+        let mut inv = Inventory::new();
+        dm.spawn_full_delayed(vec3(4.5, 20.0, 4.5), crate::items::COAL, 2, 0, 0, 1.0);
+        assert_eq!(dm.drops[0].pickup_delay, 1.0);
+        // Primeros 0.5 s: sigue en el suelo, no se recoge.
+        for _ in 0..5 {
+            dm.update(&w, &p, &mut inv, 0.1);
+        }
+        assert_eq!(dm.len(), 1, "con retardo no se recoge");
+        assert_eq!(inv.count_of(crate::items::COAL), 0);
+        // Al superar el retardo se recoge.
+        for _ in 0..8 {
+            dm.update(&w, &p, &mut inv, 0.1);
+        }
+        assert!(dm.is_empty(), "al expirar el retardo se recoge");
+        assert_eq!(inv.count_of(crate::items::COAL), 2);
     }
 
     #[test]

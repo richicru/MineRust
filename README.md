@@ -51,12 +51,18 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Multijugador básico y eficiente**: servidor dedicado **headless**
   (`minerust-servidor`, sin ventana ni OpenGL; `./jugar.sh --server`), opción
   **Crear servidor y jugar** en el menú Multijugador y conexión por
-  **IP:puerto**. Los clientes comparten el mundo determinista (sin transferir
-  chunks), replican ediciones de bloques y sincronizan posiciones a 20 Hz con
-  un protocolo TCP binario compacto. Los jugadores remotos tienen **skin básica
-  original** con cara por defecto, **nombre encima de la cabeza**, orientación
-  según hacia dónde miran y **brazos/piernas articulados** que se balancean al
-  andar y con mayor amplitud al esprintar.
+  **IP:puerto**, que se puede **pegar** con `Ctrl+V` (Windows/Linux), `Cmd+V`
+  (macOS) o `Shift+Insert` (X11/terminales) mediante el portapapeles del
+  sistema. Cada jugador elige su **nombre** en el menú Multijugador y el
+  servidor guarda su **inventario por nombre** (ranuras, cursor y armadura
+  equipada): al reconectar con el mismo nombre lo recupera, y al morir pierde
+  sus objetos soltándolos en el suelo. Los clientes comparten el mundo
+  determinista (sin transferir chunks), replican ediciones de bloques y
+  sincronizan posiciones a 20 Hz con un protocolo TCP binario compacto
+  (v2, compatible con guardados de servidor v1). Los jugadores remotos tienen
+  **skin básica original** con cara por defecto, **nombre encima de la
+  cabeza**, orientación según hacia dónde miran y **brazos/piernas articulados**
+  que se balancean al andar y con mayor amplitud al esprintar.
 - **Audio original procedural**: música ambiental, melodías propias para cada
   disco de música y efectos de romper/colocar/daño/recoger/clic, sintetizados
   en WAV y reproducidos con el reproductor del sistema (`paplay`/`aplay`/
@@ -73,7 +79,10 @@ incluye ningún recurso de Mojang/Microsoft.
   Resistencia al fuego, Debilidad, Lentitud, Daño y sus versiones
   extendidas/II/splash), **17 encantamientos** (arma, herramienta y
   los 7 de armadura: Protection, Fire/Blast/Projectile Protection, Feather
-  Falling, Respiration y Aqua Affinity) y 27 logros.
+  Falling, Respiration y Aqua Affinity) y 27 logros. Al morir se pierde todo
+  el inventario (incluidos cursor, armadura equipada y rejilla de crafteo):
+  los objetos caen al suelo alrededor del jugador con un retardo de 2 s antes
+  de poder recogerse.
 - **Gráficos y rendimiento**:
   - renderizador propio del mundo con **VBO/IB estáticos por chunk** y vértice
     compacto de 28 B (frente a los ~25 MB/frame que reenviaba el batcher);
@@ -123,16 +132,16 @@ incluye ningún recurso de Mojang/Microsoft.
   **Jugar** se pide un nombre para el mundo nuevo. En pausa están **Guardar
   mundo**, **Guardar como...** (crea o actualiza un mundo con ese nombre en
   `mundos/`) y **Guardar y salir**. Cada guardado nuevo graba en sus metadatos
-  el **nombre del mundo** y la **versión del juego** (`v0.3.0`) además del
+  el **nombre del mundo** y la **versión del juego** (`v0.4.0`) además del
   formato (`v25`), y la lista muestra ambos datos en cada fila. El guardado
   clásico `mundo.mcworld` y los guardados antiguos siguen cargando (se marcan
   como «sin versión registrada»).
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (19-dic-2026): `cargo test` **724/724**
-> (719 del juego + 5 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
-> **894/894** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
+> Estado de pruebas en el último cierre (19-dic-2026): `cargo test` **730/730**
+> (723 del juego + 7 de red), `selftest_bugs.py` **24/24**, `MC_AUTOTEST=1`
+> **896/896** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)). Las cifras
 > pueden variar al añadir tests.
 
 ## Controles
@@ -150,6 +159,7 @@ incluye ningún recurso de Mojang/Microsoft.
 | Clic central (creativo) | Copiar el bloque apuntado a la ranura seleccionada |
 | `1`–`9` o rueda | Elegir ranura de la hotbar |
 | `E` | Inventario (en creativo: catálogo con buscador y categorías) / cerrar GUI |
+| `Ctrl+V` / `Cmd+V` / `Shift+Insert` | Pegar en los campos de texto (IP:puerto, nombre de jugador y nombre de mundo) |
 | `[` `]` | Bajar / subir sensibilidad del ratón |
 | `Esc` | Pausa / volver |
 | **`F3`** | **Mostrar/ocultar datos «dev»** (FPS, posición, bioma, chunks activos…) |
@@ -224,7 +234,7 @@ automáticamente el camino de respaldo y sigue funcionando. En `llvmpipe`
 ## Descargas (sin instalar Rust)
 
 En **[Releases](https://github.com/richicru/MineRust/releases/latest)** están los
-binarios de la versión **v0.3.0**, compilados automáticamente en GitHub Actions
+binarios de la versión **v0.4.0**, compilados automáticamente en GitHub Actions
 para cada sistema (no hace falta instalar Rust, Cargo ni ningún entorno de
 desarrollo):
 
@@ -308,16 +318,29 @@ muy poca CPU/RAM):
 Opciones: `--bind <ip>` (defecto `0.0.0.0`), `--port <puerto>` (defecto
 `25565`), `--seed <u32>`, `--max-players <1-16>`, `--world <ruta>` (defecto
 `servidor.mcworld`), `--no-save`, `--motd <texto>`. El guardado del servidor
-es compacto (semilla + tiempo + ediciones de bloques, escritura atómica cada
-5 s si hay cambios y al parar). En primer plano acepta `stop` por consola.
+es compacto (formato `MRSV` v2: semilla + tiempo + ediciones de bloques +
+inventarios por nombre de jugador; escritura atómica cada 5 s si hay cambios
+y al parar; los guardados v1 siguen cargando). En primer plano acepta `stop`
+por consola.
 
 ### Conectarse
 
-En el juego: **Multijugador** → escribe `IP:puerto` (si omites el puerto se
-usa `25565`) → **Conectar** (o Enter). El nombre de jugador se toma del
-usuario del sistema. Al conectar se muestra arriba a la izquierda el estado
-del servidor y la lista de jugadores; los jugadores remotos se dibujan en el
-mundo y las ediciones de bloques se replican entre todos.
+En el juego: **Multijugador** → escribe o **pega** (`Ctrl+V` / `Cmd+V` /
+`Shift+Insert`) la `IP:puerto` (si omites el puerto se usa `25565`), elige tu
+**nombre de jugador** con `Tab` o clic en el segundo campo (por defecto, el
+usuario del sistema) → **Conectar** (o Enter). El campo de dirección admite
+dominios, IPv4, IPv6 entre corchetes (`[::1]:25565`) y descarta espacios o
+caracteres inválidos; el nombre admite letras, números, `_` y `-` (máx. 16).
+Al conectar se muestra arriba a la izquierda el estado del servidor, tu nombre
+y la lista de jugadores; los jugadores remotos se dibujan en el mundo y las
+ediciones de bloques se replican entre todos.
+
+El **inventario del jugador se guarda por nombre en el servidor** (ranuras,
+pila del cursor y armadura equipada): al reconectar con el mismo nombre se
+recupera automáticamente, y otro nombre empieza con inventario vacío. Si el
+nombre ya está en uso, el servidor asigna un sufijo para no mezclar partidas.
+Al morir, el inventario se vacía (también en el servidor) y los objetos caen
+al suelo con un retardo de recogida de 2 s.
 
 ### Diseño eficiente y alcance
 
@@ -327,14 +350,17 @@ mundo y las ediciones de bloques se replican entre todos.
   aplican las ediciones recibidas, así que **no se transfieren chunks**.
 - TCP binario con frames `[len u16][tipo u8][payload]`, little-endian,
   `TCP_NODELAY`, snapshots de jugadores a 20 Hz, edits en lotes iniciales y
-  E/S no bloqueante con buffers acotados en el servidor (sin busy-wait).
+  E/S no bloqueante con buffers acotados en el servidor (sin busy-wait). El
+  protocolo v2 añade `C_INVENTORY` y `S_WELCOME` con nombre asignado e
+  inventario persistido; los guardados de servidor v1 migran al cargar.
 - El cliente sigue enviando estado/edits aunque tengas abierto el inventario,
   la pausa u otro menú, y su hilo de red repite un **keepalive** cada 500 ms:
   minimizar o perder el foco no provoca desconexiones por inactividad (timeout
   del servidor amplio, 300 s).
 - Alcance de esta versión básica: ediciones de bloques, posiciones/orientación
-  de jugadores, hasta 16 jugadores y chat en protocolo. El Nether/End y el
-  inventario/entidades de mobs no se sincronizan aún entre clientes.
+  de jugadores, hasta 16 jugadores, chat en protocolo e inventario/armadura
+  persistidos por nombre en el servidor. El Nether/End y las entidades del
+  mundo (mobs, drops en el suelo) no se sincronizan todavía entre clientes.
 
 ## Audio
 
@@ -397,7 +423,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (724 en el último cierre)
+cargo test                 # tests unitarios (730 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 

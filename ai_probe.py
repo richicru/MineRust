@@ -8389,7 +8389,7 @@ def run_probe():
                 mask39 = int.from_bytes(
                     data39[achv_off39:achv_off39 + 4], "little")
                 mask_ok = (mask39 < (1 << 27)
-                           and b"0.3.0" in data39[meta39:])
+                           and b"0.4.0" in data39[meta39:])
         check("17D: archivo v24 — máscara antes de v23/metadatos (< 2^27) "
               "y versión del juego grabada",
               mask_ok)
@@ -11519,7 +11519,7 @@ def run_probe():
         # =================================================================
         # §53 (Varios mundos con nombre + versión del juego en cada uno):
         # saveas crea dos mundos con nombre en mundos/, sus metadatos v24
-        # guardan nombre + versión (0.3.0); worlds los lista con versión;
+        # guardan nombre + versión (0.4.0); worlds los lista con versión;
         # la pantalla de mundos y la entrada de nombre se abren por menú.
         # =================================================================
         send("saveas", "Casa Probe")
@@ -11532,9 +11532,9 @@ def run_probe():
         check("v24: saveas 'Casa Probe' crea mundos/ con metadatos nombre+versión",
               r53a is not None and path53a.startswith("mundos/")
               and 'name="Casa Probe"' in (r53a or "")
-              and "version=0.3.0" in (r53a or "")
+              and "version=0.4.0" in (r53a or "")
               and b"MRM1" in meta53a and b"Casa Probe" in meta53a
-              and b"0.3.0" in meta53a,
+              and b"0.4.0" in meta53a,
               str(r53a))
         send("saveas", "Playa Probe")
         r53b = wait_line("AI> OK saveas ", timeout=60)
@@ -11548,7 +11548,7 @@ def run_probe():
         st53 = wait_line("AI> STATE", timeout=10)
         check("v24: STATE expone world_name y game_version",
               st53 is not None and '"world_name":"Playa Probe"' in st53
-              and '"game_version":"0.3.0"' in st53,
+              and '"game_version":"0.4.0"' in st53,
               (st53 or "")[-160:])
 
         send("worlds")
@@ -11557,11 +11557,11 @@ def run_probe():
         wlines = [l for l in lines53 if l.startswith("AI> WORLD ")]
         casa53 = [l for l in wlines if 'name="Casa Probe"' in l]
         playa53 = [l for l in wlines if 'name="Playa Probe"' in l]
-        check("v24: comando worlds lista ambos mundos con version=0.3.0 y formato v25",
+        check("v24: comando worlds lista ambos mundos con version=0.4.0 y formato v25",
               ok53.startswith("AI> OK worlds ")
-              and len(casa53) == 1 and "version=0.3.0" in casa53[0]
+              and len(casa53) == 1 and "version=0.4.0" in casa53[0]
               and "format=v25" in casa53[0]
-              and len(playa53) == 1 and "version=0.3.0" in playa53[0]
+              and len(playa53) == 1 and "version=0.4.0" in playa53[0]
               and "format=v25" in playa53[0],
               f"OK={ok53} casa={casa53} playa={playa53}")
 
@@ -11591,7 +11591,7 @@ def run_probe():
                   r53l is not None and st53l is not None
                   and '"screen":"playing"' in st53l
                   and '"world_name":"Casa Probe"' in st53l
-                  and '"game_version":"0.3.0"' in st53l,
+                  and '"game_version":"0.4.0"' in st53l,
                   (st53l or "")[-160:])
         else:
             check("v24: cargar un mundo con nombre recupera su nombre y versión",
