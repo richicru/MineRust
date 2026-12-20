@@ -17,10 +17,29 @@ construcciones grandes y coherentes:
   coherente (fachada de 3 pisos de arcos + ático, pilastras, cornisas,
   ambulatorio, graderío escalonado, pasillos radiales y arena) de ~179×38×135
   bloques, como ejemplo de construcción grande fiable y como base editable.
+- **Diseños 3D con IA (`ai_design.py`)**: convierte **texto e imágenes** en
+  planos arquitectónicos JSON (con **Ollama local**, endpoint
+  **OpenAI-compatible** opcional o planificador heurístico **offline**) y los
+  transforma en **construcciones 3D reales** de MineRust (24 tipos: castillo,
+  torre, faro, casa, iglesia, palacio, templo, pirámide, molino, puente,
+  barco, árbol, estatua, robot, arena, rascacielos, nave espacial, fuente,
+  muralla, invernadero, observatorio, fábrica, granero y edificio cívico).
+  Genera `.mcworld`, `.mcstruct`, **malla `.obj` + `.mtl` para Blender** y un
+  **render 3D isométrico sombreado PNG**; solo imagen sin texto usa el
+  relieve fotográfico 3D de MapForge.
+- **Colocación en servidor en vivo**: el script puede copiar la estructura a
+  `estructuras/` y los comandos `place` (consola) / `/place` (chat admin)
+  del servidor MineRust la colocan **en caliente adaptándola al terreno**
+  (base a la altura mediana, cimientos hasta el suelo, desmonte/limpieza del
+  volumen, réplica de bloques a clientes y guardado MRSV inmediato).
 - **Editor de mapas**: crear mapas planos de **192×192×128** (altura clásica
   128), colocar estructuras, colocar/rellenar bloques, extraer regiones a
   `.mcstruct` reutilizable y renderizar vistas previas PNG (planta, alzado
-  frontal y lateral) para comprobar el resultado.
+  frontal y lateral) o isométricas 3D sombreadas (`render`).
+- **Malla 3D y utilidades de imagen**: `obj` exporta cualquier `.mcstruct` o
+  `.mcworld` a `.obj` + `.mtl` (caras visibles fusionadas greedy);
+  `image-info` devuelve dimensiones y paleta de bloques en JSON;
+  `image-resize` normaliza fotos grandes a PNG.
 - **Compatibilidad**: lee y migra mapas v25 (64 capas) a v26 (128 capas),
   conserva la cola completa del guardado (jugador, inventario, ajustes,
   chunks dinámicos) al editar y escribe checksum/backups `.bak` como el juego.
@@ -72,7 +91,174 @@ $BIN list-blocks
 # Mapa plano vacío (suelo en y=4, construye desde y=5) y spawn manual
 $BIN blank --out mapa.mcworld --name "Mi mapa"
 $BIN spawn mapa.mcworld 96.5 5 168.5 0
+
+# Texto/imagen -> diseño 3D real con IA local (o offline): mapa + estructura + OBJ + render
+python3 ai_design.py --text "castillo medieval con torres y banderas" \
+    --out castillo.mcworld --structure castillo.mcstruct --obj castillo.obj \
+    --preview castillo.png --plan castillo.plan.json
 ```
+
+## Diseño 3D con IA (`ai_design.py`)
+
+`mapforge/ai_design.py` es un script Python 3 **solo con biblioteca estándar**
+que orquesta el sistema de IA y MapForge. No requiere instalar paquetes:
+
+```text
+texto / imagen(es)
+   -> proveedor IA (Ollama local, OpenAI-compatible u offline) -> plan JSON
+   -> MapForge design: motor 3D procedural -> volumen de bloques real
+   -> .mcworld + .mcstruct + .obj/.mtl (Blender) + render isométrico PNG
+   -> (opcional) copia a estructuras/ del servidor + comando place adaptativo
+```
+
+### Proveedores de IA
+
+| Proveedor | Cómo se usa | Variables/opciones |
+|---|---|---|
+| `auto` (defecto) | Usa Ollama si responde con modelos; si no, OpenAI-compatible si está configurado; si no, offline. | `MINERUST_AI_PROVIDER` |
+| `ollama` | **Ollama local** (por defecto `http://127.0.0.1:11434`). Elige un modelo con capacidad `vision` si hay imagen y `think:false` si el modelo razona; pide JSON estricto. | `--ollama-url`, `MINERUST_OLLAMA_URL`/`OLLAMA_HOST`, `--model`/`MINERUST_AI_MODEL`, `--timeout` |
+| `openai` | Cualquier endpoint **compatible con OpenAI** (`/chat/completions`, texto e imagen `image_url`). Reintenta sin `response_format` si el servidor no lo admite. | `--base-url`/`MINERUST_AI_BASE_URL`/`OPENAI_BASE_URL`, `--api-key`/`MINERUST_AI_API_KEY`/`OPENAI_API_KEY`, `--model`/`MINERUST_AI_MODEL`/`OPENAI_MODEL` |
+| `offline` | Planificador heurístico determinista en español/inglés (tipo, dimensiones, materiales/colores, estilo y rasgos). Con imagen+texto mezcla la paleta dominante de la foto; **solo imagen** genera un relieve 3D con `mapforge photo`. | `--provider offline` |
+
+Si el proveedor IA falla (sin red, modelo ausente, JSON inválido), el script
+avisa y usa el respaldo offline; con `--strict-ai` falla en su lugar. La
+semilla del diseño es determinista a partir del texto/imagen (o `--seed`).
+No se guardan claves API en disco; se recomienda usar variables de entorno en
+lugar de `--api-key`.
+
+### Ejemplos
+
+```bash
+# Compilar MapForge una vez (el script busca target/release o target/debug)
+cargo build --release --manifest-path mapforge/Cargo.toml
+
+# Texto -> mapa jugable + estructura reutilizable + malla 3D + render + plan
+python3 mapforge/ai_design.py --text "castillo medieval con torres, almenas y banderas rojas" \
+    --out castillo.mcworld --structure castillo.mcstruct --obj castillo.obj \
+    --preview castillo.png --plan castillo.plan.json --render-width 960 --render-height 720
+
+# Imagen + texto (visión): faro rojo y blanco inspirado en una foto
+python3 mapforge/ai_design.py --image foto_faro.jpg --text "faro rojo y blanco en un acantilado" \
+    --structure faro.mcstruct --preview faro.png
+
+# Solo imagen: relieve fotográfico 3D de bloques
+python3 mapforge/ai_design.py --image dibujo.png --out relieve.mcworld \
+    --structure relieve.mcstruct --obj relieve.obj --preview relieve.png
+
+# Forzar planificador offline y elegir modelo de Ollama concreto
+python3 mapforge/ai_design.py --provider offline --text "puente de piedra de 80x14x26" \
+    --structure puente.mcstruct --preview puente.png
+python3 mapforge/ai_design.py --provider ollama --model qwen3.5:9b \
+    --text "rascacielos moderno de cristal" --out torre.mcworld --preview torre.png
+
+# Copiar la estructura al servidor en vivo y obtener el comando place adaptativo
+python3 mapforge/ai_design.py --text "granero rojo con silo" \
+    --structure granero.mcstruct --preview granero.png --server-dir estructuras
+# -> estructuras/granero.mcstruct
+#    consola: place granero.mcstruct 80 80
+#    chat:    /place granero.mcstruct 80 80
+```
+
+Salidas y opciones útiles: `--out` (mapa nuevo `.mcworld` o `.mcstruct`),
+`--structure` (`.mcstruct`), `--map` (insertar en `.mcworld` existente vía
+`design --into`; para un servidor **en marcha** usa `--server-dir` y `place`),
+`--obj` (malla `.obj` + `.mtl`), `--preview` (render isométrico PNG), `--plan`
+(guarda el plan JSON normalizado), `--size` (ancho/fondo máximo, 112 por
+defecto), `--max-height` (104 por defecto), `--image-width/height/style/depth`
+para el relieve fotográfico, `--yaw/--pitch/--render-width/--render-height`
+para el render, `--server-dir` y `--server-center X,Z` (96,96 por defecto)
+para calcular las coordenadas del comando. Si no se pasa ninguna salida se
+genera `<nombre>.mcworld` y `<nombre>.png`.
+
+### Plan JSON y motor de diseño 3D
+
+`mapforge/ai_design.py` produce un plan con esta forma (también editable a
+mano y consumible con `mapforge design plano.json ...`):
+
+```json
+{
+  "name": "Castillo medieval",
+  "kind": "castle",
+  "style": "medieval",
+  "width": 64, "depth": 64, "height": 48,
+  "seed": 1337,
+  "palette": {
+    "wall": 109, "wall2": 193, "roof": 186, "accent": 180, "trim": 1,
+    "floor": 4, "glass": 10, "light": 104, "wood": 5, "base": 4
+  },
+  "features": ["torres", "almenas", "banderas", "foso"]
+}
+```
+
+- **Tipos (`kind`)**: `castle`, `tower`, `lighthouse`, `house`, `church`,
+  `palace`, `temple`, `pyramid`, `windmill`, `bridge`, `ship`, `tree`,
+  `statue`, `robot`, `arena`, `skyscraper`, `spaceship`, `fountain`, `wall`,
+  `greenhouse`, `observatory`, `factory`, `barn`, `civic`. Acepta sinónimos
+  en español/inglés (`castillo`, `faro`, `iglesia`, `rascacielos`, `barco`,
+  etc.).
+- **Paleta**: IDs de bloque MineRust 0..196 o nombres (`Stone Brick`,
+  `Bricks`, `Sandstone`, `White Wool`, alias españoles…). Cada tipo tiene una
+  paleta por defecto y los estilos (`moderno`, `gótico`, `japonés`, `egipcio`,
+  `invernal`, `ruinas`…) la ajustan. El motor construye volumen 3D real:
+  muros con grosor, tejados a dos aguas/piramidales/cónicos/cúpulas, torres,
+  ventanas, puertas, escaleras, columnas, chimeneas, agua, árboles, etc., con
+  desgaste determinista.
+- **Rasgos (`features`)**: `torres`, `almenas`, `banderas`, `foso`, `jardin`,
+  `arboles`, `luces`, `cupula`, `aguja`, `columnas`, `chimenea`, `balcon`,
+  `velas`, `puente`, `agua`, `piscina`, `valla`, `escalonada`, `obelisco`,
+  `espada`, `baston`, `corona`, `andamio`, `casa_arbol`, `techo_plano`,
+  `heno`; negativos como `sin_bandera`, `sin_cupula`, `sin_chimenea`,
+  `sin_arma`.
+- `--out mapa.mcworld` crea un mapa plano MCBS v26 y coloca la construcción
+  centrada en `y=5` (con spawn exterior). Si el diseño no cabe en
+  192×192×128, MapForge devuelve un error claro.
+- `--obj` exporta una malla 3D real con materiales por bloque (`Kd`, `d`) y
+  caras visibles fusionadas greedy; se abre directamente en Blender u otro
+  visor 3D.
+
+## Colocar construcciones en un servidor en vivo
+
+El servidor dedicado (`minerust-servidor`) mantiene el estado en memoria
+(ediciones, contenedores, drops, perfiles) y persiste en `MRSV v4`. **No
+edites su `.mcworld` por detrás mientras está en marcha**: usa los comandos
+`place` (consola del servidor) o `/place` (chat, rol admin o propietario).
+
+1. Copia la estructura `.mcstruct` a la carpeta `estructuras/` del servidor
+   (relativa al directorio donde arrancaste el servidor). El script lo hace con
+   `--server-dir estructuras` y te imprime las coordenadas listas.
+2. Ejecuta en la **consola del servidor**:
+
+   ```text
+   place castillo_medieval.mcstruct 80 80
+   ```
+
+   o, como admin/propietario, en el **chat**:
+
+   ```text
+   /place castillo_medieval.mcstruct 80 80
+   ```
+
+   (`x z` son la esquina mínima; también se admite `x y z` para fijar la
+   altura). En chat el archivo debe ser un nombre simple `.mcstruct` dentro de
+   `estructuras/` (sin rutas).
+
+**Adaptación automática al terreno**: si se omite `y`, el servidor calcula la
+altura real del terreno en el footprint usando la semilla y las ediciones ya
+existentes, toma la **mediana** y coloca la base en `mediana+1` (nunca bajo el nivel del mar: mínimo sobre la superficie del agua). Rellena
+**cimientos** desde la superficie del terreno hasta la base en todas las
+columnas (por defecto bloque Stone Brick y profundidad máxima 32) y limpia el
+volumen de la estructura (aire donde el diseño tiene aire) para cortar
+terreno/construcciones previas. Las ediciones resultantes se guardan de
+inmediato en el MRSV, se difunden a los clientes conectados en lotes de 1024
+por tick y los clientes nuevos las reciben en su instantánea inicial. Los
+contenedores afectados se eliminan correctamente.
+
+Opciones de `place` / `/place` (consola): `--raw` (coloca tal cual, sin
+adaptación; con `--air` incluye celdas vacías), `--no-clear` (no limpia el
+volumen), `--no-foundation` (sin cimientos), `--foundation-block <bloque|id>`
+(por defecto Stone Brick), `--depth N` (0..128, por defecto 32), `--y N`
+(altura explícita) y `--clear`/`--foundation` para reactivar. `/place` exige
+rol **admin o propietario**; la consola del servidor tiene control total.
 
 ## Importar construcciones de Minecraft (`mc_import.py`)
 
@@ -182,6 +368,30 @@ el color más cercano de la paleta (o `--material`).
 | `--no-dither` | Desactiva el dithering Floyd–Steinberg. |
 | `--no-plinth` | No añade el pedestal de Stone Brick. |
 
+### `design <plan.json>`
+
+Genera una construcción 3D a partir de un plan JSON (formato descrito arriba):
+
+| Opción | Descripción |
+|---|---|
+| `--out <mapa.mcworld>` | Crea un mapa plano nuevo 192×192×128 y coloca el diseño (por defecto centrado, `y=5`). |
+| `--into <mapa.mcworld>` | Coloca el diseño en un mapa existente. |
+| `--structure <s.mcstruct>` | Guarda la estructura reutilizable. |
+| `--obj <modelo.obj>` | Exporta malla 3D OBJ + MTL (Blender/visores). |
+| `--preview <vista.png>` | Render 3D isométrico sombreado (z-buffer, iluminación y oclusión ambiental). |
+| `--preview-width/height` | Tamaño del render (960×720 por defecto, 64..4096). |
+| `--yaw`, `--pitch` | Orientación de cámara en grados (35°, 27° por defecto). |
+| `--name`, `--seed`, `--at x,y,z` | Sobrescriben nombre, semilla y esquina mínima. |
+
+### `render`, `obj`, `image-info`, `image-resize`
+
+| Comando | Descripción |
+|---|---|
+| `render <mapa.mcworld\|s.mcstruct> <salida.png> [--view iso\|top\|front\|side] [--width 960 --height 720 --yaw 35 --pitch 27]` | Render 3D isométrico sombreado de mapas o estructuras; `top/front/side` mantienen las vistas ortográficas de mapa (`--scale 3`). |
+| `obj <mapa.mcworld\|s.mcstruct> <salida.obj> [--name N]` | Exporta malla `.obj` + `.mtl` con materiales por bloque y caras fusionadas greedy. |
+| `image-info <imagen>` | Salida JSON con dimensiones, luminosidad media y paleta de bloques dominante (lo usa el planificador offline). |
+| `image-resize <imagen> <salida.png> [--max 1024]` | Decodifica PNG/BMP/PPM (u otros con `magick`/`convert`/`ffmpeg`) y reescala a PNG para visión IA. |
+
 ### `colosseum`
 
 `--width` (diámetro X, por defecto 170, 80..178), `--bays` (vanos por piso,
@@ -208,6 +418,12 @@ por defecto 60, 24..96). Se genera con suelo en `y=4`, construcción desde
 ## Pruebas
 
 ```bash
-cargo test --manifest-path mapforge/Cargo.toml
-python3 mapforge/test_mc_import.py
+cargo test --manifest-path mapforge/Cargo.toml   # 21 tests (incluye diseño 3D, JSON y render)
+python3 mapforge/test_mc_import.py               # 6 tests del importador Minecraft
+python3 mapforge/test_ai_design.py               # 13 tests de IA, mocks HTTP y salidas MapForge
 ```
+
+Los tests de `test_ai_design.py` usan servidores HTTP simulados locales para
+Ollama y OpenAI-compatible (no gastan red ni claves reales) y pruebas de
+integración que se omiten automáticamente si el binario MapForge no está
+compilado.

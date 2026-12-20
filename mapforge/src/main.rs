@@ -4,11 +4,14 @@
 
 mod blocks;
 mod colosseum;
+mod design;
 mod image;
+mod json;
 mod mapdoc;
 mod mesh;
 mod photo;
 mod preview;
+mod render;
 mod volume;
 
 use mapdoc::{MapDoc, DEFAULT_GROUND_Y, MAP_HEIGHT, MAP_SIZE_X, MAP_SIZE_Z};
@@ -38,6 +41,18 @@ Generar una construcción:
                      [--structure <s.mcstruct>] [--width 120] [--max-height 96]
                      [--style relief|facade|mosaic] [--depth 5] [--no-dither]
                      [--no-plinth] [--name N] [--seed N] [--at x,y,z]
+  mapforge design <plan.json> [--out <mapa.mcworld> | --into <mapa.mcworld>]
+                     [--structure <s.mcstruct>] [--obj <modelo.obj>]
+                     [--preview <vista.png>] [--preview-width 960] [--preview-height 720]
+                     [--yaw 35] [--pitch 27] [--name N] [--seed N] [--at x,y,z]
+
+Render e imágenes:
+  mapforge render <mapa.mcworld|estructura.mcstruct> <salida.png>
+                     [--view iso|top|front|side] [--width 960] [--height 720]
+                     [--yaw 35] [--pitch 27] [--scale 3]
+  mapforge image-info <imagen>       (dimensiones y paleta de bloques en JSON)
+  mapforge image-resize <imagen> <salida.png> [--max 1024]
+  mapforge obj <mapa.mcworld|estructura.mcstruct> <salida.obj> [--name N]
 
 Editar un mapa existente:
   mapforge place <mapa.mcworld> <estructura.mcstruct> <x> <y> <z>
@@ -68,7 +83,8 @@ impl ArgParser {
         const VALUE_OPTS: &[&str] = &[
             "out", "into", "structure", "name", "seed", "size", "max-height", "up",
             "fill-block", "material", "at", "width", "style", "depth", "view", "scale",
-            "bays",
+            "bays", "height", "obj", "preview", "preview-width", "preview-height",
+            "yaw", "pitch", "max",
         ];
         const BOOL_OPTS: &[&str] = &["solid", "no-clean", "no-plinth", "no-dither", "help"];
         let mut p = ArgParser { pos: Vec::new(), values: HashMap::new(), flags: HashSet::new() };
@@ -151,6 +167,32 @@ fn parse_usize_opt(args: &ArgParser, key: &str, default: usize, min: usize, max:
         }
         None => Ok(default.clamp(min, max)),
     }
+}
+
+fn parse_f32_opt(args: &ArgParser, key: &str, default: f32) -> Result<f32, String> {
+    match args.val(key) {
+        Some(v) => v
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("--{} inválido: '{}'", key, v)),
+        None => Ok(default),
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn default_name(path: &str) -> String {
@@ -560,6 +602,255 @@ fn cmd_extract(args: &ArgParser) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_design(args: &ArgParser) -> Result<(), String> {
+    let path = args
+        .pos
+        .first()
+        .ok_or_else(|| "design requiere la ruta de un plan JSON".to_string())?;
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("no se pudo leer el plan '{}': {}", path, e))?;
+    let val = json::Value::parse(&raw)
+        .map_err(|e| format!("plan JSON inválido en '{}': {}", path, e))?;
+    let plan = design::DesignPlan::from_json(&val)?;
+    let name = args.val("name").unwrap_or(&plan.name).to_string();
+    let vol = design::generate(&plan)?;
+    println!(
+        "Diseño '{}' (tipo {}, estilo '{}', {}×{}×{}): {} bloques no vacíos",
+        name,
+        plan.kind,
+        if plan.style.is_empty() { "clásico" } else { &plan.style },
+        vol.sx,
+        vol.sy,
+        vol.sz,
+        vol.non_air()
+    );
+    let want_emit = args.val("out").is_some()
+        || args.val("into").is_some()
+        || args.val("structure").is_some();
+    let want_obj = args.val("obj");
+    let want_prev = args.val("preview");
+    if !want_emit && want_obj.is_none() && want_prev.is_none() {
+        return Err(
+            "design necesita alguna salida: --out <mapa.mcworld>, --into <mapa.mcworld>, --structure <s.mcstruct>, --obj <modelo.obj> o --preview <vista.png>".into(),
+        );
+    }
+    if let Some(obj) = want_obj {
+        let stats = design::export_obj_mtl(&vol, obj, &name)?;
+        let mtl = std::path::Path::new(obj).with_extension("mtl");
+        println!(
+            "Malla 3D exportada: {} — {} vértices, {} caras (greedy), {} materiales; MTL: {}",
+            obj, stats.vertices, stats.faces, stats.materials, mtl.display()
+        );
+    }
+    if let Some(prev) = want_prev {
+        let rw = parse_usize_opt(args, "preview-width", 960, 64, 4096)?;
+        let rh = parse_usize_opt(args, "preview-height", 720, 64, 4096)?;
+        let yaw = parse_f32_opt(args, "yaw", 35.0)?;
+        let pitch = parse_f32_opt(args, "pitch", 27.0)?;
+        let opts = render::RenderOptions {
+            width: rw,
+            height: rh,
+            yaw_deg: yaw,
+            pitch_deg: pitch,
+        };
+        let (w, h, rgb) = render::render_volume_iso(&vol, &opts)?;
+        image::write_png(prev, w, h, &rgb)?;
+        println!(
+            "Render 3D isométrico {}×{} guardado en {} (yaw {:.0}°, pitch {:.0}°)",
+            w, h, prev, yaw, pitch
+        );
+    }
+    if want_emit {
+        emit_volume(vol, &name, args)?;
+    }
+    Ok(())
+}
+
+fn volume_from_map(map: &MapDoc) -> Result<Volume, String> {
+    let mut vol = Volume::new(
+        mapdoc::MAP_SIZE_X,
+        mapdoc::MAP_HEIGHT,
+        mapdoc::MAP_SIZE_Z,
+    );
+    for y in 0..mapdoc::MAP_HEIGHT as i32 {
+        for z in 0..mapdoc::MAP_SIZE_Z as i32 {
+            for x in 0..mapdoc::MAP_SIZE_X as i32 {
+                let b = map.get_block(x, y, z);
+                if b != blocks::AIR {
+                    vol.set(x as usize, y as usize, z as usize, b);
+                }
+            }
+        }
+    }
+    Ok(vol)
+}
+
+fn cmd_render(args: &ArgParser) -> Result<(), String> {
+    if args.pos.len() < 2 {
+        return Err("render requiere <archivo.mcworld|.mcstruct> y <salida.png>".into());
+    }
+    let input = &args.pos[0];
+    let out = &args.pos[1];
+    let view = args.val("view").unwrap_or("iso").to_lowercase();
+    let is_struct = input.to_ascii_lowercase().ends_with(".mcstruct");
+    if matches!(view.as_str(), "top" | "front" | "side") && !is_struct {
+        let map = MapDoc::load(input)?;
+        let v = match view.as_str() {
+            "top" => preview::View::Top,
+            "front" => preview::View::Front,
+            _ => preview::View::Side,
+        };
+        let scale = parse_usize_opt(args, "scale", 3, 1, 8)?;
+        let (w, h, rgb) = preview::render_map(&map, v, scale);
+        image::write_png(out, w, h, &rgb)?;
+        println!("Vista {:?} {}×{} guardada en {}", v, w, h, out);
+        return Ok(());
+    }
+    if !matches!(view.as_str(), "iso" | "top" | "front" | "side") {
+        return Err(format!("--view debe ser iso, top, front o side (recibido '{}')", view));
+    }
+    let vol = if is_struct {
+        let (_name, v) = mapdoc::load_structure(input)?;
+        v
+    } else {
+        let map = MapDoc::load(input)?;
+        volume_from_map(&map)?
+    };
+    let rw = parse_usize_opt(args, "width", 960, 64, 4096)?;
+    let rh = parse_usize_opt(args, "height", 720, 64, 4096)?;
+    let yaw = parse_f32_opt(args, "yaw", 35.0)?;
+    let pitch = parse_f32_opt(args, "pitch", 27.0)?;
+    let opts = render::RenderOptions {
+        width: rw,
+        height: rh,
+        yaw_deg: yaw,
+        pitch_deg: pitch,
+    };
+    let (w, h, rgb) = render::render_volume_iso(&vol, &opts)?;
+    image::write_png(out, w, h, &rgb)?;
+    println!(
+        "Render isométrico {}×{} de '{}' guardado en {} (yaw {:.0}°, pitch {:.0}°)",
+        w, h, input, out, yaw, pitch
+    );
+    Ok(())
+}
+
+fn cmd_obj(args: &ArgParser) -> Result<(), String> {
+    if args.pos.len() < 2 {
+        return Err("obj requiere <archivo.mcworld|.mcstruct> y <salida.obj>".into());
+    }
+    let input = &args.pos[0];
+    let out = &args.pos[1];
+    let is_struct = input.to_ascii_lowercase().ends_with(".mcstruct");
+    let (default_n, vol) = if is_struct {
+        mapdoc::load_structure(input)?
+    } else {
+        let map = MapDoc::load(input)?;
+        (default_name(input), volume_from_map(&map)?)
+    };
+    let name = args.val("name").unwrap_or(&default_n).to_string();
+    let stats = design::export_obj_mtl(&vol, out, &name)?;
+    let mtl = std::path::Path::new(out).with_extension("mtl");
+    println!(
+        "Malla OBJ '{}' exportada a {} — {} vértices, {} caras, {} materiales; MTL: {}",
+        name, out, stats.vertices, stats.faces, stats.materials, mtl.display()
+    );
+    Ok(())
+}
+
+fn cmd_image_info(args: &ArgParser) -> Result<(), String> {
+    let path = args
+        .pos
+        .first()
+        .ok_or_else(|| "image-info requiere la ruta de una imagen".to_string())?;
+    let img = image::load_image(path)?;
+    let max_side = 64usize;
+    let scale = max_side as f32 / img.w.max(img.h).max(1) as f32;
+    let nw = ((img.w as f32 * scale).round() as usize).clamp(1, max_side);
+    let nh = ((img.h as f32 * scale).round() as usize).clamp(1, max_side);
+    let small = image::resize(&img, nw, nh);
+    let mut counts = [0usize; 197];
+    let mut total = 0usize;
+    let mut luma_sum = 0f64;
+    for p in &small.px {
+        if p[3] < 24 {
+            continue;
+        }
+        let b = blocks::nearest_block([p[0], p[1], p[2]]);
+        if (b as usize) < counts.len() {
+            counts[b as usize] += 1;
+        }
+        luma_sum += 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+        total += 1;
+    }
+    let brightness = if total > 0 {
+        luma_sum / total as f64 / 255.0
+    } else {
+        0.0
+    };
+    let mut items: Vec<(usize, u8)> = counts
+        .iter()
+        .enumerate()
+        .filter(|(i, &n)| *i != 0 && n > 0)
+        .map(|(i, &n)| (n, i as u8))
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut palette = Vec::new();
+    for (n, id) in items.into_iter().take(8) {
+        let share = if total > 0 { n as f64 / total as f64 } else { 0.0 };
+        palette.push(format!(
+            "{{\"id\":{},\"name\":\"{}\",\"share\":{:.4}}}",
+            id,
+            json_escape(&blocks::block_name(id)),
+            share
+        ));
+    }
+    println!(
+        "{{\"path\":\"{}\",\"width\":{},\"height\":{},\"brightness\":{:.4},\"palette\":[{}]}}",
+        json_escape(path),
+        img.w,
+        img.h,
+        brightness,
+        palette.join(",")
+    );
+    Ok(())
+}
+
+fn cmd_image_resize(args: &ArgParser) -> Result<(), String> {
+    if args.pos.len() < 2 {
+        return Err("image-resize requiere <imagen> y <salida.png>".into());
+    }
+    let input = &args.pos[0];
+    let out = &args.pos[1];
+    let max_side = parse_usize_opt(args, "max", 1024, 16, 8192)?;
+    let img = image::load_image(input)?;
+    let max_cur = img.w.max(img.h);
+    let (nw, nh) = if max_cur > max_side {
+        let s = max_side as f32 / max_cur as f32;
+        (
+            ((img.w as f32 * s).round() as usize).max(1),
+            ((img.h as f32 * s).round() as usize).max(1),
+        )
+    } else {
+        (img.w, img.h)
+    };
+    let resized = image::resize(&img, nw, nh);
+    let mut rgb = Vec::with_capacity(nw * nh * 3);
+    for p in &resized.px {
+        let a = p[3] as f32 / 255.0;
+        let mix = |c: u8, bg: u8| -> u8 { (c as f32 * a + bg as f32 * (1.0 - a)).round() as u8 };
+        rgb.push(mix(p[0], 30));
+        rgb.push(mix(p[1], 38));
+        rgb.push(mix(p[2], 54));
+    }
+    image::write_png(out, nw, nh, &rgb)?;
+    println!(
+        "Imagen reescalada: {} ({}×{}) -> {} ({}×{})",
+        input, img.w, img.h, out, nw, nh
+    );
+    Ok(())
+}
+
 fn cmd_list_blocks() -> Result<(), String> {
     for b in blocks::BLOCKS {
         println!("{:>3}  {:<24} rgb({:>3},{:>3},{:>3}){}", b.id, b.name, b.rgb[0], b.rgb[1], b.rgb[2], if b.build { "" } else { "  [no construcción]" });
@@ -587,6 +878,11 @@ fn run(args: &[String]) -> Result<(), String> {
         "preview" => cmd_preview(&p),
         "model" => cmd_model(&p),
         "photo" => cmd_photo(&p),
+        "design" => cmd_design(&p),
+        "render" => cmd_render(&p),
+        "image-info" => cmd_image_info(&p),
+        "image-resize" => cmd_image_resize(&p),
+        "obj" => cmd_obj(&p),
         "colosseum" => cmd_colosseum(&p),
         "blank" => cmd_blank(&p),
         "spawn" => cmd_spawn(&p),

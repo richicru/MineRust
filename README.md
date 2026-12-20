@@ -43,6 +43,16 @@ incluye ningún recurso de Mojang/Microsoft.
   Incluye las recetas clásicas de 1.0 que faltaban: **cama** (3 lanas de
   cualquier color + 3 tablones), **semillas de melón** (1 rodaja → 1 semilla) y
   **valla de ladrillo del Nether** (6 bloques → 6 vallas).
+- **Diseños 3D con IA (MapForge)**: el script externo `mapforge/ai_design.py`
+  convierte **texto e imágenes** en planos 3D y construcciones reales de
+  MineRust (24 tipos: castillo, torre, faro, casa, iglesia, palacio, templo,
+  pirámide, molino, puente, barco, árbol, estatua, robot, arena, rascacielos,
+  nave espacial, fuente, muralla, invernadero, observatorio, fábrica, granero
+  y edificio cívico) usando **Ollama local**, endpoint OpenAI-compatible
+  opcional o planificador offline determinista; genera `.mcworld`,
+  `.mcstruct`, malla `.obj/.mtl` para Blender y render isométrico PNG, y puede
+  instalar la estructura en un **servidor en vivo** para colocarla adaptada al
+  terreno (ver [MapForge](#mapforge-aplicación-externa-para-editar-mapas)).
 - **Soporte de bloques clásico**: la nieve, hierba alta, flores, setas,
   cultivos de trigo, tallos de melón/calabaza, moco del Nether, caña de azúcar
   (toda la columna), antorchas, palancas, botones, placas, repetidores, raíles,
@@ -183,11 +193,11 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **758/758**
-> (734 del juego + 24 de red/cripto), `selftest_bugs.py` **24/24**,
+> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **761/761**
+> (735 del juego + 26 de red/cripto), `selftest_bugs.py` **24/24**,
 > `MC_AUTOTEST=1` **905/905**, `ai_probe.py` **869/869**, MapForge
-> `cargo test` **10/10** e importador Minecraft **6/6** (ver [Pruebas](#pruebas)).
-> Las cifras pueden variar al añadir tests.
+> `cargo test` **21/21**, importador Minecraft **6/6** y `test_ai_design.py`
+> **13/13** (ver [Pruebas](#pruebas)). Las cifras pueden variar al añadir tests.
 
 ## Controles
 
@@ -384,9 +394,12 @@ valores por defecto; el archivo admiten claves como `server-ip`, `server-port`,
 `difficulty`, `pvp on|off`, `kick <jugador> [motivo]`,
 `ban <jugador> [motivo]`, `pardon <jugador>`, `mute`/`unmute`,
 `op <jugador> [player|mod|admin|owner]`, `deop`, `reset <jugador>`,
-`whitelist on|off|add|remove|list`, `save`, `backup`,
-`restore [copia|latest]` y `stop`. Ctrl+C (SIGINT/SIGTERM en Unix) guarda y
-detiene de forma segura. `save` escribe de forma atómica en el formato
+`whitelist on|off|add|remove|list`, `place <archivo.mcstruct> <x> <z>
+[--raw --air --no-clear --no-foundation --foundation-block bloque --depth N --y N]`,
+`save`, `backup`, `restore [copia|latest]` y `stop`. `place` adapta en vivo
+la estructura `.mcstruct` al terreno (mediana de alturas reales sobre el nivel del mar, cimientos,
+limpieza del volumen) y la difunde/guarda sin reiniciar. Ctrl+C
+(SIGINT/SIGTERM en Unix) guarda y detiene de forma segura. `save` escribe de forma atómica en el formato
 `MRSV` v4 (semilla, tiempo, ediciones por dimensión con variante, perfiles,
 inventarios, cuentas, whitelist/bans/mute, clave de identidad del servidor,
 contenedores y drops) y rota copias `.bak`/`.bak.N`; `backup` crea una
@@ -434,9 +447,15 @@ router o usar una VPN LAN (ZeroTier/Tailscale).
   handshake para clientes no autenticados. Los comandos por chat incluyen
   `/help`, `/list`, `/seed`, `/motd`, `/me`, `/msg` (`/tell`/`/w`), `/team`
   (`create|join|leave|list`) y `/t` para el canal de equipo, `/time`,
-  `/weather`, `/tp`, `/kick`, `/mute`/`/unmute`, `/ban`/`/pardon`,
-  `/op`/`/deop`, `/whitelist`, `/save`, `/backup`, `/restore` y `/stop` con
-  permisos por rol.
+  `/weather`, `/tp`, `/place <archivo.mcstruct> <x> <z>`, `/kick`,
+  `/mute`/`/unmute`, `/ban`/`/pardon`, `/op`/`/deop`, `/whitelist`, `/save`,
+  `/backup`, `/restore` y `/stop` con permisos por rol. `/place` (solo admin o
+  propietario) toma el `.mcstruct` de la carpeta `estructuras/` del servidor
+  y lo coloca adaptándolo al terreno en caliente; las ediciones se guardan al
+  momento en `MRSV v4`, se envían por lotes a los clientes listos y los
+  clientes nuevos las reciben al entrar. Opciones: `--y N` (altura fija),
+  `--raw` (sin adaptar), `--air` (con `--raw`), `--no-clear`,
+  `--no-foundation`, `--foundation-block <bloque|id>` y `--depth N`.
 - **Perfil persistente por cuenta**: al reconectar se recuperan posición,
   vida, hambre/saturación/agotamiento, XP, modo, punto de aparición/cama,
   logros, dimensión activa, inventario (36 ranuras), pila del cursor y armadura
@@ -503,15 +522,30 @@ grandes y coherentes, sin cargar el juego:
   elíptico con tres pisos de arcos, ático, pilastras, cornisas, ambulatorio,
   graderío escalonado, pasillos radiales y arena; se genera en un mapa
   192×192×128 en segundos.
+- **Diseños 3D con IA (`mapforge/ai_design.py`)**: texto e imágenes → plan
+  arquitectónico JSON (Ollama local, OpenAI-compatible opcional u offline) →
+  motor 3D procedural de MapForge (`design`) con 24 tipos de construcción,
+  paleta de bloques real, rasgos (torres, almenas, banderas, foso, cúpula,
+  jardín, columnas…) y estilo; salidas `.mcworld`, `.mcstruct`, malla `.obj` +
+  `.mtl` para Blender/visores y render isométrico sombreado PNG (`render`).
+  Con solo imagen y sin IA de visión usa el relieve fotográfico 3D (`photo`).
+- **Servidor en vivo**: el servidor dedicado incorpora `place` (consola) y
+  `/place` (chat admin/propietario) para colocar un `.mcstruct` **en
+  caliente**, calculando la altura del terreno del footprint con la semilla y
+  las ediciones existentes (y evitando quedar bajo el nivel del mar),
+  añadiendo cimientos, limpiando el volumen y
+  difundiendo las ediciones a los clientes; el script copia la estructura a
+  `estructuras/` con `--server-dir estructuras` y muestra el comando exacto.
 - **Importador de Minecraft (`mapforge/mc_import.py`)**: script Python 3 solo
   con biblioteca estándar que convierte construcciones exportadas de Minecraft
   (`.schematic`, `.schem` Sponge v1/v2/v3, estructuras vanilla `.nbt` y
   `.litematic`) a `.mcstruct`/`.mcworld`, con mapeo a los bloques de MineRust,
   informe de bloques aproximados/desconocidos, rotación/espejo/recorte y
   colocación en mapas nuevos (`--out`) o existentes (`--map`, `--at`).
-- **Editor**: `blank`, `set`, `fill`, `place` (estructuras `.mcstruct`),
-  `spawn`, `extract`, `info` y `preview` (PNG de planta / alzado frontal /
-  lateral).
+- **Editor y render**: `blank`, `set`, `fill`, `place` (estructuras
+  `.mcstruct`), `spawn`, `extract`, `info`, `preview` (PNG de planta / alzado
+  frontal / lateral), `render` (isométrico 3D sombreado), `obj` (malla
+  `.obj/.mtl` desde mapa o estructura), `image-info` e `image-resize`.
 
 ```bash
 cargo build --release --manifest-path mapforge/Cargo.toml
@@ -530,6 +564,20 @@ $BIN info coliseo.mcworld
 # estructura vanilla .nbt o Litematica .litematic)
 python3 mapforge/mc_import.py castillo.schem --out castillo.mcworld --name "Castillo"
 python3 mapforge/mc_import.py torre.schematic --map castillo.mcworld --at 20,5,30
+
+# Texto/imagen -> diseño 3D real con IA local u offline + malla OBJ + render
+python3 mapforge/ai_design.py --text "castillo medieval con torres y banderas" \
+    --out castillo_ia.mcworld --structure castillo_ia.mcstruct \
+    --obj castillo_ia.obj --preview castillo_ia.png
+python3 mapforge/ai_design.py --image foto_faro.jpg --text "faro rojo y blanco" \
+    --structure faro.mcstruct --preview faro.png
+python3 mapforge/ai_design.py --image dibujo.png --out relieve.mcworld \
+    --structure relieve.mcstruct --preview relieve.png
+
+# Instalar en estructuras/ del servidor en vivo y obtener el comando place
+python3 mapforge/ai_design.py --text "granero rojo con silo" \
+    --structure granero.mcstruct --server-dir estructuras
+# -> consola: place granero.mcstruct 80 80   |   chat admin: /place granero.mcstruct 80 80
 ```
 
 Los mapas generados se abren directamente con **Continuar** / **Mundos
@@ -594,7 +642,7 @@ jugar.sh           lanzador release (con --server arranca minerust-servidor)
 ai_probe.py        sonda end-to-end con entrada real (Xvfb + xdotool)
 selftest_bugs.py   regresiones de bugs históricos y de mano/brazo
 docs/              capturas, informe de desarrollo con IA y documentación
-mapforge/          aplicación externa MapForge (modelos 3D, fotos, Coliseo, editor .mcworld/.mcstruct)
+mapforge/          aplicación externa MapForge (modelos 3D, fotos, Coliseo, editor .mcworld/.mcstruct, IA diseño 3D: ai_design.py, design.rs, render.rs, test_ai_design.py)
 ```
 
 Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
@@ -602,9 +650,10 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (758 en el último cierre: 734 juego + 24 red)
-cargo test --manifest-path mapforge/Cargo.toml   # MapForge (10 tests)
+cargo test                 # tests unitarios (761 en el último cierre: 735 juego + 26 red)
+cargo test --manifest-path mapforge/Cargo.toml   # MapForge (21 tests: diseño 3D, JSON, render, editor)
 python3 mapforge/test_mc_import.py               # importador Minecraft (6 tests)
+python3 mapforge/test_ai_design.py               # IA diseño 3D: offline, mocks Ollama/OpenAI y salidas MapForge (13 tests)
 cargo build --release      # binario optimizado del juego
 cargo build --release --manifest-path mapforge/Cargo.toml   # binario MapForge
 ```

@@ -7005,6 +7005,35 @@ mod tests {
     }
 
     #[test]
+    fn prediccion_terreno_del_servidor_coincide_con_el_mundo() {
+        for seed in [1337u32, 42] {
+            let w = World::new(seed);
+            for &(x, z) in &[
+                (0, 0),
+                (5, 7),
+                (40, 80),
+                (96, 96),
+                (150, 20),
+                (191, 191),
+            ] {
+                assert_eq!(
+                    w.height_at_i32(x, z),
+                    crate::net::predict_terrain_surface_y(seed, x, z),
+                    "altura ({},{}) semilla {}",
+                    x,
+                    z,
+                    seed
+                );
+            }
+            // Coordenadas dinámicas (fuera del mundo base).
+            assert_eq!(
+                w.height_at_i32(-40, 250),
+                crate::net::predict_terrain_surface_y(seed, -40, 250)
+            );
+        }
+    }
+
+    #[test]
     fn fase23_caida_de_arena_y_grava() {
         let mut w = World::new(WORLD_SEED);
         let (x, z) = (100i32, 100i32);

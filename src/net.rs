@@ -14,7 +14,7 @@
 //! claves, cada cuerpo es `ciphertext+tag(16)` de ChaCha20-Poly1305 cuyo
 //! plaintext es `[tipo u8][payload]` y el nonce es el contador por dirección.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -3365,6 +3365,321 @@ fn player_attack_in_reach(attacker: PlayerNetState, target: PlayerNetState) -> b
     d2.is_finite() && d2 <= PVP_MAX_REACH * PVP_MAX_REACH
 }
 
+/// Altura/media del terreno del Overworld (deben coincidir con
+/// `world.rs`: BASE_HEIGHT, HILL_AMP y la fórmula de `terrain_height`).
+const TERRAIN_BASE_HEIGHT: f32 = 24.0;
+const TERRAIN_HILL_AMP: f32 = 14.0;
+/// Nivel del mar del Overworld (coincide con `world::SEA_LEVEL`).
+const TERRAIN_SEA_LEVEL: i32 = 18;
+
+/// Hash entero estable 2D (copia de `noise::hash2` para que el servidor
+/// headless pueda predecir la altura del terreno sin cargar el mundo).
+#[inline]
+fn terrain_hash2(x: i32, z: i32, seed: u32) -> u32 {
+    let mut h = seed
+        ^ (x as u32).wrapping_mul(0x9e37_79b1)
+        ^ (z as u32).wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2545_f491);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0x9e37_79b1);
+    h ^ (h >> 16)
+}
+
+#[inline]
+fn terrain_hash2_f(x: i32, z: i32, seed: u32) -> f32 {
+    (terrain_hash2(x, z, seed) >> 8) as f32 / ((1u32 << 24) as f32)
+}
+
+fn terrain_value_noise_2d(x: f32, z: f32, seed: u32) -> f32 {
+    let x0 = x.floor() as i32;
+    let z0 = z.floor() as i32;
+    let fx = x - x0 as f32;
+    let fz = z - z0 as f32;
+    let v00 = terrain_hash2_f(x0, z0, seed);
+    let v10 = terrain_hash2_f(x0 + 1, z0, seed);
+    let v01 = terrain_hash2_f(x0, z0 + 1, seed);
+    let v11 = terrain_hash2_f(x0 + 1, z0 + 1, seed);
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sz = fz * fz * (3.0 - 2.0 * fz);
+    let top = v00 + (v10 - v00) * sx;
+    let bottom = v01 + (v11 - v01) * sx;
+    top + (bottom - top) * sz
+}
+
+fn terrain_fbm_2d(x: f32, z: f32, seed: u32, octaves: usize, persistence: f32) -> f32 {
+    let mut total = 0.0f32;
+    let mut amplitude = 1.0f32;
+    let mut frequency = 1.0f32;
+    let mut max_amplitude = 0.0f32;
+    for i in 0..octaves {
+        total += terrain_value_noise_2d(
+            x * frequency,
+            z * frequency,
+            seed.wrapping_add(i as u32),
+        ) * amplitude;
+        max_amplitude += amplitude;
+        amplitude *= persistence;
+        frequency *= 2.0;
+    }
+    if max_amplitude > 0.0 {
+        total / max_amplitude
+    } else {
+        0.0
+    }
+}
+
+/// Y del bloque de superficie del terreno generado (sin contar árboles,
+/// plantas ni construcciones) en `(x,z)`. Coincide con
+/// `World::terrain_height`.
+pub fn predict_terrain_surface_y(seed: u32, x: i32, z: i32) -> i32 {
+    let nx = x as f32 * 0.02;
+    let nz = z as f32 * 0.02;
+    let n = terrain_fbm_2d(nx, nz, seed, 4, 0.5);
+    let hills = (n - 0.5) * 2.0;
+    let h = TERRAIN_BASE_HEIGHT + hills * TERRAIN_HILL_AMP;
+    (h as i32).clamp(4, NET_WORLD_HEIGHT - 8)
+}
+
+/// Altura de base automática para una estructura de altura `sy` sobre un
+/// terreno cuya mediana de superficie es `median`: evita quedar bajo el agua.
+fn auto_base_y(median: i32, sy: i32) -> i32 {
+    (median + 1)
+        .max(TERRAIN_SEA_LEVEL + 1)
+        .clamp(1, (NET_WORLD_HEIGHT - sy).max(1))
+}
+
+const STRUCT_MAGIC: &[u8; 4] = b"MCFS";
+const MAX_STRUCTURE_CELLS: usize = 500_000;
+const MAX_STRUCTURE_EDITS: usize = 250_000;
+const BLOCK_BROADCASTS_PER_TICK: usize = 1024;
+
+struct ServerStructure {
+    name: String,
+    sx: usize,
+    sy: usize,
+    sz: usize,
+    blocks: Vec<u8>,
+}
+
+impl ServerStructure {
+    #[inline]
+    fn get(&self, x: usize, y: usize, z: usize) -> u8 {
+        self.blocks[x + self.sx * (z + self.sz * y)]
+    }
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    data.get(off..off + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Lee una estructura `.mcstruct` (MCFS v1 RLE) para colocarla en vivo.
+fn load_mcstruct(path: &Path) -> Result<ServerStructure, String> {
+    let data = std::fs::read(path)
+        .map_err(|e| format!("no se pudo leer '{}': {}", path.display(), e))?;
+    if data.len() < 24 || &data[0..4] != STRUCT_MAGIC {
+        return Err(format!("'{}' no es una estructura .mcstruct válida", path.display()));
+    }
+    let ver = u16::from_le_bytes([data[4], data[5]]);
+    if ver != 1 {
+        return Err(format!("versión de .mcstruct no soportada: {}", ver));
+    }
+    let sx = read_u32_le(&data, 6).ok_or("estructura truncada")? as usize;
+    let sy = read_u32_le(&data, 10).ok_or("estructura truncada")? as usize;
+    let sz = read_u32_le(&data, 14).ok_or("estructura truncada")? as usize;
+    if sx == 0 || sy == 0 || sz == 0 || sx > 1024 || sy > 1024 || sz > 1024 {
+        return Err("dimensiones de estructura inválidas".into());
+    }
+    let mut off = 18usize;
+    let nlen = u16::from_le_bytes([*data.get(off).ok_or("estructura truncada")?, *data.get(off + 1).ok_or("estructura truncada")?]) as usize;
+    off += 2;
+    if off + nlen + 4 > data.len() {
+        return Err("estructura truncada (nombre/total)".into());
+    }
+    let name = String::from_utf8_lossy(&data[off..off + nlen]).to_string();
+    off += nlen;
+    let total = read_u32_le(&data, off).ok_or("estructura truncada")? as usize;
+    off += 4;
+    let expected = sx
+        .checked_mul(sy)
+        .and_then(|v| v.checked_mul(sz))
+        .ok_or("dimensiones de estructura desbordadas")?;
+    if total != expected || total > MAX_STRUCTURE_CELLS {
+        return Err(format!(
+            "estructura demasiado grande o inconsistente ({} celdas; máx {})",
+            total, MAX_STRUCTURE_CELLS
+        ));
+    }
+    let mut blocks = Vec::with_capacity(total);
+    while blocks.len() < total {
+        if off + 5 > data.len() {
+            return Err("estructura truncada (RLE)".into());
+        }
+        let run = read_u32_le(&data, off).ok_or("estructura truncada (RLE)")? as usize;
+        let block = data[off + 4];
+        off += 5;
+        if run == 0 || blocks.len() + run > total {
+            return Err("RLE de estructura inválido".into());
+        }
+        if block > MAX_BLOCK_ID {
+            return Err(format!("bloque inválido en estructura: {}", block));
+        }
+        blocks.extend(std::iter::repeat(block).take(run));
+    }
+    Ok(ServerStructure { name, sx, sy, sz, blocks })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlaceRequest {
+    raw: bool,
+    include_air: bool,
+    clear: bool,
+    foundation: bool,
+    foundation_block: u8,
+    depth: i32,
+    /// Posición explícita: (x,z) o (x,y,z). `None` = auto sobre el terreno.
+    pos: Option<(i32, i32, i32)>,
+    pos_xz: Option<(i32, i32)>,
+}
+
+fn parse_place_block(raw: &str) -> Option<u8> {
+    if let Ok(v) = raw.parse::<i32>() {
+        return if (0..=MAX_BLOCK_ID as i32).contains(&v) {
+            Some(v as u8)
+        } else {
+            None
+        };
+    }
+    let key: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let id = match key.as_str() {
+        "stone" | "piedra" => 1,
+        "grassblock" | "grass" | "hierba" => 2,
+        "dirt" | "tierra" => 3,
+        "cobblestone" | "adoquin" | "adoquines" => 4,
+        "oakplanks" | "planks" | "tablones" => 5,
+        "oaklog" | "log" => 6,
+        "sand" | "arena" => 8,
+        "gravel" | "grava" => 9,
+        "glass" | "vidrio" => 10,
+        "stonebricks" | "stonebrick" | "ladrillopiedra" => 109,
+        "mossystonebricks" | "mossystonebrick" => 193,
+        "sandstone" | "arenisca" => 182,
+        "clay" | "arcilla" => 185,
+        "bricks" | "brick" | "ladrillos" => 186,
+        "obsidian" | "obsidiana" => 33,
+        "endstone" => 110,
+        "wool" | "whitewool" => 20,
+        "blackwool" => 181,
+        "redwool" => 180,
+        "bluewool" => 177,
+        "lightgraywool" => 174,
+        "yellowwool" => 170,
+        "snowblock" | "nieve" => 141,
+        "ice" | "hielo" => 190,
+        _ => return None,
+    };
+    Some(id)
+}
+
+/// Parsea los argumentos de `place` (comunes a consola y chat `/place`).
+fn parse_place_args(rest: &str) -> Result<(String, PlaceRequest), String> {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.is_empty() {
+        return Err("Uso: place <archivo.mcstruct> <x> <z> [--y N] | <x> <y> <z> [opciones]".into());
+    }
+    let file = toks[0].to_string();
+    let mut raw = false;
+    let mut include_air = false;
+    let mut clear = true;
+    let mut foundation = true;
+    let mut foundation_block = 109u8; // Stone Brick
+    let mut depth = 32i32;
+    let mut y_opt: Option<i32> = None;
+    let mut nums: Vec<i32> = Vec::new();
+    let mut i = 1usize;
+    while i < toks.len() {
+        let t = toks[i];
+        match t {
+            "--raw" => raw = true,
+            "--air" => include_air = true,
+            "--no-clear" => clear = false,
+            "--no-foundation" => foundation = false,
+            "--clear" => clear = true,
+            "--foundation" => foundation = true,
+            "--foundation-block" => {
+                i += 1;
+                let v = toks.get(i).ok_or("falta valor para --foundation-block")?;
+                foundation_block = parse_place_block(v)
+                    .ok_or_else(|| format!("bloque de cimentación desconocido: '{}'", v))?;
+            }
+            "--foundation-block=" => return Err("falta valor para --foundation-block".into()),
+            "--depth" => {
+                i += 1;
+                let v = toks.get(i).ok_or("falta valor para --depth")?;
+                depth = v.parse::<i32>().map_err(|_| "profundidad inválida")?.clamp(0, 128);
+            }
+            "--y" => {
+                i += 1;
+                let v = toks.get(i).ok_or("falta valor para --y")?;
+                y_opt = Some(v.parse::<i32>().map_err(|_| "y inválida")?);
+            }
+            _ if t.starts_with("--foundation-block=") => {
+                let v = &t["--foundation-block=".len()..];
+                foundation_block = parse_place_block(v)
+                    .ok_or_else(|| format!("bloque de cimentación desconocido: '{}'", v))?;
+            }
+            _ if t.starts_with("--depth=") => {
+                depth = t["--depth=".len()..]
+                    .parse::<i32>()
+                    .map_err(|_| "profundidad inválida")?
+                    .clamp(0, 128);
+            }
+            _ if t.starts_with("--y=") => {
+                y_opt = Some(
+                    t["--y=".len()..]
+                        .parse::<i32>()
+                        .map_err(|_| "y inválida")?,
+                );
+            }
+            _ if t.starts_with("--") => return Err(format!("opción desconocida: {}", t)),
+            _ => {
+                let n = t
+                    .parse::<i32>()
+                    .map_err(|_| format!("coordenada inválida: '{}'", t))?;
+                nums.push(n);
+            }
+        }
+        i += 1;
+    }
+    let (pos, pos_xz) = match (nums.as_slice(), y_opt) {
+        ([x, y, z], None) => (Some((*x, *y, *z)), None),
+        ([x, z], Some(y)) => (Some((*x, y, *z)), None),
+        ([_x, _y, _z], Some(_)) => {
+            return Err("indica y como tercer número o con --y, no ambos".into());
+        }
+        ([x, z], None) => (None, Some((*x, *z))),
+        _ => return Err("coordenadas inválidas: usa <x> <z> o <x> <y> <z>".into()),
+    };
+    Ok((
+        file,
+        PlaceRequest {
+            raw,
+            include_air,
+            clear: if raw { false } else { clear },
+            foundation: if raw { false } else { foundation },
+            foundation_block,
+            depth,
+            pos,
+            pos_xz,
+        },
+    ))
+}
+
 struct ServerState {
     listener: TcpListener,
     seed: u32,
@@ -3407,6 +3722,9 @@ struct ServerState {
     mob_snapshot: Option<Vec<u8>>,
     /// Sesión del anfitrión autoritativo actual (propietario conectado).
     host_id: Option<u32>,
+    /// Cola de ediciones de `place` pendientes de difundir a los clientes
+    /// (se envían por lotes en los ticks para no desbordar los buffers).
+    pending_block_broadcasts: VecDeque<BlockEdit>,
 }
 
 fn weather_kind_at(seed: u32, total_ticks: u64) -> u8 {
@@ -3625,6 +3943,7 @@ impl ServerState {
             next_drop_id,
             mob_snapshot: None,
             host_id: None,
+            pending_block_broadcasts: VecDeque::new(),
         })
     }
 
@@ -4834,6 +5153,7 @@ impl ServerState {
         self.world_time = save.world_time;
         self.total_ticks = save.total_ticks;
         self.edits = save.edits;
+        self.pending_block_broadcasts.clear();
         self.inventories = save.inventories;
         self.profiles = save.profiles;
         self.accounts = save.accounts;
@@ -4882,7 +5202,7 @@ impl ServerState {
         let reply = |s: &mut Self, msg: String| s.send_system_to(ci, &msg);
         match cmd.as_str() {
             "help" => {
-                let msg = "Comandos: /help, /list, /seed, /motd, /me <texto>, /msg <jugador> <texto>, /team <create|join|leave|list>, /t <mensaje>, /time [get|set <tick>|add <n>], /weather <clear|rain|storm>, /tp <jugador> <x> <y> <z>, /kick <jugador> [motivo], /mute, /unmute, /ban, /pardon, /op <nombre> [rol], /deop, /whitelist, /save, /backup, /restore [copia], /stop.";
+                let msg = "Comandos: /help, /list, /seed, /motd, /me <texto>, /msg <jugador> <texto>, /team <create|join|leave|list>, /t <mensaje>, /time [get|set <tick>|add <n>], /weather <clear|rain|storm>, /tp <jugador> <x> <y> <z>, /place <archivo.mcstruct> <x> <z>, /kick <jugador> [motivo], /mute, /unmute, /ban, /pardon, /op <nombre> [rol], /deop, /whitelist, /save, /backup, /restore [copia], /stop.";
                 reply(self, msg.into());
             }
             "list" => {
@@ -5175,6 +5495,14 @@ impl ServerState {
                 println!("[servidor] cuenta '{}' restablecida (credenciales borradas)", target);
                 reply(self, format!("Cuenta '{}' restablecida: el próximo ingreso la registrará de nuevo.", target));
             }
+            "place" => {
+                if !need(Role::Admin) {
+                    reply(self, "Sin permiso: /place requiere rol admin o propietario.".into());
+                    return;
+                }
+                let msg = self.place_structure_command(rest, true);
+                reply(self, msg);
+            }
             "save" => {
                 if !need(Role::Admin) {
                     reply(self, "Sin permiso: /save requiere rol admin o propietario.".into());
@@ -5219,6 +5547,327 @@ impl ServerState {
         }
     }
 
+    /// `true` si el bloque cuenta como sólido para la superficie del
+    /// terreno (ignora aire, fluidos, plantas y decoración no sólida).
+    fn terrain_solidish(id: u8) -> bool {
+        if id == 0 || (21..=32).contains(&id) {
+            return false;
+        }
+        !matches!(
+            id,
+            16 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59 | 60..=63 | 100 | 101 | 107
+                | 111 | 112 | 113 | 115 | 121 | 122 | 127 | 140 | 143..=153
+                | 157..=159 | 162..=165
+        )
+    }
+
+    /// Altura del bloque sólido superior real de una columna teniendo en
+    /// cuenta el terreno predeterminado y las ediciones existentes del
+    /// servidor. `col_edits` contiene las ediciones (y->bloque) de esa
+    /// columna dentro del footprint.
+    fn effective_column_top(
+        seed: u32,
+        x: i32,
+        z: i32,
+        col_edits: Option<&std::collections::BTreeMap<i32, u8>>,
+    ) -> i32 {
+        let predicted = predict_terrain_surface_y(seed, x, z);
+        let mut y = (NET_WORLD_HEIGHT - 1).max(predicted);
+        // No hace falta empezar por encima del sólido editado más alto.
+        let mut top_candidate = predicted;
+        if let Some(ed) = col_edits {
+            for (&ey, &eb) in ed.iter().rev() {
+                if ey <= top_candidate {
+                    break;
+                }
+                if Self::terrain_solidish(eb) {
+                    top_candidate = ey;
+                    break;
+                }
+            }
+        }
+        y = y.min(NET_WORLD_HEIGHT - 1);
+        let _ = y;
+        // Buscar hacia abajo desde el máximo sólido candidato.
+        let mut yy = top_candidate;
+        while yy > 0 {
+            let block = match col_edits.and_then(|m| m.get(&yy)) {
+                Some(&b) => b,
+                None => {
+                    if yy <= predicted {
+                        1 // STONE (bloque de terreno)
+                    } else {
+                        0 // AIR
+                    }
+                }
+            };
+            if Self::terrain_solidish(block) {
+                return yy;
+            }
+            yy -= 1;
+        }
+        0
+    }
+
+    /// Coloca una estructura `.mcstruct` en el servidor en vivo aplicando
+    /// ediciones autoritativas (y guardándolas en el MRSV). Sin coordenada Y
+    /// calcula la altura mediana del terreno del footprint y adapta: limpia
+    /// el volumen a aire y rellena cimientos bajo la base.
+    fn place_structure_command(&mut self, args: &str, chat_restricted: bool) -> String {
+        let (file, req) = match parse_place_args(args) {
+            Ok(v) => v,
+            Err(e) => return format!("Error: {}", e),
+        };
+        let path = if chat_restricted {
+            if file.contains('/') || file.contains('\\') || file.contains("..") || !file.to_ascii_lowercase().ends_with(".mcstruct") {
+                return "Error: en chat usa solo el nombre de un .mcstruct de la carpeta 'estructuras/' (sin rutas)".into();
+            }
+            Path::new("estructuras").join(&file)
+        } else {
+            let direct = PathBuf::from(&file);
+            if direct.exists() {
+                direct
+            } else {
+                Path::new("estructuras").join(&file)
+            }
+        };
+        let st = match load_mcstruct(&path) {
+            Ok(s) => s,
+            Err(e) => return format!("Error: {}", e),
+        };
+        let sx = st.sx as i32;
+        let sy = st.sy as i32;
+        let sz = st.sz as i32;
+        if sy > NET_WORLD_HEIGHT {
+            return format!("Error: la estructura mide {} de alto y el mundo solo {} capas", sy, NET_WORLD_HEIGHT);
+        }
+        let (ox, oz, explicit_y) = if let Some((x, y, z)) = req.pos {
+            (x, z, Some(y))
+        } else if let Some((x, z)) = req.pos_xz {
+            (x, z, None)
+        } else {
+            return "Error: coordenadas inválidas".into();
+        };
+        if ox < -1_000_000 || oz < -1_000_000 || ox > 1_000_000 || oz > 1_000_000 {
+            return "Error: coordenadas fuera del rango del servidor".into();
+        }
+        if ox.checked_add(sx).is_none() || oz.checked_add(sz).is_none() {
+            return "Error: coordenadas desbordadas".into();
+        }
+        let x0 = ox;
+        let x1 = ox + sx;
+        let z0 = oz;
+        let z1 = oz + sz;
+        // Ediciones existentes por columna dentro del footprint.
+        let mut col_edits: HashMap<(i32, i32), std::collections::BTreeMap<i32, u8>> = HashMap::new();
+        for (&(dim, ex, ey, ez), se) in self.edits.iter() {
+            if dim == 0 && ex >= x0 && ex < x1 && ez >= z0 && ez < z1 && ey >= 0 && ey < NET_WORLD_HEIGHT {
+                col_edits
+                    .entry((ex, ez))
+                    .or_default()
+                    .insert(ey, se.block);
+            }
+        }
+        // Altura del terreno real por columna del footprint.
+        let mut heights: Vec<i32> = Vec::with_capacity((sx * sz) as usize);
+        for z in z0..z1 {
+            for x in x0..x1 {
+                heights.push(Self::effective_column_top(
+                    self.seed,
+                    x,
+                    z,
+                    col_edits.get(&(x, z)),
+                ));
+            }
+        }
+        let mut sorted = heights.clone();
+        sorted.sort_unstable();
+        let terrain_min = sorted.first().copied().unwrap_or(0);
+        let terrain_max = sorted.last().copied().unwrap_or(0);
+        let median = sorted[sorted.len() / 2];
+        let base_y = match explicit_y {
+            Some(y) => y,
+            None => auto_base_y(median, sy),
+        };
+        if base_y < 0 || base_y + sy > NET_WORLD_HEIGHT {
+            return format!(
+                "Error: la estructura en y={}..{} sale del mundo (0..{})",
+                base_y,
+                base_y + sy - 1,
+                NET_WORLD_HEIGHT - 1
+            );
+        }
+        let mut changes: std::collections::BTreeMap<(i32, i32, i32), u8> =
+            std::collections::BTreeMap::new();
+        let mut put = |x: i32, y: i32, z: i32, b: u8| {
+            if y >= 0 && y < NET_WORLD_HEIGHT {
+                changes.insert((x, y, z), b);
+            }
+        };
+        // Bloques actuales (terreno + ediciones) para saber si hay que limpiar.
+        let current_block = |x: i32, y: i32, z: i32| -> u8 {
+            if let Some(m) = col_edits.get(&(x, z)) {
+                if let Some(&b) = m.get(&y) {
+                    return b;
+                }
+            }
+            let idx = (x - x0) + (z - z0) * sx;
+            let h = heights.get(idx as usize).copied().unwrap_or(0);
+            if y <= h { 1 } else { 0 }
+        };
+        if req.raw {
+            for ly in 0..sy {
+                for lz in 0..sz {
+                    for lx in 0..sx {
+                        let b = st.get(lx as usize, ly as usize, lz as usize);
+                        if b == 0 && !req.include_air {
+                            continue;
+                        }
+                        put(x0 + lx, base_y + ly, z0 + lz, b);
+                    }
+                }
+            }
+        } else {
+            // Cimientos bajo la base: de la superficie del terreno hasta base_y-1.
+            if req.foundation {
+                let floor_limit = (base_y - req.depth.max(0)).max(0);
+                for z in z0..z1 {
+                    for x in x0..x1 {
+                        let idx = (x - x0) + (z - z0) * sx;
+                        let h = heights.get(idx as usize).copied().unwrap_or(0);
+                        let mut y = h + 1;
+                        if y < 1 {
+                            y = 1;
+                        }
+                        let start = y.max(floor_limit);
+                        let mut yy = start;
+                        while yy < base_y {
+                            put(x, yy, z, req.foundation_block);
+                            yy += 1;
+                        }
+                    }
+                }
+            }
+            // Volumen de la estructura: limpiar bloques existentes en el
+            // footprint y colocar los bloques no-AIR.
+            for ly in 0..sy {
+                for lz in 0..sz {
+                    for lx in 0..sx {
+                        let wx = x0 + lx;
+                        let wz = z0 + lz;
+                        let wy = base_y + ly;
+                        let b = st.get(lx as usize, ly as usize, lz as usize);
+                        if b != 0 {
+                            put(wx, wy, wz, b);
+                        } else if req.clear && current_block(wx, wy, wz) != 0 {
+                            put(wx, wy, wz, 0);
+                        }
+                    }
+                }
+            }
+        }
+        // Descartar ediciones que no cambian nada respecto al estado actual.
+        changes.retain(|&(x, y, z), &mut b| match self.edits.get(&(0, x, y, z)) {
+            Some(se) => se.block != b,
+            None => !(b == 0 && current_block(x, y, z) == 0),
+        });
+        if changes.is_empty() {
+            return format!(
+                "Estructura '{}' ya estaba aplicada en ({}, {}, {}) sin cambios",
+                st.name, x0, base_y, z0
+            );
+        }
+        if changes.len() > MAX_STRUCTURE_EDITS {
+            return format!(
+                "Error: la colocación requiere {} ediciones (máx {}); usa --no-clear, --no-foundation o una estructura menor",
+                changes.len(),
+                MAX_STRUCTURE_EDITS
+            );
+        }
+        let total_changes = changes.len();
+        let mut affected_containers: Vec<(i32, i32, i32)> = Vec::new();
+        let has_ready = self.ready_count() > 0;
+        let mut broadcasts: Vec<BlockEdit> = Vec::with_capacity(changes.len());
+        for (&(x, y, z), &b) in &changes {
+            if self.containers.contains_key(&(x, y, z)) {
+                affected_containers.push((x, y, z));
+            }
+            self.edits.insert(
+                (0, x, y, z),
+                StoredEdit {
+                    block: b,
+                    variant: 0,
+                },
+            );
+            let edit = BlockEdit {
+                x,
+                y,
+                z,
+                block: b,
+                variant: 0,
+                dim: 0,
+            };
+            if has_ready {
+                self.pending_block_broadcasts.push_back(edit);
+            }
+            broadcasts.push(edit);
+        }
+        // Los clientes que aún están recibiendo el snapshot inicial deben
+        // enterarse también de las ediciones colocadas durante el join.
+        for c in self.clients.iter_mut() {
+            if c.joined && !c.ready && !c.closing {
+                c.pending_edits.extend(broadcasts.iter().copied());
+            }
+        }
+        for pos in affected_containers {
+            self.remove_container_at(pos);
+        }
+        self.dirty_save = true;
+        let save_note = match self.save_now(false) {
+            Ok(()) => "",
+            Err(_) => " (no se pudo guardar en disco ahora)",
+        };
+        let mode = if req.raw {
+            "sin adaptar (--raw)".to_string()
+        } else {
+            format!(
+                "adaptada al terreno (base y={}, alturas terreno {}..{}, cimientos {}, limpieza {})",
+                base_y,
+                terrain_min,
+                terrain_max,
+                if req.foundation { format!("bloque #{} prof {}", req.foundation_block, req.depth.max(0)) } else { "no".into() },
+                if req.clear { "sí" } else { "no" }
+            )
+        };
+        format!(
+            "Estructura '{}' {}×{}×{} colocada en ({}, {}, {}) — {} ediciones en cola de envío — {}{}",
+            st.name, sx, sy, sz, x0, base_y, z0, total_changes, mode, save_note
+        )
+    }
+
+    fn flush_pending_block_broadcasts(&mut self) {
+        if self.pending_block_broadcasts.is_empty() {
+            return;
+        }
+        if self.ready_count() == 0 {
+            // Sin clientes listos: los que estén entrando ya recibieron las
+            // ediciones añadidas a su cola y los futuros las leerán del
+            // snapshot de `self.edits`; no hace falta conservar la cola.
+            self.pending_block_broadcasts.clear();
+            return;
+        }
+        let n = self
+            .pending_block_broadcasts
+            .len()
+            .min(BLOCK_BROADCASTS_PER_TICK);
+        let batch: Vec<BlockEdit> = self.pending_block_broadcasts.drain(..n).collect();
+        for e in batch {
+            let mut p = Vec::with_capacity(12);
+            push_edit(&mut p, &e);
+            self.queue_to_ready(S_BLOCK, &p);
+        }
+    }
+
     fn execute_console_command(&mut self, line: &str) -> String {
         let line = line.trim();
         if line.is_empty() {
@@ -5230,7 +5879,7 @@ impl ServerState {
         };
         let cmd = cmd_raw.to_ascii_lowercase();
         let out = match cmd.as_str() {
-            "help" | "?" => "Comandos de consola: list, status, say <texto>, seed, motd <texto>, time [get|set ...], weather <clear|rain|storm>, difficulty <peaceful|easy|normal|hard>, pvp <on|off>, kick <jugador> [motivo], ban <jugador> [motivo], pardon <jugador>, mute/unmute <jugador>, op <jugador> [player|mod|admin|owner], deop <jugador>, reset <jugador>, whitelist [on|off|add|remove|list], save, backup, restore [copia|latest], stop.".to_string(),
+            "help" | "?" => "Comandos de consola: list, status, say <texto>, seed, motd <texto>, time [get|set ...], weather <clear|rain|storm>, difficulty <peaceful|easy|normal|hard>, pvp <on|off>, kick <jugador> [motivo], ban <jugador> [motivo], pardon <jugador>, mute/unmute <jugador>, op <jugador> [player|mod|admin|owner], deop <jugador>, reset <jugador>, whitelist [on|off|add|remove|list], place <archivo.mcstruct> <x> <z> [--raw --air --no-clear --no-foundation --foundation-block N --depth N --y N], save, backup, restore [copia|latest], stop.".to_string(),
             "list" => {
                 let mut parts = Vec::new();
                 for c in self.clients.iter().filter(|c| c.joined && !c.closing) {
@@ -5393,6 +6042,7 @@ impl ServerState {
             "whitelist" | "wl" => self
                 .execute_whitelist_action(rest)
                 .unwrap_or_else(|e| format!("Error: {}", e)),
+            "place" => self.place_structure_command(rest, false),
             "save" => match self.save_now(true) {
                 Ok(()) => "Mundo guardado".into(),
                 Err(e) => format!("Error al guardar: {}", e),
@@ -5470,6 +6120,7 @@ impl ServerState {
         }
         self.time_dirty = true;
         self.process_console();
+        self.flush_pending_block_broadcasts();
         self.pump_joining_clients();
         // Ticks autoritativos de contenedores (hornos, brewing, jukeboxes).
         let mut changed_containers: Vec<NetContainer> = Vec::new();
@@ -9316,6 +9967,231 @@ mod tests {
         assert!(msg.contains("ERROR DE VERSIÓN"), "mensaje: {}", msg);
         assert!(msg.contains("cliente MineRust v0.0.0-vieja"), "mensaje: {}", msg);
         assert!(msg.contains(&format!("servidor MineRust v{}", GAME_VERSION)), "mensaje: {}", msg);
+    }
+
+    fn write_mcstruct_test(
+        path: &Path,
+        name: &str,
+        sx: usize,
+        sy: usize,
+        sz: usize,
+        blocks: &[u8],
+    ) {
+        assert_eq!(blocks.len(), sx * sy * sz);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MCFS");
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(sx as u32).to_le_bytes());
+        out.extend_from_slice(&(sy as u32).to_le_bytes());
+        out.extend_from_slice(&(sz as u32).to_le_bytes());
+        let nb = name.as_bytes();
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        let mut i = 0usize;
+        while i < blocks.len() {
+            let b = blocks[i];
+            let mut j = i + 1;
+            while j < blocks.len() && blocks[j] == b {
+                j += 1;
+            }
+            out.extend_from_slice(&((j - i) as u32).to_le_bytes());
+            out.push(b);
+            i = j;
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn test_house_mcstruct(blocks: &mut [u8]) {
+        let sx = 4usize;
+        let sz = 4usize;
+        let idx = |x: usize, y: usize, z: usize| x + sx * (z + sz * y);
+        for z in 0..4 {
+            for x in 0..4 {
+                blocks[idx(x, 0, z)] = if (x % 2 == 0) == (z % 2 == 0) { 186 } else { 109 };
+                let ring = x == 0 || x == 3 || z == 0 || z == 3;
+                if ring {
+                    blocks[idx(x, 1, z)] = if (x + z) % 2 == 0 { 10 } else { 109 };
+                    blocks[idx(x, 2, z)] = 109;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parseo_place_y_bloques() {
+        let (file, req) = parse_place_args("torre.mcstruct 10 20").unwrap();
+        assert_eq!(file, "torre.mcstruct");
+        assert_eq!(req.pos_xz, Some((10, 20)));
+        assert_eq!(req.pos, None);
+        assert!(!req.raw && !req.include_air && req.clear && req.foundation);
+        assert_eq!(req.foundation_block, 109);
+        assert_eq!(req.depth, 32);
+
+        let (_, req) = parse_place_args(
+            "casa.mcstruct 5 40 12 --depth=6 --foundation-block cobblestone --no-clear",
+        )
+        .unwrap();
+        assert_eq!(req.pos, Some((5, 40, 12)));
+        assert_eq!(req.depth, 6);
+        assert_eq!(req.foundation_block, 4);
+        assert!(!req.clear && req.foundation);
+
+        let (_, req) = parse_place_args(
+            "casa.mcstruct --y 50 7 9 --raw --air --foundation-block=bricks",
+        )
+        .unwrap();
+        assert_eq!(req.pos, Some((7, 50, 9)));
+        assert!(req.raw && req.include_air && !req.clear && !req.foundation);
+        assert_eq!(req.foundation_block, 186);
+
+        let (_, req) = parse_place_args("x.mcstruct 1 2 3 --foundation").unwrap();
+        assert!(req.foundation);
+        for bad in [
+            "",
+            "solo.mcstruct",
+            "x.mcstruct 1",
+            "x.mcstruct 1 2 3 --y 4",
+            "x.mcstruct 1 2 3 --desconocido",
+            "x.mcstruct 1 2 3 --foundation-block nada",
+            "x.mcstruct 1 2 3 --depth nope",
+        ] {
+            assert!(parse_place_args(bad).is_err(), "debe fallar: {}", bad);
+        }
+        assert_eq!(parse_place_block("Stone Brick"), Some(109));
+        assert_eq!(parse_place_block("obsidiana"), Some(33));
+        assert_eq!(parse_place_block("196"), Some(196));
+        assert_eq!(parse_place_block("197"), None);
+        // Base automática: nunca bajo el nivel del mar y sin salir del mundo.
+        assert_eq!(auto_base_y(10, 30), 19);
+        assert_eq!(auto_base_y(22, 40), 23);
+        assert_eq!(auto_base_y(10, 120), 8); // 128 - 120 = 8
+    }
+
+    #[test]
+    fn consola_place_adapta_al_terreno_difunde_y_persiste() {
+        let save = tmp_file("place");
+        cleanup_save(&save);
+        let sf = tmp_file("place_struct");
+        let mut blocks = vec![0u8; 4 * 3 * 4];
+        test_house_mcstruct(&mut blocks);
+        write_mcstruct_test(&sf, "Torre Prueba", 4, 3, 4, &blocks);
+
+        let srv = LocalServer::start(
+            "127.0.0.1",
+            0,
+            Some(1337),
+            4,
+            Some(save.clone()),
+            "test",
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", srv.addr.port());
+        let mut ana = NetClient::new();
+        ana.connect_with_password(&addr, "Ana", "clave-a").unwrap();
+        let (info_a, edits0) = wait_joined(&mut ana, Duration::from_secs(3)).unwrap();
+        assert_eq!(info_a.role, Role::Owner);
+        assert!(edits0.is_empty());
+
+        // Colocación explícita con cimientos de profundidad limitada.
+        let cmd = format!(
+            "place {} 70 70 --y 70 --depth 8 --foundation-block cobblestone",
+            sf.display()
+        );
+        srv.console_sender().send(cmd).unwrap();
+        let mut got: HashMap<(i32, i32, i32), u8> = HashMap::new();
+        wait_until(&mut ana, Duration::from_secs(3), |c| {
+            for e in c.poll() {
+                if let NetEvent::Block(e) = e {
+                    got.insert((e.x, e.y, e.z), e.block);
+                }
+            }
+            got.contains_key(&(70, 62, 70)) && got.contains_key(&(73, 72, 73))
+        });
+        assert_eq!(got.get(&(70, 70, 70)), Some(&186), "suelo de la estructura");
+        assert_eq!(got.get(&(73, 72, 73)), Some(&109), "esquina superior");
+        assert_eq!(got.get(&(70, 69, 70)), Some(&4), "cimiento superior");
+        assert_eq!(got.get(&(70, 62, 70)), Some(&4), "cimiento profundidad 8");
+        assert!(!got.contains_key(&(70, 61, 70)), "no rellena más allá de --depth");
+        let foundation_edits = got
+            .iter()
+            .filter(|((_, y, _), b)| *y < 70 && **b == 4)
+            .count();
+        assert_eq!(foundation_edits, 8 * 16, "16 columnas × 8 capas");
+        // El interior de la planta queda limpio (no se escriben bloques de relleno).
+        assert_eq!(got.get(&(71, 71, 71)), None);
+
+        // Colocación automática: base = mediana de alturas del terreno + 1.
+        let cmd2 = format!("place {} 80 60 --no-foundation", sf.display());
+        srv.console_sender().send(cmd2).unwrap();
+        let mut hs: Vec<i32> = Vec::new();
+        for z in 60..64 {
+            for x in 80..84 {
+                hs.push(predict_terrain_surface_y(1337, x, z));
+            }
+        }
+        hs.sort_unstable();
+        let base_y = hs[hs.len() / 2] + 1;
+        let mut got2: HashMap<(i32, i32, i32), u8> = HashMap::new();
+        wait_until(&mut ana, Duration::from_secs(3), |c| {
+            for e in c.poll() {
+                if let NetEvent::Block(e) = e {
+                    got2.insert((e.x, e.y, e.z), e.block);
+                }
+            }
+            got2.contains_key(&(80, base_y, 60))
+        });
+        assert_eq!(got2.get(&(80, base_y, 60)), Some(&186));
+        assert!(!got2.contains_key(&(80, base_y - 1, 60)), "--no-foundation");
+
+        // Un cliente que entra después recibe todas las ediciones (S_EDITS).
+        let mut beto = NetClient::new();
+        beto.connect(&addr, "Beto").unwrap();
+        let (_info_b, edits) = wait_joined(&mut beto, Duration::from_secs(3)).unwrap();
+        assert!(edits
+            .iter()
+            .any(|e| (e.x, e.y, e.z) == (70, 70, 70) && e.block == 186));
+        assert!(edits
+            .iter()
+            .any(|e| (e.x, e.y, e.z) == (70, 69, 70) && e.block == 4));
+        assert!(edits
+            .iter()
+            .any(|e| (e.x, e.y, e.z) == (80, base_y, 60) && e.block == 186));
+
+        // El guardado MRSV ya contiene las ediciones colocadas.
+        let loaded = load_server_save(&save).unwrap().expect("guardado del servidor");
+        assert_eq!(
+            loaded.edits.get(&(0, 70, 70, 70)).map(|e| e.block),
+            Some(186)
+        );
+        assert_eq!(
+            loaded.edits.get(&(0, 70, 62, 70)).map(|e| e.block),
+            Some(4)
+        );
+        assert_eq!(
+            loaded.edits.get(&(0, 80, base_y, 60)).map(|e| e.block),
+            Some(186)
+        );
+
+        // Chat: /place exige rol admin; el propietario recibe el uso si faltan args.
+        beto.send_chat("/place torre.mcstruct 10 10");
+        let beto_denied = wait_until(&mut beto, Duration::from_secs(2), |c| {
+            let _ = c.poll();
+            c.chat_log().iter().any(|(id, t)| *id == 0 && t.contains("Sin permiso"))
+        });
+        assert!(beto_denied, "un jugador normal no puede usar /place");
+        ana.send_chat("/place");
+        let usage = wait_until(&mut ana, Duration::from_secs(2), |c| {
+            let _ = c.poll();
+            c.chat_log().iter().any(|(id, t)| *id == 0 && t.contains("Uso: place"))
+        });
+        assert!(usage, "el propietario/admin recibe el uso de /place");
+
+        beto.disconnect();
+        ana.disconnect();
+        drop(srv);
+        cleanup_save(&save);
+        let _ = std::fs::remove_file(&sf);
     }
 
     #[test]
