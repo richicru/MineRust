@@ -11,7 +11,7 @@
 //!   Skeleton, Creeper, Spider).
 //! - Drops de la época 1.0 (p.ej. la Araña SOLO suelta Hilos; el Spider
 //!   Eye es de 1.9pre2 y NO existe aquí).
-//! - Daño de espadas 1.0 (madera 4, piedra 6, hierro 8, diamante 10).
+//! - Daño de espadas 1.0 (madera 4, piedra 5, hierro 6, diamante 7).
 //! - Creeper: mecha de 30 ticks (1.5 s), potencia 3, daño máximo Normal 49.
 //! - Cría con Trigo (Beta 1.9pr2), esquilar con Tijeras (2–4 de lana).
 //! - Los no-muertos (zombie/esqueleto) arden con sol ≥15° y cielo abierto.
@@ -6399,7 +6399,7 @@ mod tests {
         let mut drops = DropManager::new();
         let gy = w.height_at(96, 96);
         let y = gy as f32 + 1.0;
-        // Zombie: 20 HP; espada de diamante (10) dos veces.
+        // Zombie: 20 HP; dos golpes de prueba de 10 HP (enfriamiento).
         let z = mgr.spawn_at(MobKind::Zombie, vec3(94.5, y, 98.5));
         assert!(!mgr.hit_mob(z, 10, Vec3::ZERO, &mut drops, 0));
         assert_eq!(mgr.get(z).unwrap().health, 10);

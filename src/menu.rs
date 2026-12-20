@@ -2116,6 +2116,7 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
             boot.net.disconnect();
             boot.world.net_client_mode = false;
             let _ = boot.world.drain_net_outbox();
+            boot.net_pending_edits.clear();
             boot.mp_lan = None;
             boot.mp_status = "Desconectado del servidor.".to_string();
             boot.chat_open = false;

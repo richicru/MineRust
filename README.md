@@ -56,8 +56,10 @@ incluye ningún recurso de Mojang/Microsoft.
   interpola posición y yaw entre ticks (con snap en teletransportes); al
   recibir un golpe tienen **animación de daño** (tinte rojo, squash e
   inclinación hacia atrás en la dirección del empuje) y **retroceso físico**
-  suave con fricción.
-- **Multijugador Fase 1 (protocolo v4 cifrado)**: servidor dedicado
+  suave con fricción. Las espadas de madera/piedra/hierro/diamante hacen
+  4/5/6/7 HP (Minecraft 1.0) y los picos respetan los niveles de cosecha
+  clásicos (hierro y lapislázuli: piedra+; oro y diamante: hierro+).
+- **Multijugador Fase 1 (protocolo v5 cifrado)**: servidor dedicado
   **headless** (`minerust-servidor`, sin ventana ni OpenGL; `./jugar.sh --server`),
   opción **Crear servidor y jugar** en el menú Multijugador y conexión por
   **IP:puerto** o invitación `minerust://`, con pegado multiplataforma
@@ -80,7 +82,10 @@ incluye ningún recurso de Mojang/Microsoft.
   servidor**, **drops con id del servidor** (incluidos los de muerte) y
   **mobs, proyectiles y orbes de XP** mediante un **anfitrión autoritativo
   explícito** con instantáneas a 20 Hz y acciones reenviadas para invitados.
-  Los jugadores remotos tienen **skin básica
+  El **PvP** (clic izquierdo con alcance) se valida en el servidor (PvP activo,
+  objetivo conectado, misma dimensión y distancia) y aplica daño de armadura,
+  retroceso y Fire Aspect/Sharpness/Fuerza; con `pvp=false` no se ofrece ni
+  daña. Los jugadores remotos tienen **skin básica
   original** con cara por defecto, **nombre encima de la cabeza**, orientación
   según hacia dónde miran y **brazos/piernas articulados** que se balancean al
   andar y con mayor amplitud al esprintar.
@@ -160,9 +165,9 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **746/746**
-> (728 del juego + 18 de red/cripto), `selftest_bugs.py` **24/24**,
-> `MC_AUTOTEST=1` **901/901** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
+> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **750/750**
+> (729 del juego + 21 de red/cripto), `selftest_bugs.py` **24/24**,
+> `MC_AUTOTEST=1` **903/903** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
 > Las cifras pueden variar al añadir tests.
 
 ## Controles
@@ -426,7 +431,8 @@ router o usar una VPN LAN (ZeroTier/Tailscale).
   con 30 000 ediciones). El servidor valida alcance, dimensión, límite de
   ediciones, variantes, **protección de spawn 33×33** (los roles mod o
   superiores pueden construir allí), posición anti-teletransporte y estado de
-  jugador; el cliente revierte sus propias ediciones protegidas. El tiempo,
+  jugador; el cliente revierte sus ediciones rechazadas por el servidor
+  (bloque/variante fantasma), incluidas las protegidas por el spawn. El tiempo,
   clima, dificultad, PvP, dormir en cama y el mensaje del día se sincronizan
   desde el servidor.
 - **Contenedores, drops y entidades compartidas (v0.6.0)**:
@@ -501,7 +507,7 @@ src/
   redstone.rs      redstone, puertas, trampillas, repetidores
   save.rs          guardado/carga MCBS v25 (mundos con nombre, versión, chunks dinámicos y .bak)
   menu.rs          menús, lista de mundos guardados, entrada de nombre y Multijugador
-  net.rs           protocolo TCP v4, identidades, chat, configuración, contenedores, drops, instantáneas, servidor dedicado y cliente
+  net.rs           protocolo TCP v5, identidades, chat, configuración, contenedores, drops, instantáneas, PvP, servidor dedicado y cliente
   crypto.rs        SHA-256/HMAC/HKDF/PBKDF2, ChaCha20-Poly1305 y X25519 en Rust puro
   lib.rs           biblioteca compartida (crypto + net) con el servidor headless
   bin/servidor.rs  binario `minerust-servidor` (servidor dedicado sin ventana)
@@ -519,7 +525,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (746 en el último cierre)
+cargo test                 # tests unitarios (750 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 

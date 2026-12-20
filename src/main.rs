@@ -878,6 +878,17 @@ fn window_conf() -> macroquad::conf::Conf {
     conf
 }
 
+/// Estado de una edición local enviada al servidor que aún espera su
+/// confirmación/rechazo (para revertir bloques fantasma). `base_*` es el
+/// bloque autoritativo antes de la primera edición pendiente de la celda;
+/// `attempts` guarda los intentos enviados en orden (respuestas TCP).
+#[derive(Clone, Debug)]
+pub struct PendingNetEdit {
+    pub base_block: u8,
+    pub base_variant: u8,
+    pub attempts: std::collections::VecDeque<(u8, u8)>,
+}
+
 /// Todo el estado del juego en un sitio (compartido por el bucle, el modo
 /// IA y el autotest).
 pub struct Boot {
@@ -1224,6 +1235,8 @@ pub struct Boot {
     pub rules_overlay_timer: f32,
     /// Ediciones de red por dimensión (clave (x,y,z) -> (block, variant)).
     pub net_edits_by_dim: [std::collections::BTreeMap<(i32, i32, i32), (u8, u8)>; 3],
+    /// Ediciones locales enviadas al servidor pendientes de ACK/rechazo.
+    pub net_pending_edits: std::collections::HashMap<(u8, i32, i32, i32), PendingNetEdit>,
     /// PvP activado por el servidor (estado compartido).
     pub mp_pvp: bool,
     /// Este cliente es el anfitrión autoritativo de la simulación de mobs.
@@ -1666,6 +1679,7 @@ impl Boot {
                 std::collections::BTreeMap::new(),
                 std::collections::BTreeMap::new(),
             ],
+            net_pending_edits: std::collections::HashMap::new(),
             mp_pvp: true,
             net_is_host: false,
             net_containers_cache: std::collections::HashMap::new(),
@@ -3746,6 +3760,7 @@ pub fn start_new_world_named(
     boot.mp_status.clear();
     boot.net_state_ms = 0;
     for m in boot.net_edits_by_dim.iter_mut() { m.clear(); }
+    boot.net_pending_edits.clear();
     boot.chat_open = false;
     boot.chat_input.clear();
     boot.chat_scroll = 0;
@@ -3865,9 +3880,15 @@ pub fn start_new_world_named(
 
 /// Aplica una edición de red a un mundo local (bloque + variante).
 fn apply_net_edit_to_world(world: &mut World, e: &net::BlockEdit) {
+    let old_variant = world.variant_at(e.x, e.y, e.z);
     world.apply_network_block(e.x, e.y, e.z, e.block);
     if blocks::needs_variant(e.block) {
-        world.set_variant(e.x, e.y, e.z, e.variant);
+        if old_variant != e.variant || world.variant_at(e.x, e.y, e.z) != e.variant {
+            world.set_variant(e.x, e.y, e.z, e.variant);
+            world.mark_dirty(e.x, e.y, e.z);
+        }
+    } else if world.variants.remove(&(e.x, e.y, e.z)).is_some() {
+        world.mark_dirty(e.x, e.y, e.z);
     }
 }
 
@@ -4676,6 +4697,86 @@ fn record_played_server(boot: &Boot, info: &net::WelcomeInfo) {
     let _ = data.save(&boot.client_data_path);
 }
 
+/// Procesa la respuesta del servidor a una edición local: ACK actualiza la
+/// base autoritativa; rechazo revierte el bloque/variante local si la celda
+/// aún refleja el intento rechazado (elimina el bloque fantasma).
+fn apply_net_block_result(boot: &mut Boot, e: &net::BlockEdit, accepted: bool) {
+    let dim = e.dim.min(2);
+    let key = (dim, e.x, e.y, e.z);
+    let mut revert: Option<(u8, u8)> = None;
+    let mut remove = false;
+    if let Some(p) = boot.net_pending_edits.get_mut(&key) {
+        if !p.attempts.is_empty() {
+            p.attempts.pop_front();
+        }
+        if accepted {
+            p.base_block = e.block;
+            p.base_variant = e.variant;
+            if p.attempts.is_empty() {
+                remove = true;
+            }
+        } else if p.attempts.is_empty() {
+            revert = Some((p.base_block, p.base_variant));
+            remove = true;
+        }
+    }
+    if remove {
+        boot.net_pending_edits.remove(&key);
+    }
+    if accepted {
+        boot.net_edits_by_dim[dim as usize]
+            .insert((e.x, e.y, e.z), (e.block, e.variant));
+        return;
+    }
+    let Some((base_block, base_variant)) = revert else {
+        return;
+    };
+    if dim != boot.dim.as_u8() {
+        boot.net_edits_by_dim[dim as usize]
+            .insert((e.x, e.y, e.z), (base_block, base_variant));
+        return;
+    }
+    let cur_block = boot.world.get(e.x, e.y, e.z);
+    let cur_variant = boot.world.variant_at(e.x, e.y, e.z);
+    let same_attempt = cur_block == e.block
+        && (!blocks::needs_variant(e.block) || cur_variant == e.variant.min(15));
+    if same_attempt {
+        let rev = net::BlockEdit {
+            x: e.x,
+            y: e.y,
+            z: e.z,
+            block: base_block,
+            variant: base_variant,
+            dim,
+        };
+        apply_network_edit(boot, &rev);
+    }
+}
+
+/// Aplica a la víctima un golpe PvP validado por el servidor: daño con
+/// armadura/resistencia (Player::damage), retroceso físico y Fire Aspect.
+fn apply_player_hit(boot: &mut Boot, hit: net::NetPlayerHit) {
+    if boot.net.player_id() != Some(hit.target) || boot.player.dead {
+        return;
+    }
+    if boot.player.mode == GameMode::Creative {
+        return;
+    }
+    if hit.damage > 0 {
+        boot.player.damage(hit.damage as i32);
+    }
+    if !boot.player.dead {
+        let mult = 1.0 + 0.5 * hit.knockback as f32;
+        boot.player.knockback(hit.kx, hit.kz, 7.5 * mult, 4.2);
+        if hit.fire_aspect > 0 {
+            let secs = 4.0 * hit.fire_aspect as f32;
+            if boot.player.burning < secs {
+                boot.player.burning = secs;
+            }
+        }
+    }
+}
+
 /// Aplica los eventos de red pendientes (no bloqueante) y, si la conexión
 /// termina el handshake, construye el mundo multijugador y entra a jugar.
 pub fn poll_network(boot: &mut Boot) {
@@ -4690,6 +4791,15 @@ pub fn poll_network(boot: &mut Boot) {
                 if boot.net.is_connected() {
                     apply_network_edit(boot, &e);
                 }
+            }
+            net::NetEvent::BlockAck(e) => {
+                apply_net_block_result(boot, &e, true);
+            }
+            net::NetEvent::BlockReject(e) => {
+                apply_net_block_result(boot, &e, false);
+            }
+            net::NetEvent::PlayerHit(hit) => {
+                apply_player_hit(boot, hit);
             }
             net::NetEvent::World(ws) => {
                 boot.mp_pvp = ws.pvp;
@@ -4762,6 +4872,7 @@ pub fn poll_network(boot: &mut Boot) {
         boot.drops.net_authoritative = false;
         boot.drops.net_spawn_outbox.clear();
         boot.drops.net_picked.clear();
+        boot.net_pending_edits.clear();
     }
 }
 
@@ -4914,13 +5025,28 @@ fn pump_net_playing(boot: &mut Boot, dt: f32) {
             continue;
         }
         let variant = boot.world.variant_at(x, y, z).min(15);
+        let dim = boot.dim.as_u8();
+        match boot.net_pending_edits.entry((dim, x, y, z)) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let mut attempts = std::collections::VecDeque::new();
+                attempts.push_back((block, variant));
+                v.insert(PendingNetEdit {
+                    base_block: old_block,
+                    base_variant: old_variant,
+                    attempts,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().attempts.push_back((block, variant));
+            }
+        }
         boot.net.send_block(net::BlockEdit {
             x,
             y,
             z,
             block,
             variant,
-            dim: boot.dim.as_u8(),
+            dim,
         });
     }
     sync_net_containers(boot);
@@ -4972,6 +5098,7 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
         edits_by_dim[e.dim.min(2) as usize].insert((e.x, e.y, e.z), (e.block, e.variant));
     }
     boot.net_edits_by_dim = edits_by_dim;
+    boot.net_pending_edits.clear();
     let mut world = World::new(seed);
     apply_net_edit_map(&mut world, &boot.net_edits_by_dim[0]);
     world.net_client_mode = true;
@@ -5164,6 +5291,7 @@ pub fn load_save_into_boot(boot: &mut Boot, path: &str) -> Result<String, String
     boot.mp_status.clear();
     boot.net_state_ms = 0;
     for m in boot.net_edits_by_dim.iter_mut() { m.clear(); }
+    boot.net_pending_edits.clear();
     boot.chat_open = false;
     boot.chat_input.clear();
     boot.chat_scroll = 0;
@@ -6898,13 +7026,15 @@ async fn main() {
                     // aire — en el vanilla también se golpea al aire).
                     boot.swing = SWING_DUR;
                     // Fase 10 (wiki Sword/Damage): el ataque cuerpo a
-                    // cuerpo contra mobs tiene PRIORIDAD: raycast desde los
-                    // ojos a las cajas de los mobs; si el mob está más cerca
-                    // que el bloque apuntado (o no hay bloque), se golpea el
-                    // mob. Daño de espada 1.0: madera 4, piedra 6, hierro 8,
-                    // diamante 10 (a mano limpia 1). Cada golpe gasta 1 de
-                    // durabilidad (wiki Durability) y aplica knockback.
+                    // cuerpo contra mobs o jugadores remotos (PvP) tiene
+                    // PRIORIDAD: raycast desde los ojos a sus cajas; si el
+                    // objetivo está más cerca que el bloque apuntado (o no
+                    // hay bloque), se golpea. Daño de espada 1.0: madera 4,
+                    // piedra 5, hierro 6, diamante 7 (a mano limpia 1). Cada
+                    // golpe gasta 1 de durabilidad (wiki Durability) y
+                    // aplica knockback.
                     let mut attacked = false;
+                    let aimed_player = aimed_remote_player(&boot);
                     // Fase 13D (wiki Ghast): "The player can reflect
                     // fireballs by hitting them with anything before
                     // they impact, even bare hands" — el golpe desvía
@@ -6937,7 +7067,9 @@ async fn main() {
                                 );
                                 (c - boot.player.eye_pos()).length()
                             });
-                            if bdist.map_or(true, |bd| mdist < bd) {
+                            let player_closer = aimed_player
+                                .map_or(false, |(_, pdist)| pdist < mdist);
+                            if !player_closer && bdist.map_or(true, |bd| mdist < bd) {
                                 let sel = boot.inventory.selected(boot.slot);
                                 let ench = sel.ench;
                                 let mut dmg = items::melee_damage(sel.item);
@@ -7039,6 +7171,26 @@ async fn main() {
                                 if !creative {
                                     damage_tool(&mut boot.inventory, boot.slot, frame_roll(boot.frame));
                                 }
+                                attacked = true;
+                            }
+                        }
+                    }
+                    if !attacked {
+                        // PvP: golpear a un jugador remoto si está en el
+                        // punto de mira, más cerca que el bloque apuntado
+                        // y el servidor tiene PvP activado.
+                        if let Some((pid, pdist)) = aimed_player {
+                            let bdist = hit.map(|h| {
+                                let c = vec3(
+                                    h.block.x as f32 + 0.5,
+                                    h.block.y as f32 + 0.5,
+                                    h.block.z as f32 + 0.5,
+                                );
+                                (c - boot.player.eye_pos()).length()
+                            });
+                            if bdist.map_or(true, |bd| pdist < bd)
+                                && attack_remote_player(&mut boot, pid)
+                            {
                                 attacked = true;
                             }
                         }
@@ -9298,6 +9450,73 @@ fn aimed_mob(boot: &Boot) -> Option<(u32, f32)> {
     let eye = boot.player.eye_pos();
     let dir = boot.player.forward();
     boot.mobs.raycast_mobs(eye, dir, crate::player::REACH)
+}
+
+/// Raycast desde los ojos hacia jugadores remotos (PvP) dentro del alcance
+/// cuerpo a cuerpo. Solo activo con conexión y PvP habilitado por el
+/// servidor; devuelve (id, distancia) del más cercano.
+pub(crate) fn aimed_remote_player(boot: &Boot) -> Option<(u32, f32)> {
+    if !boot.net.is_connected() || !boot.mp_pvp {
+        return None;
+    }
+    let eye = boot.player.eye_pos();
+    let dir = boot.player.forward();
+    let max_dist = crate::player::REACH;
+    let dim = boot.dim.as_u8();
+    let half = crate::player::HALF_WIDTH;
+    let height = crate::player::HEIGHT;
+    let mut best: Option<(u32, f32)> = None;
+    for rp in boot.net.remote_players() {
+        if rp.state.dim != dim {
+            continue;
+        }
+        let min = vec3(rp.state.x - half, rp.state.y, rp.state.z - half);
+        let max = vec3(rp.state.x + half, rp.state.y + height, rp.state.z + half);
+        if let Some(t) = crate::mobs::ray_aabb(eye, dir, min, max) {
+            if t <= max_dist && best.map_or(true, |(_, bd)| t < bd) {
+                best = Some((rp.id, t));
+            }
+        }
+    }
+    best
+}
+
+/// Golpea a un jugador remoto: calcula el daño de Minecraft 1.0 (espada
+/// 4/5/6/7 + Fuerza/Debilidad + Sharpness), envía el ataque al servidor
+/// (que valida PvP/alcance) y gasta 1 de durabilidad en supervivencia.
+pub(crate) fn attack_remote_player(boot: &mut Boot, target: u32) -> bool {
+    if target == 0 || !boot.net.is_connected() || !boot.mp_pvp || boot.player.dead {
+        return false;
+    }
+    let sel = boot.inventory.selected(boot.slot);
+    let ench = sel.ench;
+    let mut dmg = items::melee_damage(sel.item);
+    dmg = (dmg + boot.player.effects.strength_bonus()
+        - boot.player.effects.weakness_penalty())
+        .max(0);
+    if crate::enchant::has(ench, crate::enchant::SHARPNESS) {
+        dmg += crate::enchant::get(ench, crate::enchant::SHARPNESS) as i32;
+    }
+    let knockback = if crate::enchant::has(ench, crate::enchant::KNOCKBACK) {
+        crate::enchant::get(ench, crate::enchant::KNOCKBACK).min(3)
+    } else {
+        0
+    };
+    let fire_aspect = if crate::enchant::has(ench, crate::enchant::FIRE_ASPECT) {
+        crate::enchant::get(ench, crate::enchant::FIRE_ASPECT).min(2)
+    } else {
+        0
+    };
+    boot.net.send_player_attack(net::NetPlayerAttack {
+        target,
+        damage: dmg.clamp(0, net::MAX_PLAYER_HIT_DAMAGE as i32) as u16,
+        knockback,
+        fire_aspect,
+    });
+    if boot.player.mode != GameMode::Creative {
+        damage_tool(&mut boot.inventory, boot.slot, frame_roll(boot.frame));
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------

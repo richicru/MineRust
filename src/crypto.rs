@@ -1,5 +1,5 @@
 //! Criptografía mínima en Rust puro (sin dependencias externas) para el
-//! transporte seguro y la identidad de MineRust (protocolo v3):
+//! transporte seguro y la identidad de MineRust (protocolo v5):
 //! - SHA-256, HMAC-SHA256, HKDF-SHA256 y PBKDF2-HMAC-SHA256
 //! - ChaCha20-Poly1305 (RFC 8439)
 //! - X25519 / Curve25519 (RFC 7748)

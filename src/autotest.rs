@@ -602,7 +602,11 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         "Stone con pico suelta Cobblestone (wiki Drops)",
         b.drops.len() == 3 && b.drops.drops[2].item == blocks::COBBLESTONE as u16
     );
-    // Diamond Ore CON PICO: suelta el ítem Diamond.
+    // Diamond Ore CON PICO DE HIERRO: suelta el ítem Diamond; con pico de
+    // madera/piedra se rompe pero no suelta (niveles de pico de 1.0:
+    // hierro y lapislázuli exigen piedra+; oro y diamante, hierro+).
+    let iron_pick = items::tool_info(items::IRON_PICKAXE);
+    let stone_pick = items::tool_info(items::STONE_PICKAXE);
     b.world.set(tx, 22, tz, blocks::DIAMOND_ORE);
     do_break(
         &mut b.world,
@@ -610,7 +614,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         &mut b.drops,
         false,
         0.9,
-        pick,
+        iron_pick,
         0,
         &mut b.furnaces,
         &mut b.chests,
@@ -618,8 +622,20 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         &mut b.jukeboxes,
     );
     check!(
-        "Diamond Ore con pico suelta el ítem Diamond (wiki Drops)",
-        b.drops.len() == 4 && b.drops.drops[3].item == items::DIAMOND
+        "Diamond Ore con pico de hierro suelta Diamond; con madera/piedra no (wiki Drops/Pickaxe)",
+        b.drops.len() == 4
+            && b.drops.drops[3].item == items::DIAMOND
+            && items::drops_for(blocks::DIAMOND_ORE, 0.9, pick).is_empty()
+            && items::drops_for(blocks::DIAMOND_ORE, 0.9, stone_pick).is_empty()
+            && items::drops_for(blocks::GOLD_ORE, 0.9, stone_pick).is_empty()
+            && items::drops_for(blocks::GOLD_ORE, 0.9, iron_pick)
+                == vec![(blocks::GOLD_ORE as u16, 1)]
+            && items::drops_for(blocks::IRON_ORE, 0.9, pick).is_empty()
+            && items::drops_for(blocks::IRON_ORE, 0.9, stone_pick)
+                == vec![(blocks::IRON_ORE as u16, 1)]
+            && items::drops_for(blocks::LAPIS_ORE, 0.0, pick).is_empty()
+            && items::drops_for(blocks::LAPIS_ORE, 0.0, stone_pick)
+                == vec![(items::LAPIS, 4)]
     );
     // Glass -> nada (sin Silk Touch en 1.0).
     b.world.set(tx, 22, tz, blocks::GLASS);
@@ -2439,28 +2455,28 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         b.mobs.get(pig).map(|m| m.health).unwrap_or(0) == 10
     );
 
-    // (b) Daño de espada 1.0 (wiki Sword): madera 4, piedra 6, hierro 8,
-    // diamante 10; cualquier otra cosa (a mano limpia) hace 1.
+    // (b) Daño de espada 1.0.0 (wiki Sword): madera 4, piedra 5, hierro 6,
+    // diamante 7; cualquier otra cosa (a mano limpia) hace 1.
     check!(
-        "daño de espada 1.0: no-espada 1, madera 4, piedra 6, hierro 8, diamante 10 (wiki Sword)",
+        "daño de espada 1.0: no-espada 1, madera 4, piedra 5, hierro 6, diamante 7 (wiki Sword)",
         items::melee_damage(items::BREAD) == 1
             && items::melee_damage(items::WOODEN_SWORD) == 4
-            && items::melee_damage(items::STONE_SWORD) == 6
-            && items::melee_damage(items::IRON_SWORD) == 8
-            && items::melee_damage(items::DIAMOND_SWORD) == 10
+            && items::melee_damage(items::STONE_SWORD) == 5
+            && items::melee_damage(items::IRON_SWORD) == 6
+            && items::melee_damage(items::DIAMOND_SWORD) == 7
     );
 
-    // (c) Combate cuerpo a cuerpo: espada de piedra (6) deja al cerdo
-    // (10 HP) en 4; tras el enfriamiento de 10 ticks, el 2º golpe lo mata
+    // (c) Combate cuerpo a cuerpo: espada de piedra (5) deja al cerdo
+    // (10 HP) en 5; tras el enfriamiento de 10 ticks, el 2º golpe lo mata
     // y suelta como máximo 1 pila de chuleta cruda (wiki Pig: 0–2).
-    let hit1 = b.mobs.hit_mob(pig, 6, Vec3::ZERO, &mut b.drops, 0);
+    let hit1 = b.mobs.hit_mob(pig, 5, Vec3::ZERO, &mut b.drops, 0);
     check!(
-        "la espada de piedra (6) deja al cerdo de 10 HP en 4 sin matarlo",
-        !hit1 && b.mobs.get(pig).map(|m| m.health).unwrap_or(-1) == 4
+        "la espada de piedra (5) deja al cerdo de 10 HP en 5 sin matarlo",
+        !hit1 && b.mobs.get(pig).map(|m| m.health).unwrap_or(-1) == 5
     );
     let ip = b.mobs.find(pig).unwrap();
     b.mobs.mobs[ip].hurt_cooldown = 0;
-    let hit2 = b.mobs.hit_mob(pig, 6, Vec3::ZERO, &mut b.drops, 0);
+    let hit2 = b.mobs.hit_mob(pig, 5, Vec3::ZERO, &mut b.drops, 0);
     check!(
         "el 2º golpe mata al cerdo y suelta chuleta cruda 0–2 como 1 pila (wiki Pig)",
         hit2 && b.mobs.get(pig).is_none() && b.drops.len() <= 1
@@ -16744,6 +16760,148 @@ pub async fn run(mut b: &mut Boot) -> i32 {
                 snap_pig && host_hit_ok && host_kill_ok && new_orb.is_some() && guest_saw_xp && host_xp_pick
             );
             b.mobs.mobs.retain(|m| m.id != pig1);
+
+            // Bloque fantasma: una edición local fuera de alcance (>12) es
+            // rechazada por el servidor y el cliente la revierte al estado
+            // anterior (sin quedarse con el bloque solo en local).
+            let gx = (b.player.pos.x.floor() as i32 + 20)
+                .min(crate::world::WORLD_SIZE_X as i32 - 1);
+            let gz = b.player.pos.z.floor() as i32;
+            let gy = 30;
+            let prev_block = b.world.get(gx, gy, gz);
+            let new_block = if prev_block == blocks::STONE {
+                blocks::DIRT
+            } else {
+                blocks::STONE
+            };
+            b.world.set(gx, gy, gz, new_block);
+            crate::pump_net_playing(b, 0.05);
+            let mut ghost_reverted = false;
+            let mut ghost_leak = false;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                for ev in otro.poll() {
+                    if let crate::net::NetEvent::Block(e) = ev {
+                        if e.x == gx && e.y == gy && e.z == gz && e.block == new_block {
+                            ghost_leak = true;
+                        }
+                    }
+                }
+                if b.world.get(gx, gy, gz) == prev_block
+                    && !b.net_pending_edits.contains_key(&(0, gx, gy, gz))
+                {
+                    ghost_reverted = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            check!(
+                "42/2: edición fuera de alcance rechazada — el cliente revierte el bloque fantasma y el servidor no la difunde",
+                ghost_reverted && !ghost_leak
+            );
+
+            // PvP: apuntado a jugador remoto, daño de espada 1.0 (hierro 6),
+            // golpe validado por el servidor y aplicación en la víctima.
+            b.player.yaw = 0.0;
+            b.player.pitch = 0.0;
+            let fwd_pvp = b.player.horizontal_forward();
+            let (px_b, py_b, pz_b) = (b.player.pos.x, b.player.pos.y, b.player.pos.z);
+            let (tx_p, tz_p) = (
+                px_b + fwd_pvp.x * 3.0,
+                pz_b + fwd_pvp.z * 3.0,
+            );
+            otro.send_state(crate::net::PlayerNetState {
+                x: tx_p,
+                y: py_b,
+                z: tz_p,
+                yaw: std::f32::consts::PI,
+                pitch: 0.0,
+                flags: 0,
+                dim: 0,
+            });
+            let guest_id = otro.player_id().unwrap_or(0);
+            let mut pvp_seen = false;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                if b.net.remote_players().any(|r| {
+                    r.id == guest_id
+                        && (r.state.x - tx_p).abs() < 0.05
+                        && (r.state.z - tz_p).abs() < 0.05
+                }) {
+                    pvp_seen = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let aimed_pvp = crate::aimed_remote_player(b);
+            let aim_ok = pvp_seen
+                && guest_id != 0
+                && aimed_pvp.map(|(id, _)| id == guest_id).unwrap_or(false);
+            let _ = otro.poll();
+            b.inventory = Inventory::new();
+            b.inventory.add(items::IRON_SWORD, 1);
+            b.slot = 0;
+            crate::pump_net_playing(b, 0.06);
+            let sent_attack = crate::attack_remote_player(b, guest_id);
+            let mut guest_hit = None;
+            for _ in 0..300 {
+                for ev in otro.poll() {
+                    if let crate::net::NetEvent::PlayerHit(h) = ev {
+                        guest_hit = Some(h);
+                    }
+                }
+                if guest_hit.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let host_attack_ok = sent_attack
+                && matches!(
+                    guest_hit,
+                    Some(h) if h.attacker == b.net.player_id().unwrap_or(0)
+                        && h.target == guest_id
+                        && h.damage == 6
+                        && h.kz < -0.9
+                        && h.kx.abs() < 0.05
+                );
+            // El cliente respeta pvp=false sin ofrecer objetivos PvP.
+            b.mp_pvp = false;
+            let pvp_off_client = crate::aimed_remote_player(b).is_none();
+            b.mp_pvp = true;
+            // Golpe entrante del invitado al anfitrión: daño 6, knockback y
+            // Fire Aspect aplicados en la víctima.
+            b.player.health = 20;
+            b.player.dead = false;
+            b.player.vel = Vec3::ZERO;
+            b.player.burning = 0.0;
+            crate::pump_net_playing(b, 0.06);
+            otro.send_player_attack(crate::net::NetPlayerAttack {
+                target: b.net.player_id().unwrap_or(0),
+                damage: 6,
+                knockback: 1,
+                fire_aspect: 1,
+            });
+            let mut victim_hit_ok = false;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                if b.player.health < 20 {
+                    victim_hit_ok = b.player.health == 14
+                        && b.player.burning > 0.0
+                        && b.player.knockback_time > 0.0
+                        && (b.player.vel.z.abs() > 0.5 || b.player.vel.x.abs() > 0.5);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            check!(
+                "42/2: PvP — espada de hierro (6 HP) apunta/golpea al jugador remoto y la víctima recibe daño, retroceso y fuego",
+                aim_ok && host_attack_ok && pvp_off_client && victim_hit_ok
+            );
+            b.player.health = 20;
+            b.player.dead = false;
+            b.player.burning = 0.0;
+            b.player.vel = Vec3::ZERO;
+            b.player.knockback_time = 0.0;
             otro.disconnect();
             // Inventario por nombre (protocolo/guardado v2): un cliente
             // sincroniza inventario, cursor y armadura; al reconectar con

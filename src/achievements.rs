@@ -494,8 +494,8 @@ impl Achievements {
     }
 
     /// Bit 19 Overkill: un golpe cuerpo a cuerpo inflige ≥16 HP (8
-    /// corazones × 2 HP — wiki Overkill). Alcanzable: diamante 10 +
-    /// Sharpness V 5 + Fuerza II 6 = 21 (ROADMAP 17D §6).
+    /// corazones × 2 HP — wiki Overkill). Alcanzable: diamante 7 +
+    /// Sharpness V 5 + Fuerza II 6 = 18 (ROADMAP 17D §6).
     pub fn on_big_hit(&mut self, dmg: i32) {
         if dmg >= 16 {
             self.unlock(19);

@@ -195,6 +195,11 @@ pub struct Player {
     /// Ticks restantes del empuje del Tiny (lo renueva el mob tick
     /// mientras dura el solape; decae solo).
     pub push_timer: u32,
+    /// Segundos restantes de retroceso por golpe (PvP/daño recibido):
+    /// mientras > 0 `update` conserva y amortigua vel.x/z en vez de
+    /// sustituirlas por la intención de movimiento. Transitorio: NO se
+    /// persiste (como push/push_timer).
+    pub knockback_time: f32,
     /// Rotación alrededor de Y (0 = mira hacia -Z; crece hacia la derecha).
     pub yaw: f32,
     /// Rotación arriba/abajo (positivo = mira arriba).
@@ -287,6 +292,7 @@ impl Player {
             vel: Vec3::ZERO,
             push: Vec3::ZERO,
             push_timer: 0,
+            knockback_time: 0.0,
             yaw: 0.0,
             pitch: 0.0,
             on_ground: false,
@@ -679,12 +685,32 @@ impl Player {
         self.health = (self.health + amount).min(MAX_HEALTH);
     }
 
+    /// Aplica un retroceso horizontal + impulso vertical (golpe PvP). La
+    /// dirección `(dir_x, dir_z)` se normaliza; `strength` es la velocidad
+    /// horizontal inicial y `up` el impulso vertical mínimo. Creativo y
+    /// muertos lo ignoran (mismo criterio que `damage`).
+    pub fn knockback(&mut self, dir_x: f32, dir_z: f32, strength: f32, up: f32) {
+        if self.dead || self.mode == GameMode::Creative {
+            return;
+        }
+        let len = (dir_x * dir_x + dir_z * dir_z).sqrt();
+        if len.is_finite() && len > 1e-4 && strength.is_finite() {
+            self.vel.x = dir_x / len * strength;
+            self.vel.z = dir_z / len * strength;
+        }
+        if up.is_finite() && self.vel.y < up {
+            self.vel.y = up;
+        }
+        self.knockback_time = 0.22;
+    }
+
     /// Respawn: vida completa en `spawn`, sin caída acumulada. (El hambre
     /// NO se resetea: la hambruna persiste hasta comer — Fase 9.) El aire
     /// y el fuego tampoco persisten (Fase 11).
     pub fn respawn(&mut self, spawn: Vec3) {
         self.pos = spawn;
         self.vel = Vec3::ZERO;
+        self.knockback_time = 0.0;
         self.health = MAX_HEALTH;
         self.fall_distance = 0.0;
         self.dead = false;
@@ -909,7 +935,14 @@ impl Player {
             (self.pos.y - 0.05).floor() as i32,
             self.pos.z.floor() as i32,
         ));
-        if self.push_timer > 0 {
+        if self.knockback_time > 0.0 {
+            // Retroceso de golpe (PvP): conserva la velocidad recibida
+            // frente a la intención de movimiento y la amortigua.
+            self.knockback_time = (self.knockback_time - dt).max(0.0);
+            let damp = (1.0 - 4.5 * dt).max(0.0);
+            self.vel.x *= damp;
+            self.vel.z *= damp;
+        } else if self.push_timer > 0 {
             self.vel.x = self.push.x;
             self.vel.z = self.push.z;
             self.push_timer -= 1;
@@ -3144,6 +3177,33 @@ mod tests {
         // Tick 3: sin solape -> la wish manda de nuevo (0 aquí).
         p.update(&w, 0.05, Vec3::ZERO, false, false, false);
         assert_eq!(p.vel.x, 0.0, "el empuje decae solo");
+    }
+
+    #[test]
+    fn knockback_desplaza_y_amortigua() {
+        let w = World::new(WORLD_SEED);
+        let mut p = Player::new(vec3(96.5, 30.0, 96.5));
+        p.knockback(1.0, 0.0, 6.0, 4.0);
+        assert!(p.vel.x > 5.5);
+        assert!(p.vel.y >= 3.5);
+        assert!(p.knockback_time > 0.0);
+        let x0 = p.pos.x;
+        p.update(&w, 0.05, Vec3::ZERO, false, false, false);
+        assert!(p.pos.x > x0, "el retroceso mueve al jugador");
+        assert!(p.vel.x > 0.0);
+        // Sin nuevo golpe, el retroceso termina y la wish vuelve a mandar.
+        for _ in 0..8 {
+            p.update(&w, 0.05, Vec3::ZERO, false, false, false);
+        }
+        assert_eq!(p.knockback_time, 0.0);
+        p.update(&w, 0.05, Vec3::ZERO, false, false, false);
+        assert_eq!(p.vel.x, 0.0);
+        // Creativo: invulnerable también al retroceso.
+        p.set_mode(GameMode::Creative);
+        p.vel = Vec3::ZERO;
+        p.knockback(1.0, 0.0, 6.0, 4.0);
+        assert_eq!(p.knockback_time, 0.0);
+        assert_eq!(p.vel.x, 0.0);
     }
 
     // ---- Fase 16E: colisión con cajas parciales (ROADMAP 16E §5) ----

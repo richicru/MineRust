@@ -13,9 +13,11 @@
 //! - Grass Block suelta Dirt (la hierba no se suelta a sí misma).
 //! - Stone suelta Cobblestone SÓLO con pico (wiki Stone: "requires a
 //!   pickaxe"); sin pico se rompe pero no suelta nada.
-//! - Coal Ore / Iron Ore / Diamond Ore / Furnace: igual, requieren pico
-//!   para soltar (carbón/diamante como ítem; hierro como bloque, en 1.0 el
-//!   mineral sin fundir).
+//! - Coal Ore / Iron Ore / Gold Ore / Diamond Ore / Lapis Lazuli Ore /
+//!   Redstone Ore / Furnace: requieren pico para soltar, con el nivel
+//!   clásico de 1.0: carbón con pico de madera; hierro y lapislázuli con
+//!   pico de piedra o mejor; oro, diamante y redstone con pico de hierro o
+//!   mejor (obsidiana: solo diamante).
 //! - Oak Leaves puede soltar Apple con probabilidad 1/200 (0.5%).
 //! - Glass no suelta nada (sin Silk Touch no existe en 1.0).
 //! - El resto suelta el bloque que es.
@@ -931,16 +933,28 @@ impl Material {
         }
     }
 
-    /// Daño de ataque de la ESPADA de este material (Fase 10; wiki Sword,
-    /// tabla de noviembre de 2011 = época 1.0): madera 4, piedra 6,
-    /// hierro 8, diamante 10. (La rebaja a 4/5/6/7 llegó en 1.9pre3; el
-    /// oro —4 en la wiki— no existe como espada en este clon.)
+    /// Daño de ataque de la ESPADA de este material en Minecraft 1.0.0:
+    /// madera 4, piedra 5, hierro 6 y diamante 7 HP. (El oro no existe
+    /// como espada en este clon.)
     pub fn attack_damage(self) -> i32 {
         match self {
             Material::Wood => 4,
-            Material::Stone => 6,
-            Material::Iron => 8,
-            Material::Diamond => 10,
+            Material::Stone => 5,
+            Material::Iron => 6,
+            Material::Diamond => 7,
+        }
+    }
+
+    /// Nivel de cosecha del PICO de este material (wiki Pickaxe, 1.0):
+    /// madera 1, piedra 2, hierro 3, diamante 4. Lo usan los minerales
+    /// que exigen un nivel mínimo para soltar su ítem.
+    #[inline]
+    fn pickaxe_rank(self) -> u8 {
+        match self {
+            Material::Wood => 1,
+            Material::Stone => 2,
+            Material::Iron => 3,
+            Material::Diamond => 4,
         }
     }
 }
@@ -1638,10 +1652,10 @@ pub fn max_durability(id: u16) -> u16 {
 }
 
 /// Daño cuerpo a cuerpo del ítem en la mano (Fase 10; wiki Sword/Damage,
-/// época 1.0). Una ESPADA hace el daño de su material (madera 4, piedra 6,
-/// hierro 8, diamante 10); cualquier otra cosa (a mano limpia, pico, hacha,
-/// pala, u otros ítems) hace 1 (daño base a mano limpia). Los golpes
-/// críticos se omiten en esta fase (decisión documentada: la tabla de 2011
+/// Minecraft 1.0.0). Una ESPADA hace el daño de su material (madera 4,
+/// piedra 5, hierro 6, diamante 7); cualquier otra cosa (a mano limpia,
+/// pico, hacha, pala, u otros ítems) hace 1 (daño base a mano limpia). Los
+/// golpes críticos se omiten en esta fase (decisión documentada: la wiki
 /// es inconsistente y los críticos requieren física de caída adicional).
 #[inline]
 pub fn melee_damage(id: u16) -> i32 {
@@ -1769,8 +1783,22 @@ pub fn drops_for(block_id: u8, apple_roll: f32, tool: Option<ToolInfo>) -> Vec<(
             | crate::blocks::CRACKED_STONE_BRICK
             | crate::blocks::CAULDRON
     );
-    if needs_pickaxe && tool.map(|t| t.kind) != Some(ToolKind::Pickaxe) {
-        return Vec::new();
+    if needs_pickaxe {
+        let Some(t) = tool else { return Vec::new() };
+        if t.kind != ToolKind::Pickaxe {
+            return Vec::new();
+        }
+        // Niveles de pico de Minecraft 1.0: hierro y lapislázuli exigen
+        // pico de piedra o mejor; oro y diamante, pico de hierro o mejor.
+        // El carbón y el resto de bloques de pico aceptan madera.
+        let min_rank = match block_id {
+            crate::blocks::IRON_ORE | crate::blocks::LAPIS_ORE => 2,
+            crate::blocks::GOLD_ORE | crate::blocks::DIAMOND_ORE => 3,
+            _ => 1,
+        };
+        if t.material.pickaxe_rank() < min_rank {
+            return Vec::new();
+        }
     }
     // Fase 16F (wiki Snow_2011 rev 202175: "Destroying snow with a
     // shovel yields one snowball ... If it is destroyed with anything
@@ -2194,11 +2222,18 @@ mod tests {
         assert!(drops_for(crate::blocks::STONE, 0.9, Some(axe())).is_empty());
         assert_eq!(drops_for(crate::blocks::STONE, 0.9, Some(pick())), vec![(crate::blocks::COBBLESTONE as u16, 1)]);
         // Minerales: carbón y diamante como ítems; hierro como bloque;
-        // todos requieren pico.
+        // todos requieren pico y los minerales exigen el nivel de 1.0.
         assert!(drops_for(crate::blocks::COAL_ORE, 0.9, None).is_empty());
         assert_eq!(drops_for(crate::blocks::COAL_ORE, 0.9, Some(pick())), vec![(COAL, 1)]);
-        assert_eq!(drops_for(crate::blocks::DIAMOND_ORE, 0.9, Some(pick())), vec![(DIAMOND, 1)]);
-        assert_eq!(drops_for(crate::blocks::IRON_ORE, 0.9, Some(pick())), vec![(crate::blocks::IRON_ORE as u16, 1)]);
+        assert!(drops_for(crate::blocks::IRON_ORE, 0.9, Some(pick())).is_empty());
+        assert_eq!(drops_for(crate::blocks::IRON_ORE, 0.9, Some(pick_mat(Material::Stone))), vec![(crate::blocks::IRON_ORE as u16, 1)]);
+        assert!(drops_for(crate::blocks::GOLD_ORE, 0.9, Some(pick_mat(Material::Stone))).is_empty());
+        assert_eq!(drops_for(crate::blocks::GOLD_ORE, 0.9, Some(pick_mat(Material::Iron))), vec![(crate::blocks::GOLD_ORE as u16, 1)]);
+        assert!(drops_for(crate::blocks::DIAMOND_ORE, 0.9, Some(pick())).is_empty());
+        assert!(drops_for(crate::blocks::DIAMOND_ORE, 0.9, Some(pick_mat(Material::Stone))).is_empty());
+        assert_eq!(drops_for(crate::blocks::DIAMOND_ORE, 0.9, Some(pick_mat(Material::Iron))), vec![(DIAMOND, 1)]);
+        assert!(drops_for(crate::blocks::LAPIS_ORE, 0.0, Some(pick())).is_empty());
+        assert_eq!(drops_for(crate::blocks::LAPIS_ORE, 0.0, Some(pick_mat(Material::Stone))), vec![(LAPIS, 4)]);
         // Horno: también requiere pico (bloque de piedra).
         assert!(drops_for(crate::blocks::FURNACE, 0.9, None).is_empty());
         assert_eq!(drops_for(crate::blocks::FURNACE, 0.9, Some(pick())), vec![(crate::blocks::FURNACE as u16, 1)]);
@@ -2721,12 +2756,13 @@ mod tests {
 
     #[test]
     fn fase10_melee_damage_swords() {
-        // Daño cuerpo a cuerpo (wiki Sword, tabla 2011 = época 1.0).
+        // Daño cuerpo a cuerpo de Minecraft 1.0.0 (wiki Sword): madera 4,
+        // piedra 5, hierro 6, diamante 7.
         assert_eq!(melee_damage(0), 1, "a mano limpia");
         assert_eq!(melee_damage(WOODEN_SWORD), 4);
-        assert_eq!(melee_damage(STONE_SWORD), 6);
-        assert_eq!(melee_damage(IRON_SWORD), 8);
-        assert_eq!(melee_damage(DIAMOND_SWORD), 10);
+        assert_eq!(melee_damage(STONE_SWORD), 5);
+        assert_eq!(melee_damage(IRON_SWORD), 6);
+        assert_eq!(melee_damage(DIAMOND_SWORD), 7);
         // Herramientas que no son espada: daño base a mano limpia (1).
         assert_eq!(melee_damage(WOODEN_PICKAXE), 1);
         assert_eq!(melee_damage(STONE_AXE), 1);

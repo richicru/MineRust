@@ -1,4 +1,4 @@
-//! Multijugador de MineRust (protocolo TCP binario v3).
+//! Multijugador de MineRust (protocolo TCP binario v5).
 //!
 //! - **Servidor dedicado headless** (`minerust-servidor`): sin ventana ni
 //!   OpenGL. Mantiene la semilla, ediciones por dimensión con variante,
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::crypto;
 
 pub const DEFAULT_PORT: u16 = 25565;
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const MAX_PLAYERS: usize = 16;
 pub const MAX_NAME_LEN: usize = 16;
 pub const MAX_MOTD_LEN: usize = 64;
@@ -84,6 +84,7 @@ const C_DROP_SPAWN: u8 = 14;
 const C_DROP_PICK: u8 = 15;
 const C_MOB_SNAPSHOT: u8 = 16;
 const C_MOB_ACTION: u8 = 17;
+const C_PLAYER_ATTACK: u8 = 18;
 
 const S_WELCOME: u8 = 10;
 const S_JOIN: u8 = 11;
@@ -103,6 +104,9 @@ const S_DROP_REMOVE: u8 = 26;
 const S_MOB_SNAPSHOT: u8 = 27;
 const S_HOST: u8 = 28;
 const S_MOB_ACTION: u8 = 29;
+const S_PLAYER_HIT: u8 = 30;
+const S_BLOCK_ACK: u8 = 31;
+const S_BLOCK_REJECT: u8 = 32;
 
 pub const MAX_NET_ITEM_ID: u16 = 1024;
 pub const CHEST_SLOTS_NET: usize = 27;
@@ -132,6 +136,60 @@ pub struct BlockEdit {
 impl BlockEdit {
     pub fn new(x: i32, y: i32, z: i32, block: u8) -> Self {
         BlockEdit { x, y, z, block, variant: 0, dim: 0 }
+    }
+}
+
+/// Ataque cuerpo a cuerpo de un cliente a otro jugador (PvP). El
+/// servidor valida PvP activo, objetivo conectado, misma dimensión y
+/// alcance antes de reenviarlo como [`NetPlayerHit`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetPlayerAttack {
+    pub target: u32,
+    pub damage: u16,
+    /// Nivel de Knockback del arma (0..=3).
+    pub knockback: u8,
+    /// Nivel de Fire Aspect del arma (0..=2).
+    pub fire_aspect: u8,
+}
+
+/// Golpe PvP autorizado por el servidor y aplicado a la víctima.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetPlayerHit {
+    pub attacker: u32,
+    pub target: u32,
+    pub damage: u16,
+    /// Dirección horizontal normalizada del retroceso.
+    pub kx: f32,
+    pub kz: f32,
+    pub knockback: u8,
+    pub fire_aspect: u8,
+}
+
+pub const MAX_PLAYER_HIT_DAMAGE: u16 = 100;
+
+impl NetPlayerAttack {
+    pub fn sanitized(self) -> Self {
+        NetPlayerAttack {
+            target: self.target,
+            damage: self.damage.min(MAX_PLAYER_HIT_DAMAGE),
+            knockback: self.knockback.min(3),
+            fire_aspect: self.fire_aspect.min(2),
+        }
+    }
+}
+
+impl NetPlayerHit {
+    pub fn sanitized(self) -> Self {
+        let axis = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+        NetPlayerHit {
+            attacker: self.attacker,
+            target: self.target,
+            damage: self.damage.min(MAX_PLAYER_HIT_DAMAGE),
+            kx: axis(self.kx),
+            kz: axis(self.kz),
+            knockback: self.knockback.min(3),
+            fire_aspect: self.fire_aspect.min(2),
+        }
     }
 }
 
@@ -872,6 +930,9 @@ pub enum NetEvent {
         edits: Vec<BlockEdit>,
     },
     Block(BlockEdit),
+    BlockAck(BlockEdit),
+    BlockReject(BlockEdit),
+    PlayerHit(NetPlayerHit),
     World(ServerWorldState),
     Corrected(PlayerNetState),
     Container(NetContainer),
@@ -2303,6 +2364,66 @@ pub fn decode_mob_action(data: &[u8]) -> Option<NetMobAction> {
     Some(out)
 }
 
+pub fn encode_player_attack(a: &NetPlayerAttack) -> Vec<u8> {
+    let a = a.sanitized();
+    let mut b = Vec::with_capacity(8);
+    b.extend_from_slice(&a.target.to_le_bytes());
+    b.extend_from_slice(&a.damage.to_le_bytes());
+    b.push(a.knockback);
+    b.push(a.fire_aspect);
+    b
+}
+
+pub fn decode_player_attack(data: &[u8]) -> Option<NetPlayerAttack> {
+    if data.len() != 8 {
+        return None;
+    }
+    let mut cur = Cursor::new(data);
+    let a = NetPlayerAttack {
+        target: cur.u32()?,
+        damage: cur.u16()?,
+        knockback: cur.u8()?,
+        fire_aspect: cur.u8()?,
+    };
+    if !cur.done() {
+        return None;
+    }
+    Some(a.sanitized())
+}
+
+pub fn encode_player_hit(h: &NetPlayerHit) -> Vec<u8> {
+    let h = h.sanitized();
+    let mut b = Vec::with_capacity(20);
+    b.extend_from_slice(&h.attacker.to_le_bytes());
+    b.extend_from_slice(&h.target.to_le_bytes());
+    b.extend_from_slice(&h.damage.to_le_bytes());
+    b.extend_from_slice(&h.kx.to_le_bytes());
+    b.extend_from_slice(&h.kz.to_le_bytes());
+    b.push(h.knockback);
+    b.push(h.fire_aspect);
+    b
+}
+
+pub fn decode_player_hit(data: &[u8]) -> Option<NetPlayerHit> {
+    if data.len() != 20 {
+        return None;
+    }
+    let mut cur = Cursor::new(data);
+    let h = NetPlayerHit {
+        attacker: cur.u32()?,
+        target: cur.u32()?,
+        damage: cur.u16()?,
+        kx: cur.f32()?,
+        kz: cur.f32()?,
+        knockback: cur.u8()?,
+        fire_aspect: cur.u8()?,
+    };
+    if !cur.done() {
+        return None;
+    }
+    Some(h.sanitized())
+}
+
 fn push_net_mob(buf: &mut Vec<u8>, m: &NetMobState) {
     let m = m.sanitized();
     buf.extend_from_slice(&m.id.to_le_bytes());
@@ -3186,6 +3307,38 @@ impl ClientConn {
     }
 }
 
+/// Constantes de la caja del jugador para validar alcance PvP en el
+/// servidor (coinciden con `player.rs`: 0.6×1.8 y ojos a 1.62).
+const PVP_HALF_WIDTH: f32 = 0.3;
+const PVP_HEIGHT: f32 = 1.8;
+const PVP_EYE_HEIGHT: f32 = 1.62;
+/// Tolerancia de alcance en el servidor: el cliente usa REACH=5.0 y los
+/// estados viajan a 20 Hz; se admite un margen para la latencia.
+const PVP_MAX_REACH: f32 = 6.0;
+
+fn player_attack_in_reach(attacker: PlayerNetState, target: PlayerNetState) -> bool {
+    if attacker.dim != target.dim {
+        return false;
+    }
+    let eye_x = attacker.x;
+    let eye_y = attacker.y + PVP_EYE_HEIGHT;
+    let eye_z = attacker.z;
+    let axis_gap = |v: f32, lo: f32, hi: f32| -> f32 {
+        if v < lo {
+            lo - v
+        } else if v > hi {
+            v - hi
+        } else {
+            0.0
+        }
+    };
+    let dx = axis_gap(eye_x, target.x - PVP_HALF_WIDTH, target.x + PVP_HALF_WIDTH);
+    let dy = axis_gap(eye_y, target.y, target.y + PVP_HEIGHT);
+    let dz = axis_gap(eye_z, target.z - PVP_HALF_WIDTH, target.z + PVP_HALF_WIDTH);
+    let d2 = dx * dx + dy * dy + dz * dz;
+    d2.is_finite() && d2 <= PVP_MAX_REACH * PVP_MAX_REACH
+}
+
 struct ServerState {
     listener: TcpListener,
     seed: u32,
@@ -3747,13 +3900,15 @@ impl ServerState {
                     return;
                 }
                 if e.y < 0 || e.y >= 64 || e.block > MAX_BLOCK_ID || e.variant > 15 || e.dim > 2 {
+                    self.send_edit_result_to(ci, S_BLOCK_REJECT, &e);
                     return;
                 }
-                let (st, role, name) = {
+                let (st, role) = {
                     let c = &self.clients[ci];
-                    (c.state, c.role, c.name.clone())
+                    (c.state, c.role)
                 };
                 if e.dim != st.dim {
+                    self.send_edit_result_to(ci, S_BLOCK_REJECT, &e);
                     return;
                 }
                 let dx = (e.x as f32 + 0.5) - st.x;
@@ -3761,6 +3916,7 @@ impl ServerState {
                 let dz = (e.z as f32 + 0.5) - st.z;
                 if (dx * dx + dy * dy + dz * dz).sqrt() > 12.0 {
                     self.send_system_to(ci, "Edición rechazada: fuera de alcance.");
+                    self.send_edit_result_to(ci, S_BLOCK_REJECT, &e);
                     return;
                 }
                 let radius = self.settings.spawn_protection as i32;
@@ -3777,22 +3933,26 @@ impl ServerState {
                             "El spawn está protegido (33x33): pide a un admin que construya aquí.",
                         );
                     }
+                    self.send_edit_result_to(ci, S_BLOCK_REJECT, &e);
                     return;
                 }
-                {
+                let rate_limited = {
                     let c = &mut self.clients[ci];
                     if c.edit_window_start.elapsed() >= Duration::from_secs(1) {
                         c.edit_window_start = Instant::now();
                         c.edits_in_window = 0;
                     }
                     c.edits_in_window = c.edits_in_window.saturating_add(1);
-                    if c.edits_in_window > 250 {
-                        return;
-                    }
+                    c.edits_in_window > 250
+                };
+                if rate_limited {
+                    self.send_edit_result_to(ci, S_BLOCK_REJECT, &e);
+                    return;
                 }
                 let key = (e.dim, e.x, e.y, e.z);
                 let se = StoredEdit { block: e.block, variant: e.variant };
                 if self.edits.get(&key).copied() == Some(se) {
+                    self.send_edit_result_to(ci, S_BLOCK_ACK, &e);
                     return;
                 }
                 self.edits.insert(key, se);
@@ -3808,7 +3968,56 @@ impl ServerState {
                 push_edit(&mut p, &e);
                 let id = self.clients[ci].id;
                 self.queue_to_all_ready_except(id, S_BLOCK, &p);
-                let _ = name;
+                self.send_edit_result_to(ci, S_BLOCK_ACK, &e);
+            }
+            C_PLAYER_ATTACK => {
+                let Some(req) = decode_player_attack(&payload[1..]) else {
+                    return;
+                };
+                if !self.settings.pvp {
+                    return;
+                }
+                let Some(att) = self.clients.get(ci) else { return };
+                if !att.joined || !att.ready || att.closing {
+                    return;
+                }
+                let attacker_id = att.id;
+                let attacker = att.state;
+                if req.target == attacker_id || req.target == 0 {
+                    return;
+                }
+                let Some(ti) = self.clients.iter().position(|c| {
+                    c.id == req.target && c.joined && c.ready && !c.closing
+                }) else {
+                    return;
+                };
+                let target = self.clients[ti].state;
+                if target.dim != attacker.dim || target.flags & FLAG_CREATIVE != 0 {
+                    return;
+                }
+                if !player_attack_in_reach(attacker, target) {
+                    return;
+                }
+                let dx = target.x - attacker.x;
+                let dz = target.z - attacker.z;
+                let len = (dx * dx + dz * dz).sqrt();
+                let (kx, kz) = if len.is_finite() && len > 1e-4 {
+                    (dx / len, dz / len)
+                } else {
+                    (attacker.yaw.sin(), -attacker.yaw.cos())
+                };
+                let hit = NetPlayerHit {
+                    attacker: attacker_id,
+                    target: req.target,
+                    damage: req.damage,
+                    kx,
+                    kz,
+                    knockback: req.knockback,
+                    fire_aspect: req.fire_aspect,
+                }
+                .sanitized();
+                let p = encode_player_hit(&hit);
+                self.queue_to_ready(S_PLAYER_HIT, &p);
             }
             C_CHAT => {
                 let Some(raw) = cur.string() else { return };
@@ -4065,6 +4274,13 @@ impl ServerState {
             }
             _ => {}
         }
+    }
+
+    fn send_edit_result_to(&mut self, ci: usize, msg_type: u8, e: &BlockEdit) {
+        let Some(c) = self.clients.get_mut(ci) else { return };
+        let mut p = Vec::with_capacity(12);
+        push_edit(&mut p, e);
+        c.queue_frame(msg_type, &p);
     }
 
     fn send_system_to(&mut self, ci: usize, text: &str) {
@@ -5592,6 +5808,7 @@ impl Drop for LocalServer {
 enum ClientCmd {
     State(PlayerNetState),
     Block(BlockEdit),
+    PlayerAttack(NetPlayerAttack),
     Inventory(NetInventory),
     Chat(String),
     Teleport { x: f32, y: f32, z: f32, dim: u8 },
@@ -5616,6 +5833,9 @@ enum RawEvent {
     Leave(u32),
     Snapshot { list: Vec<(u32, PlayerNetState)>, time: u32 },
     Block(BlockEdit),
+    BlockAck(BlockEdit),
+    BlockReject(BlockEdit),
+    PlayerHit(NetPlayerHit),
     Chat { id: u32, text: String },
     World(ServerWorldState),
     Corrected(PlayerNetState),
@@ -6022,6 +6242,10 @@ fn client_thread(
                             push_edit(&mut p, &e);
                             write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_BLOCK, &p)
                         }
+                        ClientCmd::PlayerAttack(a) => {
+                            let p = encode_player_attack(&a);
+                            write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_PLAYER_ATTACK, &p)
+                        }
                         ClientCmd::Inventory(inv) => {
                             let mut p = Vec::with_capacity((INVENTORY_SLOTS + ARMOR_SLOTS + 1) * 13 + 16);
                             push_net_inventory(&mut p, &inv);
@@ -6203,6 +6427,21 @@ fn process_stream_frames(
             S_BLOCK => {
                 if let Some(e) = parse_edit(&mut cur) {
                     let _ = tx_ev.send(RawEvent::Block(e));
+                }
+            }
+            S_BLOCK_ACK => {
+                if let Some(e) = parse_edit(&mut cur) {
+                    let _ = tx_ev.send(RawEvent::BlockAck(e));
+                }
+            }
+            S_BLOCK_REJECT => {
+                if let Some(e) = parse_edit(&mut cur) {
+                    let _ = tx_ev.send(RawEvent::BlockReject(e));
+                }
+            }
+            S_PLAYER_HIT => {
+                if let Some(h) = decode_player_hit(&payload[1..]) {
+                    let _ = tx_ev.send(RawEvent::PlayerHit(h));
                 }
             }
             S_CHAT => {
@@ -6573,6 +6812,15 @@ impl NetClient {
         }
     }
 
+    pub fn send_player_attack(&self, attack: NetPlayerAttack) {
+        if !self.connected {
+            return;
+        }
+        if let Some(tx) = &self.tx_cmd {
+            let _ = tx.send(ClientCmd::PlayerAttack(attack.sanitized()));
+        }
+    }
+
     pub fn send_chat(&self, text: &str) {
         if !self.connected {
             return;
@@ -6763,6 +7011,15 @@ impl NetClient {
                 }
                 RawEvent::Block(e) => {
                     out.push(NetEvent::Block(e));
+                }
+                RawEvent::BlockAck(e) => {
+                    out.push(NetEvent::BlockAck(e));
+                }
+                RawEvent::BlockReject(e) => {
+                    out.push(NetEvent::BlockReject(e));
+                }
+                RawEvent::PlayerHit(h) => {
+                    out.push(NetEvent::PlayerHit(h));
                 }
                 RawEvent::Chat { id, text } => {
                     if self.chat.len() >= 200 {
@@ -8595,6 +8852,316 @@ mod tests {
         c.disconnect();
         srv2.stop();
         cleanup_save(&save);
+    }
+
+    fn collect_player_hit(c: &mut NetClient, ms: u64) -> Option<NetPlayerHit> {
+        let t0 = Instant::now();
+        let mut got = None;
+        while t0.elapsed() < Duration::from_millis(ms) {
+            for ev in c.poll() {
+                if let NetEvent::PlayerHit(h) = ev {
+                    got = Some(h);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        got
+    }
+
+    #[test]
+    fn protocolo_v5_pvp_valida_y_difunde_golpes() {
+        let save = tmp_file("pvp");
+        cleanup_save(&save);
+        let mut srv = LocalServer::start(
+            "127.0.0.1",
+            0,
+            Some(1337),
+            4,
+            Some(save.clone()),
+            "test",
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", srv.addr.port());
+        let mut ana = NetClient::new();
+        ana.connect_with_password(&addr, "Ana", "clave-a").unwrap();
+        let (info_a, _) = wait_joined(&mut ana, Duration::from_secs(3)).unwrap();
+        let mut beto = NetClient::new();
+        beto.connect(&addr, "Beto").unwrap();
+        let (info_b, _) = wait_joined(&mut beto, Duration::from_secs(3)).unwrap();
+        let st = |x: f32, y: f32, z: f32, flags: u8, dim: u8| PlayerNetState {
+            x,
+            y,
+            z,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags,
+            dim,
+        };
+        ana.send_state(st(50.5, 30.0, 50.5, 0, 0));
+        beto.send_state(st(52.5, 30.0, 50.5, 0, 0));
+        thread::sleep(Duration::from_millis(120));
+        ana.send_player_attack(NetPlayerAttack {
+            target: info_b.player_id,
+            damage: 6,
+            knockback: 1,
+            fire_aspect: 0,
+        });
+        let hit = collect_player_hit(&mut beto, 1500).expect("Beto recibe el golpe");
+        assert_eq!(hit.attacker, info_a.player_id);
+        assert_eq!(hit.target, info_b.player_id);
+        assert_eq!(hit.damage, 6);
+        assert!((hit.kx - 1.0).abs() < 1e-3, "kx={}", hit.kx);
+        assert!(hit.kz.abs() < 1e-3, "kz={}", hit.kz);
+        assert_eq!(hit.knockback, 1);
+        assert_eq!(hit.fire_aspect, 0);
+
+        // Fuera de alcance (>6 bloques): el servidor lo ignora.
+        beto.send_state(st(60.5, 30.0, 50.5, 0, 0));
+        thread::sleep(Duration::from_millis(120));
+        let _ = ana.poll();
+        let _ = beto.poll();
+        ana.send_player_attack(NetPlayerAttack {
+            target: info_b.player_id,
+            damage: 6,
+            knockback: 0,
+            fire_aspect: 0,
+        });
+        assert!(collect_player_hit(&mut beto, 250).is_none(), "fuera de alcance");
+
+        // Misma dimensión obligatoria.
+        beto.send_state(st(50.5, 30.0, 50.5, 0, 1));
+        thread::sleep(Duration::from_millis(120));
+        let _ = ana.poll();
+        let _ = beto.poll();
+        ana.send_player_attack(NetPlayerAttack {
+            target: info_b.player_id,
+            damage: 6,
+            knockback: 0,
+            fire_aspect: 0,
+        });
+        assert!(collect_player_hit(&mut beto, 250).is_none(), "otra dimensión");
+        beto.send_state(st(52.5, 30.0, 50.5, 0, 0));
+        thread::sleep(Duration::from_millis(120));
+
+        // Objetivo inválido: a sí mismo o inexistente.
+        let _ = ana.poll();
+        let _ = beto.poll();
+        ana.send_player_attack(NetPlayerAttack {
+            target: info_a.player_id,
+            damage: 6,
+            knockback: 0,
+            fire_aspect: 0,
+        });
+        ana.send_player_attack(NetPlayerAttack {
+            target: 9999,
+            damage: 6,
+            knockback: 0,
+            fire_aspect: 0,
+        });
+        assert!(collect_player_hit(&mut beto, 250).is_none(), "objetivo inválido");
+
+        // Víctima en creativo: invulnerable.
+        beto.send_state(st(52.5, 30.0, 50.5, FLAG_CREATIVE, 0));
+        thread::sleep(Duration::from_millis(120));
+        let _ = ana.poll();
+        let _ = beto.poll();
+        ana.send_player_attack(NetPlayerAttack {
+            target: info_b.player_id,
+            damage: 6,
+            knockback: 0,
+            fire_aspect: 0,
+        });
+        assert!(collect_player_hit(&mut beto, 250).is_none(), "creativo invulnerable");
+        beto.send_state(st(52.5, 30.0, 50.5, 0, 0));
+        thread::sleep(Duration::from_millis(120));
+
+        // PvP desactivado por consola: no se difunde el golpe.
+        let tx = srv.console_sender();
+        tx.send("pvp off".into()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && ana.world_state().pvp {
+            let _ = ana.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!ana.world_state().pvp, "el cliente recibe pvp=false");
+        let _ = ana.poll();
+        let _ = beto.poll();
+        ana.send_player_attack(NetPlayerAttack {
+            target: info_b.player_id,
+            damage: 6,
+            knockback: 0,
+            fire_aspect: 0,
+        });
+        assert!(collect_player_hit(&mut beto, 250).is_none(), "PvP desactivado");
+        ana.disconnect();
+        beto.disconnect();
+        thread::sleep(Duration::from_millis(80));
+        srv.stop();
+        cleanup_save(&save);
+    }
+
+    #[test]
+    fn protocolo_v5_edits_ack_rechazo_y_sin_eco() {
+        let save = tmp_file("edits_result");
+        cleanup_save(&save);
+        let mut srv = LocalServer::start(
+            "127.0.0.1",
+            0,
+            Some(1337),
+            4,
+            Some(save.clone()),
+            "test",
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", srv.addr.port());
+        let mut ana = NetClient::new();
+        ana.connect_with_password(&addr, "Ana", "clave-a").unwrap();
+        let (_, _) = wait_joined(&mut ana, Duration::from_secs(3)).unwrap();
+        let mut beto = NetClient::new();
+        beto.connect(&addr, "Beto").unwrap();
+        let (_, _) = wait_joined(&mut beto, Duration::from_secs(3)).unwrap();
+        let st = |x: f32, y: f32, z: f32| PlayerNetState {
+            x,
+            y,
+            z,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+            dim: 0,
+        };
+        ana.send_state(st(50.5, 30.0, 50.5));
+        beto.send_state(st(112.5, 30.0, 102.5));
+        thread::sleep(Duration::from_millis(120));
+        let ed = BlockEdit { x: 52, y: 30, z: 50, block: 1, variant: 0, dim: 0 };
+        ana.send_block(ed);
+        let got_ack = wait_until(&mut ana, Duration::from_secs(2), |a| {
+            a.poll().into_iter().any(|e| matches!(e, NetEvent::BlockAck(g) if g == ed))
+        });
+        let got_block = wait_until(&mut beto, Duration::from_secs(2), |b| {
+            b.poll().into_iter().any(|e| matches!(e, NetEvent::Block(g) if g == ed))
+        });
+        assert!(got_ack, "el emisor recibe ACK de su edición aceptada");
+        assert!(got_block, "el otro cliente recibe el bloque aceptado");
+        // Reenviar la misma edición: ACK sin segundo broadcast.
+        let _ = beto.poll();
+        ana.send_block(ed);
+        let dup_ack = wait_until(&mut ana, Duration::from_secs(2), |a| {
+            a.poll().into_iter().any(|e| matches!(e, NetEvent::BlockAck(g) if g == ed))
+        });
+        assert!(dup_ack, "edición duplicada confirmada");
+        let leaked_dup = wait_until(&mut beto, Duration::from_millis(180), |b| {
+            b.poll().into_iter().any(|e| matches!(e, NetEvent::Block(g) if g == ed))
+        });
+        assert!(!leaked_dup, "duplicado no se rebroadcast");
+
+        // Fuera de alcance: rechazo al emisor y nada al resto.
+        let far = BlockEdit { x: 70, y: 30, z: 50, block: 1, variant: 0, dim: 0 };
+        let _ = beto.poll();
+        ana.send_block(far);
+        let far_reject = wait_until(&mut ana, Duration::from_secs(2), |a| {
+            a.poll().into_iter().any(|e| matches!(e, NetEvent::BlockReject(g) if g == far))
+        });
+        assert!(far_reject, "fuera de alcance devuelve BlockReject al emisor");
+        let far_leak = wait_until(&mut beto, Duration::from_millis(180), |b| {
+            b.poll().into_iter().any(|e| matches!(e, NetEvent::Block(g) if g == far))
+        });
+        assert!(!far_leak, "fuera de alcance no se difunde");
+
+        // Protección de spawn: Beto (rol jugador) recibe rechazo.
+        let prot = BlockEdit { x: 112, y: 30, z: 102, block: 1, variant: 0, dim: 0 };
+        let _ = ana.poll();
+        beto.send_block(prot);
+        let prot_reject = wait_until(&mut beto, Duration::from_secs(2), |b| {
+            b.poll().into_iter().any(|e| matches!(e, NetEvent::BlockReject(g) if g == prot))
+        });
+        assert!(prot_reject, "edición protegida devuelve rechazo");
+        let prot_leak = wait_until(&mut ana, Duration::from_millis(180), |a| {
+            a.poll().into_iter().any(|e| matches!(e, NetEvent::Block(g) if g == prot))
+        });
+        assert!(!prot_leak, "edición protegida no se difunde");
+
+        // Dimensión incorrecta: rechazo.
+        let wrong_dim = BlockEdit { x: 52, y: 30, z: 50, block: 1, variant: 0, dim: 1 };
+        ana.send_block(wrong_dim);
+        let wd_reject = wait_until(&mut ana, Duration::from_secs(2), |a| {
+            a.poll().into_iter().any(|e| matches!(e, NetEvent::BlockReject(g) if g == wrong_dim))
+        });
+        assert!(wd_reject, "dimensión incorrecta devuelve rechazo");
+
+        ana.disconnect();
+        beto.disconnect();
+        thread::sleep(Duration::from_millis(80));
+        srv.stop();
+        cleanup_save(&save);
+    }
+
+    #[test]
+    fn protocolo_v5_serializa_ataque_y_golpe_pvp() {
+        let a = NetPlayerAttack { target: 7, damage: 999, knockback: 9, fire_aspect: 9 };
+        let enc = encode_player_attack(&a);
+        assert_eq!(enc.len(), 8);
+        assert_eq!(
+            decode_player_attack(&enc),
+            Some(NetPlayerAttack { target: 7, damage: 100, knockback: 3, fire_aspect: 2 })
+        );
+        assert!(decode_player_attack(&enc[..enc.len() - 1]).is_none());
+        let mut extra = enc.clone();
+        extra.push(0);
+        assert!(decode_player_attack(&extra).is_none());
+
+        let h = NetPlayerHit {
+            attacker: 1,
+            target: 2,
+            damage: 7,
+            kx: f32::NAN,
+            kz: 2.0,
+            knockback: 9,
+            fire_aspect: 9,
+        };
+        let enc = encode_player_hit(&h);
+        assert_eq!(enc.len(), 20);
+        assert_eq!(
+            decode_player_hit(&enc),
+            Some(NetPlayerHit {
+                attacker: 1,
+                target: 2,
+                damage: 7,
+                kx: 0.0,
+                kz: 1.0,
+                knockback: 3,
+                fire_aspect: 2,
+            })
+        );
+        assert!(decode_player_hit(&enc[..enc.len() - 1]).is_none());
+        let mut extra = enc.clone();
+        extra.push(0);
+        assert!(decode_player_hit(&extra).is_none());
+
+        // Alcance PvP del servidor: distancia a la caja del objetivo.
+        let att = PlayerNetState {
+            x: 10.5,
+            y: 20.0,
+            z: 10.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+            dim: 0,
+        };
+        let mut tgt = PlayerNetState {
+            x: 15.5,
+            y: 20.0,
+            z: 10.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+            dim: 0,
+        };
+        assert!(player_attack_in_reach(att, tgt));
+        tgt.x = 18.0;
+        assert!(!player_attack_in_reach(att, tgt));
+        tgt.x = 15.5;
+        tgt.dim = 1;
+        assert!(!player_attack_in_reach(att, tgt));
     }
 
     #[test]
