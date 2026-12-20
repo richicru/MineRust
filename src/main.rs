@@ -1226,6 +1226,15 @@ pub struct Boot {
     pub net_edits_by_dim: [std::collections::BTreeMap<(i32, i32, i32), (u8, u8)>; 3],
     /// PvP activado por el servidor (estado compartido).
     pub mp_pvp: bool,
+    /// Este cliente es el anfitrión autoritativo de la simulación de mobs.
+    pub net_is_host: bool,
+    /// Último estado sincronizado de contenedores del servidor.
+    pub net_containers_cache: std::collections::HashMap<(i32, i32, i32), net::NetContainer>,
+    /// Acumulador de ms para enviar instantáneas de entidades (20 Hz, anfitrión).
+    pub net_mob_ms: u32,
+    /// Orbes de XP recogidos localmente por un invitado a la espera de que
+    /// desaparezcan de la siguiente instantánea del anfitrión.
+    pub net_xp_suppressed: std::collections::HashSet<u32>,
     /// Estado/último mensaje de conexión multijugador para la UI.
     pub mp_status: String,
     /// Etiqueta del servidor conectado (HUD en partida).
@@ -1658,6 +1667,10 @@ impl Boot {
                 std::collections::BTreeMap::new(),
             ],
             mp_pvp: true,
+            net_is_host: false,
+            net_containers_cache: std::collections::HashMap::new(),
+            net_mob_ms: 0,
+            net_xp_suppressed: std::collections::HashSet::new(),
             mp_status: String::new(),
             mp_server_label: String::new(),
             net_state_ms: 0,
@@ -3741,6 +3754,11 @@ pub fn start_new_world_named(
     boot.mp_password.clear();
     boot.mp_invite.clear();
     boot.mp_pvp = true;
+    boot.net_is_host = false;
+    boot.net_containers_cache.clear();
+    boot.net_mob_ms = 0;
+    boot.net_xp_suppressed.clear();
+    boot.drops.net_authoritative = false;
     // Fase 17D: un mundo nuevo empieza SIN logros consecuídos.
     boot.achv = crate::achievements::Achievements::new();
     // Fase 8: un mundo nuevo empieza al inicio del día (tick 0, wiki
@@ -3901,6 +3919,201 @@ pub fn net_profile_from_boot(boot: &Boot) -> net::NetPlayerProfile {
         dead: p.dead,
     }
     .sanitized()
+}
+
+fn slot_to_net_slot(s: Slot) -> net::NetSlot {
+    net::NetSlot { item: s.item, count: s.count, dur: s.dur, ench: s.ench }
+}
+
+fn net_slot_to_slot(s: net::NetSlot) -> Slot {
+    if s.is_empty() {
+        Slot::EMPTY
+    } else {
+        Slot { item: s.item, count: s.count, dur: s.dur, ench: s.ench }
+    }
+}
+
+fn net_containers_from_boot(
+    boot: &Boot,
+) -> std::collections::HashMap<(i32, i32, i32), net::NetContainer> {
+    let mut out = std::collections::HashMap::new();
+    for (&(x, y, z), slots) in boot.chests.iter() {
+        let mut ns = [net::NetSlot::EMPTY; net::CHEST_SLOTS_NET];
+        for (i, s) in slots.iter().enumerate() {
+            ns[i] = slot_to_net_slot(*s);
+        }
+        out.insert(
+            (x, y, z),
+            net::NetContainer::Chest { x, y, z, slots: ns }.sanitized(),
+        );
+    }
+    for (&(x, y, z), f) in boot.furnaces.iter() {
+        out.insert(
+            (x, y, z),
+            net::NetContainer::Furnace {
+                x,
+                y,
+                z,
+                slots: [
+                    slot_to_net_slot(f.slots[0]),
+                    slot_to_net_slot(f.slots[1]),
+                    slot_to_net_slot(f.slots[2]),
+                ],
+                burn: f.burn,
+                burn_max: f.burn_max,
+                cook: f.cook,
+                cook_item: f.cook_item,
+            }
+            .sanitized(),
+        );
+    }
+    for (&(x, y, z), b) in boot.brewing.iter() {
+        out.insert(
+            (x, y, z),
+            net::NetContainer::Brewing {
+                x,
+                y,
+                z,
+                ingredient: slot_to_net_slot(b.ingredient),
+                bottles: [
+                    slot_to_net_slot(b.bottles[0]),
+                    slot_to_net_slot(b.bottles[1]),
+                    slot_to_net_slot(b.bottles[2]),
+                ],
+                progress: b.progress,
+            }
+            .sanitized(),
+        );
+    }
+    for (&(x, y, z), j) in boot.jukeboxes.iter() {
+        out.insert(
+            (x, y, z),
+            net::NetContainer::Jukebox {
+                x,
+                y,
+                z,
+                disc: j.disc,
+                playing: j.playing,
+                elapsed: j.elapsed,
+            }
+            .sanitized(),
+        );
+    }
+    out
+}
+
+fn apply_net_container_to_boot(boot: &mut Boot, c: &net::NetContainer) {
+    let c = c.sanitized();
+    let pos = c.pos();
+    match &c {
+        net::NetContainer::Chest { slots, .. } => {
+            let mut out = crate::chest::empty();
+            for (i, s) in slots.iter().enumerate() {
+                out[i] = net_slot_to_slot(*s);
+            }
+            boot.chests.insert(pos, out);
+        }
+        net::NetContainer::Furnace {
+            slots,
+            burn,
+            burn_max,
+            cook,
+            cook_item,
+            ..
+        } => {
+            boot.furnaces.insert(
+                pos,
+                crate::furnace::FurnaceState {
+                    slots: [
+                        net_slot_to_slot(slots[0]),
+                        net_slot_to_slot(slots[1]),
+                        net_slot_to_slot(slots[2]),
+                    ],
+                    burn: *burn,
+                    burn_max: *burn_max,
+                    cook: *cook,
+                    cook_item: *cook_item,
+                },
+            );
+        }
+        net::NetContainer::Brewing {
+            ingredient,
+            bottles,
+            progress,
+            ..
+        } => {
+            boot.brewing.insert(
+                pos,
+                crate::potions::BrewState {
+                    ingredient: net_slot_to_slot(*ingredient),
+                    bottles: [
+                        net_slot_to_slot(bottles[0]),
+                        net_slot_to_slot(bottles[1]),
+                        net_slot_to_slot(bottles[2]),
+                    ],
+                    progress: *progress,
+                },
+            );
+        }
+        net::NetContainer::Jukebox { disc, playing, elapsed, .. } => {
+            boot.jukeboxes.insert(
+                pos,
+                crate::jukebox::JukeboxState { disc: *disc, playing: *playing, elapsed: *elapsed },
+            );
+        }
+    }
+    boot.net_containers_cache.insert(pos, c);
+}
+
+fn remove_net_container_from_boot(boot: &mut Boot, pos: (i32, i32, i32)) {
+    boot.chests.remove(&pos);
+    boot.furnaces.remove(&pos);
+    boot.brewing.remove(&pos);
+    boot.jukeboxes.remove(&pos);
+    boot.net_containers_cache.remove(&pos);
+    if boot.open_chest == Some(crate::chest::ChestOpen::Block(pos)) {
+        boot.open_chest = None;
+        if boot.screen == menu::Screen::Chest {
+            boot.screen = menu::Screen::Playing;
+        }
+    }
+    if boot.open_furnace == Some(pos) {
+        boot.open_furnace = None;
+        if boot.screen == menu::Screen::Furnace {
+            boot.screen = menu::Screen::Playing;
+        }
+    }
+    if boot.open_brewing == Some(pos) {
+        boot.open_brewing = None;
+        if boot.screen == menu::Screen::BrewingStand {
+            boot.screen = menu::Screen::Playing;
+        }
+    }
+}
+
+fn sync_net_containers(boot: &mut Boot) {
+    let current = net_containers_from_boot(boot);
+    let mut updates: Vec<net::NetContainer> = Vec::new();
+    let mut removals: Vec<(i32, i32, i32)> = Vec::new();
+    for (pos, c) in current.iter() {
+        if boot.net_containers_cache.get(pos) != Some(c) {
+            updates.push(c.clone());
+        }
+    }
+    for pos in boot.net_containers_cache.keys() {
+        if !current.contains_key(pos) {
+            removals.push(*pos);
+        }
+    }
+    for pos in removals {
+        boot.net.send_container_remove(pos.0, pos.1, pos.2);
+        boot.net_containers_cache.remove(&pos);
+    }
+    for c in updates {
+        let pos = c.pos();
+        boot.net.send_container(&c);
+        boot.net_containers_cache.insert(pos, c);
+    }
 }
 
 fn apply_net_world_state(boot: &mut Boot) {
@@ -4093,6 +4306,360 @@ fn draw_net_chat_overlay(boot: &crate::Boot) {
     }
 }
 
+fn guest_online(boot: &Boot) -> bool {
+    boot.net.is_connected() && !boot.net_is_host
+}
+
+fn mob_kind_to_u8(k: mobs::MobKind) -> u8 {
+    mobs::MobKind::ALL
+        .iter()
+        .position(|&x| x == k)
+        .unwrap_or(0) as u8
+}
+
+fn mob_kind_from_u8(v: u8) -> Option<mobs::MobKind> {
+    mobs::MobKind::ALL.get(v as usize).copied()
+}
+
+fn send_mob_action(boot: &Boot, action: net::NetMobAction) {
+    if boot.net.is_connected() {
+        boot.net.send_mob_action(&net::encode_mob_action(&action));
+    }
+}
+
+/// Serializa las entidades de la dimensión activa del anfitrión para los
+/// invitados. Se envía a 20 Hz desde `pump_net_playing`.
+fn net_snapshot_from_boot(boot: &Boot) -> net::NetMobSnapshot {
+    use net::*;
+    let mobs = boot
+        .mobs
+        .mobs
+        .iter()
+        .map(|m| {
+            let mut flags = 0u8;
+            if m.baby {
+                flags |= NET_MOB_FLAG_BABY;
+            }
+            if m.on_ground {
+                flags |= NET_MOB_FLAG_ON_GROUND;
+            }
+            if m.burning {
+                flags |= NET_MOB_FLAG_BURNING;
+            }
+            if m.sheared {
+                flags |= NET_MOB_FLAG_SHEARED;
+            }
+            if m.saddled {
+                flags |= NET_MOB_FLAG_SADDLED;
+            }
+            if m.charged {
+                flags |= NET_MOB_FLAG_CHARGED;
+            }
+            NetMobState {
+                id: m.id,
+                kind: mob_kind_to_u8(m.kind),
+                x: m.pos.x,
+                y: m.pos.y,
+                z: m.pos.z,
+                px: m.prev_pos.x,
+                py: m.prev_pos.y,
+                pz: m.prev_pos.z,
+                vx: m.vel.x,
+                vy: m.vel.y,
+                vz: m.vel.z,
+                yaw: m.yaw,
+                prev_yaw: m.prev_yaw,
+                hurt_anim: m.hurt_anim.min(u16::MAX as u32) as u16,
+                hurt_dx: m.hurt_dir.x,
+                hurt_dz: m.hurt_dir.z,
+                health: m.health,
+                age: m.age,
+                fuse: m.fuse.map(|v| v.min(i16::MAX as u32) as i16).unwrap_or(-1),
+                color: m.color & 15,
+                size: m.size,
+                love: m.love.min(u16::MAX as u32) as u16,
+                flags,
+            }
+        })
+        .collect();
+    let xp = boot
+        .mobs
+        .xp
+        .orbs
+        .iter()
+        .map(|o| NetXpOrbState {
+            id: o.net_id,
+            x: o.pos.x,
+            y: o.pos.y,
+            z: o.pos.z,
+            value: o.value,
+            dim: o.dim.as_u8(),
+        })
+        .collect();
+    let pt = |p: Vec3| NetPoint3 { x: p.x, y: p.y, z: p.z };
+    let arrows = boot.mobs.arrows().iter().map(|a| pt(a.pos)).collect();
+    let fireballs = boot
+        .mobs
+        .fireballs()
+        .iter()
+        .map(|f| NetFireballState {
+            x: f.pos.x,
+            y: f.pos.y,
+            z: f.pos.z,
+            kind: match f.kind {
+                mobs::FireballKind::Ghast => 0,
+                mobs::FireballKind::Blaze => 1,
+            },
+            deflected: f.deflected,
+        })
+        .collect();
+    let pearls = boot.mobs.pearls().iter().map(|p| pt(p.pos)).collect();
+    let eyes = boot.mobs.eyes().iter().map(|e| pt(e.pos)).collect();
+    let splashes = boot
+        .mobs
+        .splashes()
+        .iter()
+        .map(|s| NetSplashState { x: s.pos.x, y: s.pos.y, z: s.pos.z, item: s.item })
+        .collect();
+    let snowballs = boot.mobs.snowballs().iter().map(|s| pt(s.pos)).collect();
+    NetMobSnapshot {
+        dim: boot.dim.as_u8(),
+        ticks: boot.mobs.ticks,
+        mobs,
+        xp,
+        arrows,
+        fireballs,
+        pearls,
+        eyes,
+        splashes,
+        snowballs,
+    }
+}
+
+/// Aplica una instantánea del anfitrión en un cliente invitado.
+fn apply_mob_snapshot(boot: &mut Boot, data: &[u8]) {
+    if !guest_online(boot) {
+        return;
+    }
+    let Some(snap) = net::decode_mob_snapshot(data) else {
+        return;
+    };
+    if snap.dim != boot.dim.as_u8() {
+        boot.mobs.apply_net_snapshot(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            snap.ticks,
+        );
+        return;
+    }
+    let present: std::collections::HashSet<u32> = snap.xp.iter().map(|o| o.id).collect();
+    boot.net_xp_suppressed.retain(|id| present.contains(id));
+    let mobs: Vec<mobs::Mob> = snap
+        .mobs
+        .iter()
+        .filter_map(|m| {
+            let kind = mob_kind_from_u8(m.kind)?;
+            let pos = vec3(m.x, m.y, m.z);
+            let mut mob = mobs::Mob::net_placeholder(m.id, kind, pos);
+            mob.prev_pos = vec3(m.px, m.py, m.pz);
+            mob.vel = vec3(m.vx, m.vy, m.vz);
+            mob.yaw = m.yaw;
+            mob.prev_yaw = m.prev_yaw;
+            mob.hurt_anim = m.hurt_anim as u32;
+            mob.hurt_dir = vec3(m.hurt_dx, 0.0, m.hurt_dz);
+            mob.health = m.health;
+            mob.age = m.age;
+            mob.fuse = if m.fuse >= 0 { Some(m.fuse as u32) } else { None };
+            mob.color = m.color & 15;
+            mob.size = m.size;
+            mob.love = m.love as u32;
+            mob.baby = m.flags & net::NET_MOB_FLAG_BABY != 0;
+            mob.on_ground = m.flags & net::NET_MOB_FLAG_ON_GROUND != 0;
+            mob.burning = m.flags & net::NET_MOB_FLAG_BURNING != 0;
+            mob.sheared = m.flags & net::NET_MOB_FLAG_SHEARED != 0;
+            mob.saddled = m.flags & net::NET_MOB_FLAG_SADDLED != 0;
+            mob.charged = m.flags & net::NET_MOB_FLAG_CHARGED != 0;
+            Some(mob)
+        })
+        .collect();
+    let xp_orbs: Vec<crate::xp::XpOrb> = snap
+        .xp
+        .iter()
+        .filter(|o| !boot.net_xp_suppressed.contains(&o.id))
+        .map(|o| crate::xp::XpOrb {
+            pos: vec3(o.x, o.y, o.z),
+            vel: Vec3::ZERO,
+            value: o.value,
+            dim: Dim::from_u8(o.dim),
+            net_id: o.id,
+        })
+        .collect();
+    let arrows: Vec<mobs::Arrow> = snap
+        .arrows
+        .iter()
+        .map(|p| mobs::Arrow {
+            pos: vec3(p.x, p.y, p.z),
+            vel: Vec3::ZERO,
+            damage: 0,
+            age: 0,
+            by_player: false,
+            stuck: false,
+            anchor: None,
+            origin: vec3(p.x, p.y, p.z),
+        })
+        .collect();
+    let fireballs: Vec<mobs::Fireball> = snap
+        .fireballs
+        .iter()
+        .map(|f| mobs::Fireball {
+            pos: vec3(f.x, f.y, f.z),
+            vel: Vec3::ZERO,
+            kind: if f.kind == 0 { mobs::FireballKind::Ghast } else { mobs::FireballKind::Blaze },
+            age: 0,
+            deflected: f.deflected,
+        })
+        .collect();
+    let pearls: Vec<mobs::Pearl> = snap
+        .pearls
+        .iter()
+        .map(|p| mobs::Pearl { pos: vec3(p.x, p.y, p.z), vel: Vec3::ZERO, age: 0 })
+        .collect();
+    let eyes: Vec<mobs::ThrownEye> = snap
+        .eyes
+        .iter()
+        .map(|p| mobs::ThrownEye {
+            pos: vec3(p.x, p.y, p.z),
+            vel: Vec3::ZERO,
+            age: 0,
+            floating: false,
+        })
+        .collect();
+    let splashes: Vec<mobs::SplashProjectile> = snap
+        .splashes
+        .iter()
+        .map(|f| mobs::SplashProjectile {
+            pos: vec3(f.x, f.y, f.z),
+            vel: Vec3::ZERO,
+            age: 0,
+            item: f.item,
+        })
+        .collect();
+    let snowballs: Vec<mobs::Snowball> = snap
+        .snowballs
+        .iter()
+        .map(|p| mobs::Snowball { pos: vec3(p.x, p.y, p.z), vel: Vec3::ZERO, age: 0 })
+        .collect();
+    boot.mobs.apply_net_snapshot(
+        mobs,
+        arrows,
+        fireballs,
+        pearls,
+        eyes,
+        splashes,
+        snowballs,
+        xp_orbs,
+        snap.ticks,
+    );
+}
+
+/// Aplica en el anfitrión una acción reenviada por un invitado.
+fn apply_mob_action(boot: &mut Boot, data: &[u8]) {
+    if !boot.net_is_host {
+        return;
+    }
+    let Some(action) = net::decode_mob_action(data) else {
+        return;
+    };
+    match action {
+        net::NetMobAction::Attack { id, damage, kb, looting, fire_aspect } => {
+            if fire_aspect > 0 {
+                boot.mobs.set_fire_aspect(id, fire_aspect);
+            }
+            let _ = boot.mobs.hit_mob(
+                id,
+                damage as i32,
+                vec3(kb[0], kb[1], kb[2]),
+                &mut boot.drops,
+                looting,
+            );
+        }
+        net::NetMobAction::DeflectFireball(i) => {
+            let _ = boot.mobs.deflect_fireball(i as usize);
+        }
+        net::NetMobAction::Feed(id) => {
+            boot.mobs.feed(id);
+        }
+        net::NetMobAction::Shear(id) => {
+            let _ = boot.mobs.shear(id, &mut boot.drops);
+        }
+        net::NetMobAction::Paint { id, item } => {
+            let _ = boot.mobs.paint(id, item);
+        }
+        net::NetMobAction::Saddle(id) => {
+            boot.mobs.saddle(id);
+        }
+        net::NetMobAction::Pearl { from, dir } => {
+            boot.mobs.spawn_pearl(
+                vec3(from[0], from[1], from[2]),
+                vec3(dir[0], dir[1], dir[2]),
+            );
+        }
+        net::NetMobAction::Eye { from, dir } => {
+            boot.mobs.spawn_eye(
+                vec3(from[0], from[1], from[2]),
+                vec3(dir[0], dir[1], dir[2]),
+            );
+        }
+        net::NetMobAction::Splash { from, dir, item } => {
+            boot.mobs.spawn_splash(
+                vec3(from[0], from[1], from[2]),
+                vec3(dir[0], dir[1], dir[2]),
+                item,
+            );
+        }
+        net::NetMobAction::Snowball { from, dir } => {
+            boot.mobs.spawn_snowball(
+                vec3(from[0], from[1], from[2]),
+                vec3(dir[0], dir[1], dir[2]),
+            );
+        }
+        net::NetMobAction::Arrow { from, dir, ratio } => {
+            boot.mobs.spawn_player_arrow(
+                vec3(from[0], from[1], from[2]),
+                vec3(dir[0], dir[1], dir[2]),
+                ratio,
+            );
+        }
+        net::NetMobAction::XpPickup { id, x, y, z } => {
+            let pos = vec3(x, y, z);
+            let ok = boot
+                .mobs
+                .xp
+                .orbs
+                .iter()
+                .any(|o| o.net_id == id && (o.pos - pos).length() <= 4.0);
+            if ok {
+                boot.mobs.xp.remove_net_id(id);
+            }
+        }
+        net::NetMobAction::XpSpawn { x, y, z, total, dim } => {
+            let total = total.min(1_000_000);
+            if total > 0 {
+                let old_dim = boot.mobs.xp.dim;
+                boot.mobs.xp.dim = Dim::from_u8(dim);
+                boot.mobs.xp.spawn_value(vec3(x, y, z), total);
+                boot.mobs.xp.dim = old_dim;
+            }
+        }
+    }
+}
+
 fn record_played_server(boot: &Boot, info: &net::WelcomeInfo) {
     let addr = boot.net.address().trim();
     if addr.is_empty() || addr.starts_with("local:") {
@@ -4127,6 +4694,42 @@ pub fn poll_network(boot: &mut Boot) {
             net::NetEvent::World(ws) => {
                 boot.mp_pvp = ws.pvp;
             }
+            net::NetEvent::Container(c) => {
+                apply_net_container_to_boot(boot, &c);
+            }
+            net::NetEvent::ContainerRemoved(pos) => {
+                remove_net_container_from_boot(boot, pos);
+            }
+            net::NetEvent::DropSpawn(d) => {
+                boot.drops.insert_net_drop(drops::ItemDrop {
+                    pos: vec3(d.x, d.y, d.z),
+                    vel: vec3(0.0, 1.5, 0.0),
+                    item: d.item,
+                    count: d.count,
+                    dur: d.dur,
+                    ench: d.ench,
+                    age: d.age,
+                    dim: Dim::from_u8(d.dim),
+                    pickup_delay: d.pickup_delay,
+                    net_id: d.id,
+                });
+            }
+            net::NetEvent::DropRemoved(id) => {
+                boot.drops.remove_net_drop(id);
+            }
+            net::NetEvent::MobSnapshot(data) => {
+                apply_mob_snapshot(boot, &data);
+            }
+            net::NetEvent::MobAction(data) => {
+                apply_mob_action(boot, &data);
+            }
+            net::NetEvent::Host(is_host) => {
+                boot.net_is_host = is_host;
+                boot.net_mob_ms = 0;
+                if is_host {
+                    boot.net_xp_suppressed.clear();
+                }
+            }
             net::NetEvent::Corrected(st) => {
                 if boot.net.is_connected() {
                     if st.dim != boot.dim.as_u8() {
@@ -4152,6 +4755,13 @@ pub fn poll_network(boot: &mut Boot) {
     }
     if disconnect_after {
         boot.net.disconnect();
+        boot.net_is_host = false;
+        boot.net_containers_cache.clear();
+        boot.net_mob_ms = 0;
+        boot.net_xp_suppressed.clear();
+        boot.drops.net_authoritative = false;
+        boot.drops.net_spawn_outbox.clear();
+        boot.drops.net_picked.clear();
     }
 }
 
@@ -4284,6 +4894,8 @@ fn pump_net_playing(boot: &mut Boot, dt: f32) {
     let inv_to_send = net_inventory_from_inventory(&boot.inventory, &boot.player.armor);
     boot.net.sync_inventory(inv_to_send);
     boot.net.sync_profile(net_profile_from_boot(boot));
+    // Las ediciones de bloque van ANTES que los contenedores/drops del mismo
+    // frame: el servidor valida que el bloque exista al aceptar el contenedor.
     for (x, y, z, block, old_block, old_variant) in boot.world.drain_net_outbox() {
         // Protección del spawn también en cliente: si un jugador normal
         // intenta editar dentro del radio protegido, se revierte al instante
@@ -4310,6 +4922,40 @@ fn pump_net_playing(boot: &mut Boot, dt: f32) {
             variant,
             dim: boot.dim.as_u8(),
         });
+    }
+    sync_net_containers(boot);
+    for d in boot.drops.take_net_spawn_outbox() {
+        boot.net.send_drop_spawn(net::NetDrop {
+            id: 0,
+            x: d.pos.x,
+            y: d.pos.y,
+            z: d.pos.z,
+            dim: d.dim.as_u8(),
+            item: d.item,
+            count: d.count,
+            dur: d.dur,
+            ench: d.ench,
+            age: d.age,
+            pickup_delay: d.pickup_delay,
+        });
+    }
+    for (id, remaining) in boot.drops.take_net_picked() {
+        boot.net.send_drop_pick(id, remaining);
+    }
+    // Instantánea autoritativa de entidades (20 Hz) del anfitrión.
+    if boot.net_is_host {
+        boot.net_mob_ms = boot
+            .net_mob_ms
+            .saturating_add((dt.max(0.0) * 1000.0).round() as u32);
+        if boot.net_mob_ms >= 50 {
+            boot.net_mob_ms = 0;
+            let bytes = net::encode_mob_snapshot(&net_snapshot_from_boot(boot));
+            if bytes.len() <= 60_000 {
+                boot.net.send_mob_snapshot(&bytes);
+            }
+        }
+    } else {
+        boot.net_mob_ms = 0;
     }
 }
 
@@ -4372,7 +5018,12 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
     if !info.name.is_empty() {
         boot.player_name = net::sanitize_name(&info.name);
     }
+    boot.net_containers_cache.clear();
+    boot.net_mob_ms = 0;
+    boot.net_xp_suppressed.clear();
+    boot.net_is_host = info.is_host;
     boot.drops = DropManager::new();
+    boot.drops.net_authoritative = true;
     boot.food = FoodState::new();
     boot.furnaces = crate::furnace::FurnaceRegistry::new();
     boot.open_furnace = None;
@@ -4520,6 +5171,12 @@ pub fn load_save_into_boot(boot: &mut Boot, path: &str) -> Result<String, String
     boot.rules_overlay_timer = 0.0;
     boot.mp_password.clear();
     boot.mp_invite.clear();
+    boot.mp_pvp = true;
+    boot.net_is_host = false;
+    boot.net_containers_cache.clear();
+    boot.net_mob_ms = 0;
+    boot.net_xp_suppressed.clear();
+    boot.drops.net_authoritative = false;
     let mut extra_ow = std::mem::take(&mut data.extra_chunks[0]);
     let mut extra_ne = std::mem::take(&mut data.extra_chunks[1]);
     let mut extra_en = std::mem::take(&mut data.extra_chunks[2]);
@@ -4696,6 +5353,9 @@ pub fn load_save_into_boot(boot: &mut Boot, path: &str) -> Result<String, String
         // jugador al cargar (los legacy migran con Overworld dentro de
         // data.drops).
         dim,
+        net_authoritative: false,
+        net_spawn_outbox: Vec::new(),
+        net_picked: Vec::new(),
     };
     // Fase 15A: los orbes de XP NO se persisten (decisión ROADMAP 15A,
     // mismo trato que los mobs): se vacían al cargar y la etiqueta de
@@ -6163,8 +6823,27 @@ async fn main() {
                 }
                 // Fase 15A (wiki Experience): orbes de XP — gravedad
                 // suave, imán y recogida. Los de la OTRA dimensión se
-                // congelan dentro del propio gestor (XpOrb.dim).
-                boot.mobs.xp.update(&boot.world, &mut boot.player, dt);
+                // congelan dentro del propio gestor (XpOrb.dim). En
+                // multijugador el invitado no simula la física: las
+                // posiciones llegan del anfitrión y solo detecta contacto.
+                if guest_online(&boot) {
+                    let got = boot.mobs.xp.collect_net_client(&mut boot.player);
+                    for id in got {
+                        boot.net_xp_suppressed.insert(id);
+                        let p = boot.player.pos;
+                        send_mob_action(
+                            &boot,
+                            net::NetMobAction::XpPickup {
+                                id,
+                                x: p.x,
+                                y: p.y + 0.9,
+                                z: p.z,
+                            },
+                        );
+                    }
+                } else {
+                    boot.mobs.xp.update(&boot.world, &mut boot.player, dt);
+                }
                 // Fase 13C (wiki Nether Portal: "When the player stands
                 // in a Nether portal block for a few seconds, the player
                 // is taken to The Nether. The player can step out of a
@@ -6238,7 +6917,13 @@ async fn main() {
                         boot.player.forward(),
                         crate::player::REACH,
                     ) {
-                        if boot.mobs.deflect_fireball(fi) {
+                        if guest_online(&boot) {
+                            send_mob_action(
+                                &boot,
+                                net::NetMobAction::DeflectFireball(fi as u16),
+                            );
+                            attacked = true;
+                        } else if boot.mobs.deflect_fireball(fi) {
                             attacked = true;
                         }
                     }
@@ -6311,12 +6996,14 @@ async fn main() {
                                 };
                                 // Fire Aspect: el golpe ENCIENDE al mob
                                 // (wiki: "Sets the target on fire").
-                                if crate::enchant::has(ench, crate::enchant::FIRE_ASPECT) {
-                                    boot.mobs.set_fire_aspect(
-                                        mid,
-                                        crate::enchant::get(ench, crate::enchant::FIRE_ASPECT),
-                                    );
-                                }
+                                let fire_aspect = if crate::enchant::has(
+                                    ench,
+                                    crate::enchant::FIRE_ASPECT,
+                                ) {
+                                    crate::enchant::get(ench, crate::enchant::FIRE_ASPECT)
+                                } else {
+                                    0
+                                };
                                 // Looting: +nivel al máximo de los drops.
                                 let looting = crate::enchant::get(ench, crate::enchant::LOOTING);
                                 // Fase 17D (wiki Overkill): «Deal 8
@@ -6324,7 +7011,31 @@ async fn main() {
                                 // 8 corazones = 16 HP. Se cuenta el daño
                                 // INFLIGIDO (aunque el mob sobreviva).
                                 boot.achv.on_big_hit(dmg);
-                                let _ = boot.mobs.hit_mob(mid, dmg, kb, &mut boot.drops, looting);
+                                if guest_online(&boot) {
+                                    // Invitado: el anfitrión aplica el golpe
+                                    // sobre su simulación y difunde el botín.
+                                    send_mob_action(
+                                        &boot,
+                                        net::NetMobAction::Attack {
+                                            id: mid,
+                                            damage: dmg.max(0).min(u16::MAX as i32) as u16,
+                                            kb: [kb.x, kb.y, kb.z],
+                                            looting,
+                                            fire_aspect,
+                                        },
+                                    );
+                                } else {
+                                    if fire_aspect > 0 {
+                                        boot.mobs.set_fire_aspect(mid, fire_aspect);
+                                    }
+                                    let _ = boot.mobs.hit_mob(
+                                        mid,
+                                        dmg,
+                                        kb,
+                                        &mut boot.drops,
+                                        looting,
+                                    );
+                                }
                                 if !creative {
                                     damage_tool(&mut boot.inventory, boot.slot, frame_roll(boot.frame));
                                 }
@@ -6553,15 +7264,33 @@ async fn main() {
                                     used_on_mob = true;
                                 } else if sel_item == items::WHEAT && boot.mobs.feed(mid) {
                                     boot.inventory.remove(boot.slot, 1);
+                                    if guest_online(&boot) {
+                                        send_mob_action(
+                                            &boot,
+                                            net::NetMobAction::Feed(mid),
+                                        );
+                                    }
                                     used_on_mob = true;
                                 } else if sel_item == items::SHEARS
-                                    && boot.mobs.shear(mid, &mut boot.drops).is_some()
+                                    && shear_mob_step(&mut boot, mid)
                                 {
                                     if !creative {
                                         damage_tool(&mut boot.inventory, boot.slot, frame_roll(boot.frame));
                                     }
                                     used_on_mob = true;
-                                } else if boot.mobs.paint(mid, sel_item).is_some() {
+                                } else if {
+                                    let ok = boot.mobs.paint(mid, sel_item).is_some();
+                                    if ok && guest_online(&boot) {
+                                        send_mob_action(
+                                            &boot,
+                                            net::NetMobAction::Paint {
+                                                id: mid,
+                                                item: sel_item,
+                                            },
+                                        );
+                                    }
+                                    ok
+                                } {
                                     // Fase 22B (ROADMAP 22B §3.2; wiki
                                     // Sheep_2011/Dye_2011): PINTAR la
                                     // oveja con el tinte en mano — solo
@@ -6955,7 +7684,21 @@ async fn main() {
             let half = crate::xp::death_drop(boot.player.xp);
             boot.player.xp = 0;
             if half > 0 {
-                boot.mobs.xp.spawn_value(boot.player.pos, half);
+                if guest_online(&boot) {
+                    let p = boot.player.pos;
+                    send_mob_action(
+                        &boot,
+                        net::NetMobAction::XpSpawn {
+                            x: p.x,
+                            y: p.y,
+                            z: p.z,
+                            total: half,
+                            dim: boot.dim.as_u8(),
+                        },
+                    );
+                } else {
+                    boot.mobs.xp.spawn_value(boot.player.pos, half);
+                }
             }
         }
         if boot.player.dead && !boot.inventory_death_handled {
@@ -6980,20 +7723,26 @@ async fn main() {
                 // como la del horno (el mundo sigue corriendo).
                 | menu::Screen::BrewingStand
         ) {
-            boot.mobs.update(
-                dt,
-                &mut boot.world,
-                &mut boot.player,
-                &boot.time,
-                &mut boot.drops,
-                &boot.weather.fx(boot.dim),
-            );
-            // Fase 16A (wiki Arrow): el jugador recoge al acercarse las
-            // flechas PROPIAS clavadas en bloques (+1 Arrow al
-            // inventario). Va por frame (no por tick) para que la
-            // recogida se sienta fluida; el autotest la llama
-            // explícitamente tras cada tick.
-            boot.mobs.collect_stuck_arrows(&boot.player, &mut boot.inventory);
+            if guest_online(&boot) {
+                // Invitado: los mobs/proyectiles/XP llegan en instantáneas
+                // del anfitrión; solo se avanza la interpolación visual.
+                boot.mobs.advance_net_interp(dt);
+            } else {
+                boot.mobs.update(
+                    dt,
+                    &mut boot.world,
+                    &mut boot.player,
+                    &boot.time,
+                    &mut boot.drops,
+                    &boot.weather.fx(boot.dim),
+                );
+                // Fase 16A (wiki Arrow): el jugador recoge al acercarse las
+                // flechas PROPIAS clavadas en bloques (+1 Arrow al
+                // inventario). Va por frame (no por tick) para que la
+                // recogida se sienta fluida; el autotest la llama
+                // explícitamente tras cada tick.
+                boot.mobs.collect_stuck_arrows(&boot.player, &mut boot.inventory);
+            }
         }
         // Fase 17D (wiki Achievement): las rutas de muerte de mobs.rs
         // ENCOLAN eventos (Monster Hunter, Sniper Duel, Return to
@@ -9100,12 +9849,32 @@ pub fn try_throw_ender_item(boot: &mut Boot) -> bool {
         if creative {
             return false;
         }
-        boot.mobs.spawn_pearl(from, dir);
+        if guest_online(boot) {
+            send_mob_action(
+                boot,
+                net::NetMobAction::Pearl {
+                    from: [from.x, from.y, from.z],
+                    dir: [dir.x, dir.y, dir.z],
+                },
+            );
+        } else {
+            boot.mobs.spawn_pearl(from, dir);
+        }
         boot.inventory.remove(boot.slot, 1);
         return true;
     }
     if sel_item == items::EYE_OF_ENDER {
-        boot.mobs.spawn_eye(from, dir);
+        if guest_online(boot) {
+            send_mob_action(
+                boot,
+                net::NetMobAction::Eye {
+                    from: [from.x, from.y, from.z],
+                    dir: [dir.x, dir.y, dir.z],
+                },
+            );
+        } else {
+            boot.mobs.spawn_eye(from, dir);
+        }
         if !creative {
             boot.inventory.remove(boot.slot, 1);
         }
@@ -9181,7 +9950,18 @@ pub fn try_bow_release(boot: &mut Boot) {
     }
     let dir = boot.player.forward();
     let from = boot.player.eye_pos() + dir * 0.5;
-    boot.mobs.spawn_player_arrow(from, dir, ratio);
+    if guest_online(boot) {
+        send_mob_action(
+            boot,
+            net::NetMobAction::Arrow {
+                from: [from.x, from.y, from.z],
+                dir: [dir.x, dir.y, dir.z],
+                ratio,
+            },
+        );
+    } else {
+        boot.mobs.spawn_player_arrow(from, dir, ratio);
+    }
 }
 
 /// Fase 16A (wiki Bow 2011): tickea la carga del arco a 20 ticks de
@@ -9233,7 +10013,18 @@ pub fn try_throw_splash(boot: &mut Boot) -> bool {
     let creative = boot.player.mode == GameMode::Creative;
     let dir = boot.player.forward();
     let from = boot.player.eye_pos() + dir * 0.5;
-    boot.mobs.spawn_splash(from, dir, sel_item);
+    if guest_online(boot) {
+        send_mob_action(
+            boot,
+            net::NetMobAction::Splash {
+                from: [from.x, from.y, from.z],
+                dir: [dir.x, dir.y, dir.z],
+                item: sel_item,
+            },
+        );
+    } else {
+        boot.mobs.spawn_splash(from, dir, sel_item);
+    }
     if !creative {
         boot.inventory.remove(boot.slot, 1);
     }
@@ -9258,7 +10049,17 @@ pub fn try_throw_snowball(boot: &mut Boot) -> bool {
     let creative = boot.player.mode == GameMode::Creative;
     let dir = boot.player.forward();
     let from = boot.player.eye_pos() + dir * 0.5;
-    boot.mobs.spawn_snowball(from, dir);
+    if guest_online(boot) {
+        send_mob_action(
+            boot,
+            net::NetMobAction::Snowball {
+                from: [from.x, from.y, from.z],
+                dir: [dir.x, dir.y, dir.z],
+            },
+        );
+    } else {
+        boot.mobs.spawn_snowball(from, dir);
+    }
     if !creative {
         boot.inventory.remove(boot.slot, 1);
     }
@@ -9908,6 +10709,9 @@ pub fn clock_angle(tick: u32) -> f32 {
 /// [`crate::furnace::TICK_MS`]. Devuelve cuántos ticks de juego se
 /// aplicaron (para logs/tests).
 pub fn tick_furnaces(boot: &mut Boot, dt: f32) -> u32 {
+    if boot.net.is_connected() {
+        return 0; // el servidor multijugador tickea los hornos
+    }
     if boot.screen != menu::Screen::Playing && boot.screen != menu::Screen::Furnace {
         return 0;
     }
@@ -9963,6 +10767,9 @@ pub fn tick_furnaces(boot: &mut Boot, dt: f32) -> u32 {
 /// hornos — limitación documentada). Devuelve cuántos ticks de juego
 /// se aplicaron (para logs/tests).
 pub fn tick_brewing(boot: &mut Boot, dt: f32) -> u32 {
+    if boot.net.is_connected() {
+        return 0; // el servidor multijugador tickea las mesas de brewing
+    }
     if boot.screen != menu::Screen::Playing && boot.screen != menu::Screen::BrewingStand {
         return 0;
     }
@@ -10018,6 +10825,9 @@ pub fn tick_brewing(boot: &mut Boot, dt: f32) -> u32 {
 /// pista («Music discs only play once» — el disco queda dentro).
 /// Devuelve cuántos ticks de juego se aplicaron (para logs/tests).
 pub fn tick_jukeboxes(boot: &mut Boot, dt: f32) -> u32 {
+    if boot.net.is_connected() {
+        return 0; // el servidor multijugador tickea los jukeboxes
+    }
     if boot.screen != menu::Screen::Playing {
         return 0;
     }
@@ -10115,7 +10925,9 @@ pub fn tick_nether(boot: &mut Boot, dt: f32) -> u32 {
         boot.nether_tick_ms -= crate::furnace::TICK_MS;
         applied += 1;
         boot.world.tick_warts();
-        boot.mobs.tick_spawners(&mut boot.world, &boot.player);
+        if !guest_online(boot) {
+            boot.mobs.tick_spawners(&mut boot.world, &boot.player);
+        }
     }
     if applied == max_ticks {
         boot.nether_tick_ms = 0;
@@ -10263,6 +11075,22 @@ pub fn player_trample_step(boot: &mut Boot, was_on_ground: bool) {
 /// Simplificación documentada: sin puntería de ubre.
 ///
 /// Devuelve true si el clic se consumió por el ordeño.
+/// Esquilar una oveja: en partidas locales/multijugador anfitrión aplica
+/// directamente sobre `boot.drops`; en un invitado valida con un gestor
+/// temporal (sin duplicar el botín) y reenvía la acción al anfitrión.
+fn shear_mob_step(boot: &mut Boot, mid: u32) -> bool {
+    if guest_online(boot) {
+        let mut scratch = DropManager::new();
+        let ok = boot.mobs.shear(mid, &mut scratch).is_some();
+        if ok {
+            send_mob_action(boot, net::NetMobAction::Shear(mid));
+        }
+        ok
+    } else {
+        boot.mobs.shear(mid, &mut boot.drops).is_some()
+    }
+}
+
 pub fn player_milk_step(boot: &mut Boot, mid: u32) -> bool {
     if boot.inventory.selected(boot.slot).item != items::BUCKET {
         return false;
@@ -10309,13 +11137,17 @@ pub fn saddle_core(
 /// SILLA en la mano sobre un cerdo (cuerpo compartido
 /// [`saddle_core`]).
 pub fn player_saddle_step(boot: &mut Boot, mid: u32) -> bool {
-    saddle_core(
+    let ok = saddle_core(
         &boot.player,
         &mut boot.inventory,
         boot.slot,
         &mut boot.mobs,
         mid,
-    )
+    );
+    if ok && guest_online(boot) {
+        send_mob_action(boot, net::NetMobAction::Saddle(mid));
+    }
+    ok
 }
 
 /// Resultado del paso de montar/bajar un cerdo (Fase 18D; patrón
@@ -13517,6 +14349,44 @@ mod tests {
             .expect("arriba");
         assert!(up_pt.y < 360.0, "mundo +Y es arriba en pantalla: {:?}", up_pt);
         assert!(project_world_to_screen(&cam, vec3(0.0, 0.0, 5.0), 1280.0, 720.0).is_none());
+    }
+
+
+    #[test]
+    fn net_recetas_y_duraciones_coinciden_con_el_juego() {
+        for id in 0..=crate::net::MAX_NET_ITEM_ID {
+            assert_eq!(
+                crate::net::net_smelt_result(id),
+                crate::furnace::smelt_result(id),
+                "receta de horno para item {}",
+                id
+            );
+            assert_eq!(
+                crate::net::net_fuel_ticks(id),
+                crate::furnace::fuel_ticks(id),
+                "combustible para item {}",
+                id
+            );
+            assert_eq!(
+                crate::net::net_disc_duration(id),
+                crate::jukebox::disc_duration(id),
+                "duración de disco para item {}",
+                id
+            );
+        }
+        // Rango real de ítems del juego (IDs 0..=400): recetas de brewing
+        // idénticas en ambos lados (54 aristas oficiales).
+        for a in 0..=400u16 {
+            for b in 0..=400u16 {
+                assert_eq!(
+                    crate::net::net_brew_output(a, b),
+                    crate::potions::brew_output(a, b),
+                    "brewing {} + {}",
+                    a,
+                    b
+                );
+            }
+        }
     }
 
 }

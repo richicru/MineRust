@@ -1315,6 +1315,58 @@ pub struct Mob {
 }
 
 impl Mob {
+    /// Mob base para reconstruir una instantánea del anfitrión en un
+    /// invitado: rellena los campos de simulación con valores neutros; la
+    /// capa de red sobrescribe los campos replicados (pose, vida, flags).
+    pub fn net_placeholder(id: u32, kind: MobKind, pos: Vec3) -> Mob {
+        Mob {
+            id,
+            kind,
+            pos,
+            vel: Vec3::ZERO,
+            prev_pos: pos,
+            yaw: 0.0,
+            prev_yaw: 0.0,
+            hurt_anim: 0,
+            hurt_dir: Vec3::ZERO,
+            health: kind.stats().health,
+            on_ground: false,
+            trample_cell: None,
+            baby: false,
+            age: 0,
+            hurt_cooldown: 0,
+            arrow_cd: 0,
+            attack_cooldown: 0,
+            fuse: None,
+            burning: false,
+            burn_life: 0,
+            burn_timer: 0,
+            love: 0,
+            breed_cooldown: 0,
+            egg_timer: 0,
+            sheared: false,
+            wool_timer: 0,
+            color: 0,
+            saddled: false,
+            shoot_cooldown: 0,
+            wander_timer: 0,
+            wander_yaw: 0.0,
+            wander_active: false,
+            provoked: false,
+            fall_distance: 0.0,
+            size: 2,
+            forgive_timer: 0,
+            charge: 0,
+            burst: 0,
+            tp_cd: 0,
+            tp_pending: false,
+            by_player: false,
+            fa_lvl: 0,
+            effects: crate::potions::PotionEffects::default(),
+            charged: false,
+        }
+    }
+
     /// Pose visual interpolada para el render. `alpha` = fracción del tick
     /// actual ([`MobManager::interp_alpha`]). Un salto mayor que
     /// [`INTERP_SNAP_DIST`] (teleport/IA) se dibuja directo en `pos`.
@@ -1568,12 +1620,58 @@ impl MobManager {
 
     /// Fracción 0..1 del tick de simulación ya transcurrida: la usa el
     /// render para interpolar posiciones/yaw de mobs entre ticks de 20 Hz.
+    /// Fija el alpha de interpolación para clientes invitados que reciben
+    /// instantáneas del anfitrión (mismo acumulador que el tick local).
+    pub fn set_net_interp_alpha(&mut self, alpha: f32) {
+        self.tick_acc = alpha.clamp(0.0, 1.0) * TICK_DT;
+    }
+
     pub fn interp_alpha(&self) -> f32 {
         if TICK_DT <= 0.0 {
             0.0
         } else {
             (self.tick_acc / TICK_DT).clamp(0.0, 1.0)
         }
+    }
+
+    /// Avanza el acumulador de interpolación visual en invitados (que no
+    /// ejecutan `update`/`tick` locales): entre instantáneas a 20 Hz el
+    /// render sigue mezclando `prev_pos -> pos` a la frecuencia del frame.
+    pub fn advance_net_interp(&mut self, dt: f32) {
+        self.tick_acc = (self.tick_acc + dt.max(0.0)).min(TICK_DT);
+    }
+
+    /// Sustituye todas las entidades replicadas por las de la última
+    /// instantánea del anfitrión autoritativo (clientes invitados).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_net_snapshot(
+        &mut self,
+        mobs: Vec<Mob>,
+        arrows: Vec<Arrow>,
+        fireballs: Vec<Fireball>,
+        pearls: Vec<Pearl>,
+        eyes: Vec<ThrownEye>,
+        splashes: Vec<SplashProjectile>,
+        snowballs: Vec<Snowball>,
+        xp_orbs: Vec<crate::xp::XpOrb>,
+        ticks: u64,
+    ) {
+        if let Some(max_id) = mobs.iter().map(|m| m.id).max() {
+            self.next_id = self.next_id.max(max_id.saturating_add(1)).max(1);
+        }
+        self.ticks = ticks;
+        self.mobs = mobs;
+        self.arrows = arrows;
+        self.fireballs = fireballs;
+        self.pearls = pearls;
+        self.eyes = eyes;
+        self.splashes = splashes;
+        self.snowballs = snowballs;
+        self.xp.net_set_orbs(xp_orbs);
+        // La nueva instantánea trae `prev_pos -> pos` del último tick del
+        // anfitrión: reiniciar el acumulador hace que el invitado interpole
+        // ese tramo durante los próximos 50 ms en vez de saltar a 20 Hz.
+        self.tick_acc = 0.0;
     }
 
     pub fn arrows(&self) -> &[Arrow] {

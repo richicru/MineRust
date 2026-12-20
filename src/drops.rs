@@ -63,6 +63,8 @@ pub struct ItemDrop {
     /// al instante si reaparece en el mismo punto. Transitorio: no se
     /// persiste (los guardados cargan 0).
     pub pickup_delay: f32,
+    /// Identificador del drop en el servidor multijugador (0 = local).
+    pub net_id: u32,
 }
 
 /// Gestor de drops del mundo.
@@ -73,6 +75,13 @@ pub struct DropManager {
     /// drops nuevos). Lo sincroniza main.rs al cambiar de dimensión, al
     /// cargar y al crear un mundo.
     pub dim: crate::world::Dim,
+    /// Multijugador: los `spawn*` no se añaden localmente, sino a la cola
+    /// `net_spawn_outbox` para que el servidor los valide/difunda.
+    pub net_authoritative: bool,
+    /// Altas locales pendientes de enviar al servidor.
+    pub net_spawn_outbox: Vec<ItemDrop>,
+    /// Recogidas locales de drops del servidor: (net_id, unidades restantes).
+    pub net_picked: Vec<(u32, u8)>,
 }
 
 impl DropManager {
@@ -80,6 +89,9 @@ impl DropManager {
         DropManager {
             drops: Vec::new(),
             dim: crate::world::Dim::Overworld,
+            net_authoritative: false,
+            net_spawn_outbox: Vec::new(),
+            net_picked: Vec::new(),
         }
     }
 
@@ -93,6 +105,47 @@ impl DropManager {
 
     pub fn clear(&mut self) {
         self.drops.clear();
+    }
+
+    /// Añade (o actualiza si ya existe `net_id`) un drop recibido del
+    /// servidor en modo multijugador.
+    pub fn insert_net_drop(&mut self, d: ItemDrop) {
+        if d.item == 0 || d.count == 0 {
+            return;
+        }
+        if d.net_id != 0 {
+            if let Some(slot) = self.drops.iter_mut().find(|x| x.net_id == d.net_id) {
+                // Actualización de un drop ya replicado (p.ej. recogida
+                // parcial): conserva la física visual local (pos/vel/edad)
+                // para no teletransportarlo a la posición inicial del
+                // servidor; el servidor sigue siendo dueño de cantidad y vida.
+                slot.item = d.item;
+                slot.count = d.count;
+                slot.dur = d.dur;
+                slot.ench = d.ench;
+                slot.pickup_delay = d.pickup_delay;
+                return;
+            }
+        }
+        self.drops.push(d);
+        if self.drops.len() > MAX_DROPS {
+            let excess = self.drops.len() - MAX_DROPS;
+            self.drops.drain(0..excess);
+        }
+    }
+
+    pub fn remove_net_drop(&mut self, id: u32) {
+        if id != 0 {
+            self.drops.retain(|d| d.net_id != id);
+        }
+    }
+
+    pub fn take_net_spawn_outbox(&mut self) -> Vec<ItemDrop> {
+        std::mem::take(&mut self.net_spawn_outbox)
+    }
+
+    pub fn take_net_picked(&mut self) -> Vec<(u32, u8)> {
+        std::mem::take(&mut self.net_picked)
     }
 
     /// Suelta un drop en `pos` (centro). Si se supera MAX_DROPS se eliminan
@@ -130,7 +183,7 @@ impl DropManager {
         if item == 0 || count == 0 {
             return;
         }
-        self.drops.push(ItemDrop {
+        let drop = ItemDrop {
             pos,
             vel: vec3(0.0, 1.5, 0.0), // pequeño impulso hacia arriba al soltarse
             item,
@@ -140,7 +193,13 @@ impl DropManager {
             age: 0.0,
             dim: self.dim,
             pickup_delay: pickup_delay.max(0.0),
-        });
+            net_id: 0,
+        };
+        if self.net_authoritative {
+            self.net_spawn_outbox.push(drop);
+            return;
+        }
+        self.drops.push(drop);
         if self.drops.len() > MAX_DROPS {
             let excess = self.drops.len() - MAX_DROPS;
             self.drops.drain(0..excess);
@@ -222,6 +281,9 @@ impl DropManager {
                     dur: d.dur,
                     ench: d.ench,
                 });
+                if d.net_id != 0 && left < d.count {
+                    self.net_picked.push((d.net_id, left));
+                }
                 if left == 0 {
                     self.drops.remove(i);
                     continue;

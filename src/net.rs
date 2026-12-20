@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::crypto;
 
 pub const DEFAULT_PORT: u16 = 25565;
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MAX_PLAYERS: usize = 16;
 pub const MAX_NAME_LEN: usize = 16;
 pub const MAX_MOTD_LEN: usize = 64;
@@ -78,6 +78,12 @@ const C_AUTH: u8 = 8;
 const C_TELEPORT: u8 = 9;
 const C_PLAYER: u8 = 10;
 const C_SLEEP: u8 = 11;
+const C_CONTAINER: u8 = 12;
+const C_CONTAINER_REMOVE: u8 = 13;
+const C_DROP_SPAWN: u8 = 14;
+const C_DROP_PICK: u8 = 15;
+const C_MOB_SNAPSHOT: u8 = 16;
+const C_MOB_ACTION: u8 = 17;
 
 const S_WELCOME: u8 = 10;
 const S_JOIN: u8 = 11;
@@ -90,11 +96,22 @@ const S_CHAT: u8 = 17;
 const S_ERROR: u8 = 18;
 const S_WORLD: u8 = 21;
 const S_CORRECT: u8 = 22;
+const S_CONTAINER: u8 = 23;
+const S_CONTAINER_REMOVE: u8 = 24;
+const S_DROP_SPAWN: u8 = 25;
+const S_DROP_REMOVE: u8 = 26;
+const S_MOB_SNAPSHOT: u8 = 27;
+const S_HOST: u8 = 28;
+const S_MOB_ACTION: u8 = 29;
+
+pub const MAX_NET_ITEM_ID: u16 = 1024;
+pub const CHEST_SLOTS_NET: usize = 27;
 
 const SAVE_MAGIC: &[u8; 4] = b"MRSV";
-const SAVE_VERSION: u8 = 3;
+const SAVE_VERSION: u8 = 4;
 const LEGACY_SAVE_VERSION_V1: u8 = 1;
 const LEGACY_SAVE_VERSION_V2: u8 = 2;
+const LEGACY_SAVE_VERSION_V3: u8 = 3;
 const MAX_LEVEL_EDITS: u32 = 8_000_000;
 
 // ---------------------------------------------------------------------------
@@ -353,6 +370,382 @@ impl Default for ServerWorldState {
     }
 }
 
+/// Contenedor persistente y compartido del servidor (cofre, horno, mesa de
+/// brewing o jukebox). Las posiciones usan las mismas claves que los
+/// registros del cliente (limitación histórica: sin dimensión).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetContainer {
+    Chest {
+        x: i32,
+        y: i32,
+        z: i32,
+        slots: [NetSlot; CHEST_SLOTS_NET],
+    },
+    Furnace {
+        x: i32,
+        y: i32,
+        z: i32,
+        slots: [NetSlot; 3],
+        burn: u32,
+        burn_max: u32,
+        cook: u32,
+        cook_item: u16,
+    },
+    Brewing {
+        x: i32,
+        y: i32,
+        z: i32,
+        ingredient: NetSlot,
+        bottles: [NetSlot; 3],
+        progress: u16,
+    },
+    Jukebox {
+        x: i32,
+        y: i32,
+        z: i32,
+        disc: u16,
+        playing: bool,
+        elapsed: f32,
+    },
+}
+
+impl NetContainer {
+    pub fn pos(&self) -> (i32, i32, i32) {
+        match self {
+            NetContainer::Chest { x, y, z, .. }
+            | NetContainer::Furnace { x, y, z, .. }
+            | NetContainer::Brewing { x, y, z, .. }
+            | NetContainer::Jukebox { x, y, z, .. } => (*x, *y, *z),
+        }
+    }
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            NetContainer::Chest { .. } => "chest",
+            NetContainer::Furnace { .. } => "furnace",
+            NetContainer::Brewing { .. } => "brewing",
+            NetContainer::Jukebox { .. } => "jukebox",
+        }
+    }
+    /// Bloque del juego que debe existir en esa posición (ID de `blocks.rs`).
+    pub fn expected_block(&self) -> u8 {
+        match self {
+            NetContainer::Chest { .. } => 17,
+            NetContainer::Furnace { .. } => 18,
+            NetContainer::Brewing { .. } => 120,
+            NetContainer::Jukebox { .. } => 142,
+        }
+    }
+    pub fn sanitized(&self) -> Self {
+        let clean = |v: NetSlot| v.sanitized();
+        match self {
+            NetContainer::Chest { x, y, z, slots } => {
+                let mut ns = [NetSlot::EMPTY; CHEST_SLOTS_NET];
+                for (i, sl) in slots.iter().enumerate() {
+                    ns[i] = clean(*sl);
+                }
+                NetContainer::Chest { x: *x, y: *y, z: *z, slots: ns }
+            }
+            NetContainer::Furnace {
+                x,
+                y,
+                z,
+                slots,
+                burn,
+                burn_max,
+                cook,
+                cook_item,
+            } => {
+                let mut ns = [NetSlot::EMPTY; 3];
+                for (i, sl) in slots.iter().enumerate() {
+                    ns[i] = clean(*sl);
+                }
+                let bm = (*burn_max).min(100_000);
+                NetContainer::Furnace {
+                    x: *x,
+                    y: *y,
+                    z: *z,
+                    slots: ns,
+                    burn: (*burn).min(bm),
+                    burn_max: bm,
+                    cook: (*cook).min(200),
+                    cook_item: *cook_item,
+                }
+            }
+            NetContainer::Brewing {
+                x,
+                y,
+                z,
+                ingredient,
+                bottles,
+                progress,
+            } => {
+                let mut nb = [NetSlot::EMPTY; 3];
+                for (i, sl) in bottles.iter().enumerate() {
+                    nb[i] = clean(*sl);
+                }
+                NetContainer::Brewing {
+                    x: *x,
+                    y: *y,
+                    z: *z,
+                    ingredient: clean(*ingredient),
+                    bottles: nb,
+                    progress: (*progress).min(400),
+                }
+            }
+            NetContainer::Jukebox { x, y, z, disc, playing, elapsed } => {
+                NetContainer::Jukebox {
+                    x: *x,
+                    y: *y,
+                    z: *z,
+                    disc: *disc,
+                    playing: *playing,
+                    elapsed: if elapsed.is_finite() { elapsed.clamp(0.0, 10_000.0) } else { 0.0 },
+                }
+            }
+        }
+    }
+    pub fn valid(&self) -> bool {
+        let slots_ok = |slots: &[NetSlot]| {
+            slots.iter().all(|s| {
+                s.item <= MAX_NET_ITEM_ID && (s.is_empty() || (s.count > 0 && s.count <= 64))
+            })
+        };
+        match self {
+            NetContainer::Chest { slots, .. } => slots_ok(slots),
+            NetContainer::Furnace { slots, .. } => slots_ok(slots),
+            NetContainer::Brewing { ingredient, bottles, .. } => {
+                ingredient.item <= MAX_NET_ITEM_ID && slots_ok(bottles)
+            }
+            NetContainer::Jukebox { disc, .. } => *disc <= MAX_NET_ITEM_ID,
+        }
+    }
+}
+
+/// Objeto tirado en el suelo, propiedad del servidor. El servidor valida
+/// altas/recogidas y lo persiste; los clientes simulan su caída localmente.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetDrop {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub dim: u8,
+    pub item: u16,
+    pub count: u8,
+    pub dur: u16,
+    pub ench: u64,
+    pub age: f32,
+    pub pickup_delay: f32,
+}
+
+impl NetDrop {
+    pub fn sanitized(&self) -> Self {
+        let fix = |v: f32| if v.is_finite() { v.clamp(-1_000_000.0, 1_000_000.0) } else { 0.0 };
+        NetDrop {
+            id: self.id,
+            x: fix(self.x),
+            y: fix(self.y).clamp(-1024.0, 1024.0),
+            z: fix(self.z),
+            dim: self.dim.min(2),
+            item: self.item,
+            count: self.count.min(64),
+            dur: self.dur,
+            ench: self.ench,
+            age: if self.age.is_finite() { self.age.clamp(0.0, 100_000.0) } else { 0.0 },
+            pickup_delay: if self.pickup_delay.is_finite() {
+                self.pickup_delay.clamp(0.0, 3600.0)
+            } else {
+                0.0
+            },
+        }
+    }
+    pub fn valid(&self) -> bool {
+        self.item != 0
+            && self.item <= MAX_NET_ITEM_ID
+            && self.count > 0
+            && self.count <= 64
+    }
+}
+
+/// Recetas mínimas replicadas para la simulación de contenedores en el
+/// servidor (sin enlazar los módulos de juego en la librería headless).
+/// `tests::recetas_net_coinciden_con_el_juego` (en main.rs) verifica la
+/// equivalencia con `furnace::smelt_result`, `furnace::fuel_ticks`,
+/// `potions::brew_output` y `jukebox::disc_duration` para todos los IDs.
+pub fn net_smelt_result(item: u16) -> Option<u16> {
+    match item {
+        13 => Some(147),   // Iron Ore -> Iron Ingot
+        8 => Some(10),     // Sand -> Glass
+        4 => Some(1),      // Cobblestone -> Stone
+        165 => Some(166),  // Raw Porkchop -> Cooked Porkchop
+        167 => Some(168),  // Raw Beef -> Steak
+        169 => Some(170),  // Raw Chicken -> Cooked Chicken
+        34 => Some(184),   // Redstone Ore -> Redstone
+        96 => Some(194),   // Gold Ore -> Gold Ingot
+        289 => Some(290),  // Raw Fish -> Cooked Fish
+        303 => Some(306),  // Cactus (item) -> Cactus Green
+        351 => Some(352),  // Clay Ball -> Brick
+        _ => None,
+    }
+}
+
+pub fn net_fuel_ticks(item: u16) -> u32 {
+    match item {
+        143 => 1600,  // Coal
+        183 => 20000, // Lava Bucket
+        5 => 300,     // Oak Planks (block)
+        301 => 300,   // Trapdoor (item)
+        297 => 300,   // Fence (item)
+        116 => 300,   // Bookshelf (block)
+        142 => 100,   // Jukebox (block)
+        146 => 100,   // Stick
+        _ => 0,
+    }
+}
+
+const NET_BREW_RECIPES: &[(u16, u16, u16)] = &[
+    (210,107,212),(210,184,213),(210,198,214),(210,211,213),(210,203,213),
+    (210,261,213),(212,261,259),(212,208,215),(212,211,218),(212,199,221),
+    (212,203,224),(215,184,216),(218,184,219),(221,184,222),(224,184,225),
+    (215,198,217),(218,198,220),(221,198,223),(224,198,226),(212,173,227),
+    (213,173,228),(214,173,229),(215,173,230),(216,173,231),(217,173,232),
+    (218,173,233),(219,173,234),(220,173,235),(221,173,236),(222,173,237),
+    (223,173,238),(224,173,239),(225,173,240),(226,173,241),(259,173,260),
+    (210,334,213),(210,333,337),(212,334,335),(215,333,339),(216,333,340),
+    (259,333,341),(218,333,341),(341,198,342),(335,184,336),(337,184,338),
+    (339,184,340),(335,173,343),(336,173,344),(337,173,345),(338,173,346),
+    (339,173,347),(340,173,348),(341,173,349),(342,173,350),
+];
+
+pub fn net_brew_output(input: u16, reagent: u16) -> Option<u16> {
+    NET_BREW_RECIPES
+        .iter()
+        .find(|&&(i, r, _)| i == input && r == reagent)
+        .map(|&(_, _, o)| o)
+}
+
+pub fn net_disc_duration(disc: u16) -> f32 {
+    match disc {
+        269 => 120.0, // 13
+        270 => 240.0, // cat
+        _ => 180.0,
+    }
+}
+
+fn net_max_stack(item: u16) -> u8 {
+    // Solo se usa para la salida del horno (todos sus resultados apilan 64).
+    let _ = item;
+    64
+}
+
+fn furnace_can_smelt(slots: &[NetSlot; 3]) -> bool {
+    let inp = slots[0];
+    if inp.is_empty() {
+        return false;
+    }
+    let Some(out) = net_smelt_result(inp.item) else { return false };
+    let o = slots[2];
+    o.is_empty() || (o.item == out && o.count < net_max_stack(out))
+}
+
+fn tick_net_furnace(c: &mut NetContainer) -> bool {
+    let NetContainer::Furnace { slots, burn, burn_max, cook, cook_item, .. } = c else {
+        return false;
+    };
+    let before = (*slots, *burn, *burn_max, *cook, *cook_item);
+    let input = slots[0];
+    if input.item != *cook_item {
+        *cook = 0;
+        *cook_item = input.item;
+    }
+    let had_flame = *burn > 0;
+    if had_flame {
+        *burn -= 1;
+    }
+    let mut started_fuel = false;
+    if *burn == 0 && furnace_can_smelt(slots) {
+        let fuel = slots[1];
+        let t = net_fuel_ticks(fuel.item);
+        if t > 0 {
+            slots[1].count = slots[1].count.saturating_sub(1);
+            if slots[1].count == 0 {
+                slots[1] = NetSlot::EMPTY;
+            }
+            *burn = t.saturating_sub(1);
+            *burn_max = t;
+            started_fuel = true;
+        }
+    }
+    if (had_flame || started_fuel) && furnace_can_smelt(slots) {
+        *cook += 1;
+        if *cook >= 200 {
+            *cook = 0;
+            slots[0].count = slots[0].count.saturating_sub(1);
+            if slots[0].count == 0 {
+                slots[0] = NetSlot::EMPTY;
+            }
+            if let Some(out) = net_smelt_result(input.item) {
+                if slots[2].is_empty() {
+                    slots[2] = NetSlot { item: out, count: 1, dur: 0, ench: 0 };
+                } else {
+                    slots[2].count = slots[2].count.saturating_add(1);
+                }
+            }
+        }
+    }
+    if *burn == 0 && furnace_can_smelt(slots) && *cook > 0 {
+        *cook = 0;
+    }
+    let after = (*slots, *burn, *burn_max, *cook, *cook_item);
+    before != after
+}
+
+fn tick_net_brewing(c: &mut NetContainer) -> bool {
+    let NetContainer::Brewing { ingredient, bottles, progress, .. } = c else {
+        return false;
+    };
+    let before = (*ingredient, *bottles, *progress);
+    let valid = |b: &NetSlot| {
+        !ingredient.is_empty() && !b.is_empty() && net_brew_output(b.item, ingredient.item).is_some()
+    };
+    if !bottles.iter().any(valid) {
+        *progress = 0;
+        return before != (*ingredient, *bottles, *progress);
+    }
+    *progress += 1;
+    if *progress < 400 {
+        return before != (*ingredient, *bottles, *progress);
+    }
+    for b in bottles.iter_mut() {
+        if let Some(out) = net_brew_output(b.item, ingredient.item) {
+            b.item = out;
+            b.dur = 0;
+            b.ench = 0;
+        }
+    }
+    ingredient.count = ingredient.count.saturating_sub(1);
+    if ingredient.count == 0 {
+        *ingredient = NetSlot::EMPTY;
+    }
+    *progress = 0;
+    before != (*ingredient, *bottles, *progress)
+}
+
+fn tick_net_jukebox(c: &mut NetContainer) -> bool {
+    let NetContainer::Jukebox { disc, playing, elapsed, .. } = c else {
+        return false;
+    };
+    if !*playing {
+        return false;
+    }
+    *elapsed += 1.0 / 20.0;
+    if *elapsed >= net_disc_duration(*disc) {
+        *playing = false;
+        *elapsed = 0.0;
+    }
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Player = 0,
@@ -468,6 +861,8 @@ pub struct WelcomeInfo {
     pub profile: NetPlayerProfile,
     pub world: ServerWorldState,
     pub new_account: bool,
+    /// Este cliente es el anfitrión autoritativo de la simulación de mobs.
+    pub is_host: bool,
 }
 
 #[derive(Debug)]
@@ -479,6 +874,13 @@ pub enum NetEvent {
     Block(BlockEdit),
     World(ServerWorldState),
     Corrected(PlayerNetState),
+    Container(NetContainer),
+    ContainerRemoved((i32, i32, i32)),
+    DropSpawn(NetDrop),
+    DropRemoved(u32),
+    MobSnapshot(Vec<u8>),
+    MobAction(Vec<u8>),
+    Host(bool),
     Disconnected(String),
     Error(String),
 }
@@ -695,6 +1097,8 @@ pub struct ServerSettings {
     pub gamemode: u8,
     pub backup_count: u8,
     pub lan_announce: bool,
+    /// Límite del watchdog para un tick del servidor en ms (0 = desactivado).
+    pub max_tick_time_ms: u32,
 }
 
 impl Default for ServerSettings {
@@ -714,6 +1118,7 @@ impl Default for ServerSettings {
             gamemode: 0,
             backup_count: 3,
             lan_announce: false,
+            max_tick_time_ms: 60_000,
         }
     }
 }
@@ -775,6 +1180,15 @@ impl ServerSettings {
                     }
                 }
                 "lan-announce" => s.lan_announce = b(v),
+                "max-tick-time" => {
+                    if let Ok(n) = v.parse::<i64>() {
+                        s.max_tick_time_ms = if n <= 0 {
+                            0
+                        } else {
+                            n.min(3_600_000) as u32
+                        };
+                    }
+                }
                 _ => {}
             }
         }
@@ -804,7 +1218,8 @@ impl ServerSettings {
              difficulty={}\n\
              gamemode={}\n\
              backup-count={}\n\
-             lan-announce={}\n",
+             lan-announce={}\n\
+             max-tick-time={}\n",
             self.bind,
             self.port,
             self.max_players,
@@ -818,7 +1233,8 @@ impl ServerSettings {
             diff,
             gm,
             self.backup_count,
-            self.lan_announce
+            self.lan_announce,
+            self.max_tick_time_ms
         )
     }
 
@@ -1329,6 +1745,767 @@ fn read_net_inventory(cur: &mut Cursor) -> Option<NetInventory> {
     Some(inv.sanitized())
 }
 
+fn push_container(buf: &mut Vec<u8>, c: &NetContainer) {
+    let c = c.sanitized();
+    let kind = match &c {
+        NetContainer::Chest { .. } => 0u8,
+        NetContainer::Furnace { .. } => 1,
+        NetContainer::Brewing { .. } => 2,
+        NetContainer::Jukebox { .. } => 3,
+    };
+    buf.push(kind);
+    let (x, y, z) = c.pos();
+    buf.extend_from_slice(&x.to_le_bytes());
+    buf.extend_from_slice(&y.to_le_bytes());
+    buf.extend_from_slice(&z.to_le_bytes());
+    match c {
+        NetContainer::Chest { slots, .. } => {
+            for sl in slots {
+                push_net_slot(buf, sl);
+            }
+        }
+        NetContainer::Furnace { slots, burn, burn_max, cook, cook_item, .. } => {
+            for sl in slots {
+                push_net_slot(buf, sl);
+            }
+            buf.extend_from_slice(&burn.to_le_bytes());
+            buf.extend_from_slice(&burn_max.to_le_bytes());
+            buf.extend_from_slice(&cook.to_le_bytes());
+            buf.extend_from_slice(&cook_item.to_le_bytes());
+        }
+        NetContainer::Brewing { ingredient, bottles, progress, .. } => {
+            push_net_slot(buf, ingredient);
+            for sl in bottles {
+                push_net_slot(buf, sl);
+            }
+            buf.extend_from_slice(&progress.to_le_bytes());
+        }
+        NetContainer::Jukebox { disc, playing, elapsed, .. } => {
+            buf.extend_from_slice(&disc.to_le_bytes());
+            buf.push(playing as u8);
+            buf.extend_from_slice(&elapsed.to_le_bytes());
+        }
+    }
+}
+
+fn read_container(cur: &mut Cursor) -> Option<NetContainer> {
+    let kind = cur.u8()?;
+    let x = cur.i32()?;
+    let y = cur.i32()?;
+    let z = cur.i32()?;
+    let out = match kind {
+        0 => {
+            let mut slots = [NetSlot::EMPTY; CHEST_SLOTS_NET];
+            for sl in slots.iter_mut() {
+                *sl = read_net_slot(cur)?;
+            }
+            NetContainer::Chest { x, y, z, slots }
+        }
+        1 => {
+            let mut slots = [NetSlot::EMPTY; 3];
+            for sl in slots.iter_mut() {
+                *sl = read_net_slot(cur)?;
+            }
+            let burn = cur.u32()?;
+            let burn_max = cur.u32()?;
+            let cook = cur.u32()?;
+            let cook_item = cur.u16()?;
+            NetContainer::Furnace { x, y, z, slots, burn, burn_max, cook, cook_item }
+        }
+        2 => {
+            let ingredient = read_net_slot(cur)?;
+            let mut bottles = [NetSlot::EMPTY; 3];
+            for sl in bottles.iter_mut() {
+                *sl = read_net_slot(cur)?;
+            }
+            let progress = cur.u16()?;
+            NetContainer::Brewing { x, y, z, ingredient, bottles, progress }
+        }
+        3 => {
+            let disc = cur.u16()?;
+            let playing = cur.u8()? != 0;
+            let elapsed = cur.f32()?;
+            NetContainer::Jukebox { x, y, z, disc, playing, elapsed }
+        }
+        _ => return None,
+    };
+    Some(out.sanitized())
+}
+
+fn push_drop_body(buf: &mut Vec<u8>, d: &NetDrop) {
+    let d = d.sanitized();
+    buf.extend_from_slice(&d.x.to_le_bytes());
+    buf.extend_from_slice(&d.y.to_le_bytes());
+    buf.extend_from_slice(&d.z.to_le_bytes());
+    buf.push(d.dim);
+    buf.extend_from_slice(&d.item.to_le_bytes());
+    buf.push(d.count);
+    buf.extend_from_slice(&d.dur.to_le_bytes());
+    buf.extend_from_slice(&d.ench.to_le_bytes());
+    buf.extend_from_slice(&d.age.to_le_bytes());
+    buf.extend_from_slice(&d.pickup_delay.to_le_bytes());
+}
+
+fn read_drop_body(cur: &mut Cursor) -> Option<NetDrop> {
+    let x = cur.f32()?;
+    let y = cur.f32()?;
+    let z = cur.f32()?;
+    let dim = cur.u8()?;
+    let item = cur.u16()?;
+    let count = cur.u8()?;
+    let dur = cur.u16()?;
+    let ench = cur.u64()?;
+    let age = cur.f32()?;
+    let pickup_delay = cur.f32()?;
+    Some(NetDrop { id: 0, x, y, z, dim, item, count, dur, ench, age, pickup_delay }.sanitized())
+}
+
+fn push_net_drop(buf: &mut Vec<u8>, d: &NetDrop) {
+    buf.extend_from_slice(&d.id.to_le_bytes());
+    push_drop_body(buf, d);
+}
+
+fn read_net_drop(cur: &mut Cursor) -> Option<NetDrop> {
+    let id = cur.u32()?;
+    let mut d = read_drop_body(cur)?;
+    d.id = id;
+    Some(d)
+}
+
+// ---------------------------------------------------------------------------
+// Instantáneas de entidades (anfitrión autoritativo -> invitados)
+// ---------------------------------------------------------------------------
+
+pub const MOB_KIND_COUNT: u8 = 17;
+pub const MAX_NET_MOBS: usize = 256;
+pub const MAX_NET_XP_ORBS: usize = 256;
+pub const MAX_NET_PROJECTILES: usize = 128;
+pub const NET_MOB_FLAG_BABY: u8 = 1 << 0;
+pub const NET_MOB_FLAG_ON_GROUND: u8 = 1 << 1;
+pub const NET_MOB_FLAG_BURNING: u8 = 1 << 2;
+pub const NET_MOB_FLAG_SHEARED: u8 = 1 << 3;
+pub const NET_MOB_FLAG_SADDLED: u8 = 1 << 4;
+pub const NET_MOB_FLAG_CHARGED: u8 = 1 << 5;
+
+fn net_fix(v: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        0.0
+    }
+}
+
+/// Estado mínimo de un mob replicado para render e interacción en invitados.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetMobState {
+    pub id: u32,
+    pub kind: u8,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub px: f32,
+    pub py: f32,
+    pub pz: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub vz: f32,
+    pub yaw: f32,
+    pub prev_yaw: f32,
+    pub hurt_anim: u16,
+    pub hurt_dx: f32,
+    pub hurt_dz: f32,
+    pub health: i32,
+    pub age: u32,
+    pub fuse: i16,
+    pub color: u8,
+    pub size: u8,
+    pub love: u16,
+    pub flags: u8,
+}
+
+impl NetMobState {
+    pub fn sanitized(&self) -> Self {
+        NetMobState {
+            id: self.id,
+            kind: self.kind.min(MOB_KIND_COUNT - 1),
+            x: net_fix(self.x, -1_000_000.0, 1_000_000.0),
+            y: net_fix(self.y, -1024.0, 1024.0),
+            z: net_fix(self.z, -1_000_000.0, 1_000_000.0),
+            px: net_fix(self.px, -1_000_000.0, 1_000_000.0),
+            py: net_fix(self.py, -1024.0, 1024.0),
+            pz: net_fix(self.pz, -1_000_000.0, 1_000_000.0),
+            vx: net_fix(self.vx, -1000.0, 1000.0),
+            vy: net_fix(self.vy, -1000.0, 1000.0),
+            vz: net_fix(self.vz, -1000.0, 1000.0),
+            yaw: net_fix(self.yaw, -1000.0, 1000.0),
+            prev_yaw: net_fix(self.prev_yaw, -1000.0, 1000.0),
+            hurt_anim: self.hurt_anim.min(1000),
+            hurt_dx: net_fix(self.hurt_dx, -1.0, 1.0),
+            hurt_dz: net_fix(self.hurt_dz, -1.0, 1.0),
+            health: self.health.clamp(-1, 20_000),
+            age: self.age.min(10_000_000),
+            fuse: self.fuse.clamp(-1, 1000),
+            color: self.color & 15,
+            size: self.size.min(3),
+            love: self.love.min(20_000),
+            flags: self.flags,
+        }
+    }
+    pub fn valid(&self) -> bool {
+        self.id != 0 && self.kind < MOB_KIND_COUNT
+    }
+}
+
+/// Orbe de experiencia replicado (id estable asignado por el anfitrión).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetXpOrbState {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub value: u32,
+    pub dim: u8,
+}
+
+impl NetXpOrbState {
+    pub fn sanitized(&self) -> Self {
+        NetXpOrbState {
+            id: self.id,
+            x: net_fix(self.x, -1_000_000.0, 1_000_000.0),
+            y: net_fix(self.y, -1024.0, 1024.0),
+            z: net_fix(self.z, -1_000_000.0, 1_000_000.0),
+            value: self.value.min(1_000_000),
+            dim: self.dim.min(2),
+        }
+    }
+    pub fn valid(&self) -> bool {
+        self.id != 0 && self.value > 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetPoint3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl NetPoint3 {
+    pub fn sanitized(&self) -> Self {
+        NetPoint3 {
+            x: net_fix(self.x, -1_000_000.0, 1_000_000.0),
+            y: net_fix(self.y, -1024.0, 1024.0),
+            z: net_fix(self.z, -1_000_000.0, 1_000_000.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetFireballState {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub kind: u8,
+    pub deflected: bool,
+}
+
+impl NetFireballState {
+    pub fn sanitized(&self) -> Self {
+        NetFireballState {
+            x: net_fix(self.x, -1_000_000.0, 1_000_000.0),
+            y: net_fix(self.y, -1024.0, 1024.0),
+            z: net_fix(self.z, -1_000_000.0, 1_000_000.0),
+            kind: self.kind.min(1),
+            deflected: self.deflected,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetSplashState {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub item: u16,
+}
+
+impl NetSplashState {
+    pub fn sanitized(&self) -> Self {
+        NetSplashState {
+            x: net_fix(self.x, -1_000_000.0, 1_000_000.0),
+            y: net_fix(self.y, -1024.0, 1024.0),
+            z: net_fix(self.z, -1_000_000.0, 1_000_000.0),
+            item: self.item.min(MAX_NET_ITEM_ID),
+        }
+    }
+}
+
+/// Conjunto completo de entidades de la dimensión activa del anfitrión.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetMobSnapshot {
+    pub dim: u8,
+    pub ticks: u64,
+    pub mobs: Vec<NetMobState>,
+    pub xp: Vec<NetXpOrbState>,
+    pub arrows: Vec<NetPoint3>,
+    pub fireballs: Vec<NetFireballState>,
+    pub pearls: Vec<NetPoint3>,
+    pub eyes: Vec<NetPoint3>,
+    pub splashes: Vec<NetSplashState>,
+    pub snowballs: Vec<NetPoint3>,
+}
+
+impl NetMobSnapshot {
+    pub fn sanitized(&self) -> Self {
+        let mut mobs: Vec<NetMobState> = self
+            .mobs
+            .iter()
+            .map(|m| m.sanitized())
+            .filter(|m| m.valid())
+            .take(MAX_NET_MOBS)
+            .collect();
+        // IDs únicos (el último visto gana).
+        let mut seen = std::collections::HashSet::new();
+        mobs.retain(|m| seen.insert(m.id));
+        let xp: Vec<NetXpOrbState> = self
+            .xp
+            .iter()
+            .map(|o| o.sanitized())
+            .filter(|o| o.valid())
+            .take(MAX_NET_XP_ORBS)
+            .collect();
+        let pts = |v: &Vec<NetPoint3>| -> Vec<NetPoint3> {
+            v.iter().map(|p| p.sanitized()).take(MAX_NET_PROJECTILES).collect()
+        };
+        let fbs: Vec<NetFireballState> = self
+            .fireballs
+            .iter()
+            .map(|f| f.sanitized())
+            .take(MAX_NET_PROJECTILES)
+            .collect();
+        let spl: Vec<NetSplashState> = self
+            .splashes
+            .iter()
+            .map(|f| f.sanitized())
+            .take(MAX_NET_PROJECTILES)
+            .collect();
+        NetMobSnapshot {
+            dim: self.dim.min(2),
+            ticks: self.ticks,
+            mobs,
+            xp,
+            arrows: pts(&self.arrows),
+            fireballs: fbs,
+            pearls: pts(&self.pearls),
+            eyes: pts(&self.eyes),
+            splashes: spl,
+            snowballs: pts(&self.snowballs),
+        }
+    }
+    pub fn valid(&self) -> bool {
+        self.dim <= 2
+            && self.mobs.len() <= MAX_NET_MOBS
+            && self.xp.len() <= MAX_NET_XP_ORBS
+            && self.arrows.len() <= MAX_NET_PROJECTILES
+            && self.fireballs.len() <= MAX_NET_PROJECTILES
+            && self.pearls.len() <= MAX_NET_PROJECTILES
+            && self.eyes.len() <= MAX_NET_PROJECTILES
+            && self.splashes.len() <= MAX_NET_PROJECTILES
+            && self.snowballs.len() <= MAX_NET_PROJECTILES
+            && self.mobs.iter().all(|m| m.valid())
+            && self.xp.iter().all(|o| o.valid())
+    }
+}
+
+pub const MOB_ACTION_ATTACK: u8 = 1;
+pub const MOB_ACTION_DEFLECT_FIREBALL: u8 = 2;
+pub const MOB_ACTION_FEED: u8 = 3;
+pub const MOB_ACTION_SHEAR: u8 = 4;
+pub const MOB_ACTION_PAINT: u8 = 5;
+pub const MOB_ACTION_SADDLE: u8 = 6;
+pub const MOB_ACTION_PEARL: u8 = 7;
+pub const MOB_ACTION_EYE: u8 = 8;
+pub const MOB_ACTION_SPLASH: u8 = 9;
+pub const MOB_ACTION_SNOWBALL: u8 = 10;
+pub const MOB_ACTION_ARROW: u8 = 11;
+pub const MOB_ACTION_XP_PICKUP: u8 = 12;
+pub const MOB_ACTION_XP_SPAWN: u8 = 13;
+
+/// Intención de un invitado que el anfitrión autoritativo aplica sobre su
+/// simulación de mobs y entidades.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetMobAction {
+    Attack {
+        id: u32,
+        damage: u16,
+        kb: [f32; 3],
+        looting: u8,
+        fire_aspect: u8,
+    },
+    DeflectFireball(u16),
+    Feed(u32),
+    Shear(u32),
+    Paint { id: u32, item: u16 },
+    Saddle(u32),
+    Pearl { from: [f32; 3], dir: [f32; 3] },
+    Eye { from: [f32; 3], dir: [f32; 3] },
+    Splash { from: [f32; 3], dir: [f32; 3], item: u16 },
+    Snowball { from: [f32; 3], dir: [f32; 3] },
+    Arrow { from: [f32; 3], dir: [f32; 3], ratio: f32 },
+    XpPickup { id: u32, x: f32, y: f32, z: f32 },
+    /// Orbes soltados al morir un invitado (el anfitrión los crea con ids).
+    XpSpawn { x: f32, y: f32, z: f32, total: u32, dim: u8 },
+}
+
+fn push_f32_3(buf: &mut Vec<u8>, v: [f32; 3]) {
+    for c in v {
+        buf.extend_from_slice(&net_fix(c, -1_000_000.0, 1_000_000.0).to_le_bytes());
+    }
+}
+
+fn read_f32_3(cur: &mut Cursor) -> Option<[f32; 3]> {
+    Some([
+        net_fix(cur.f32()?, -1_000_000.0, 1_000_000.0),
+        net_fix(cur.f32()?, -1_000_000.0, 1_000_000.0),
+        net_fix(cur.f32()?, -1_000_000.0, 1_000_000.0),
+    ])
+}
+
+pub fn encode_mob_action(a: &NetMobAction) -> Vec<u8> {
+    let mut b = Vec::with_capacity(32);
+    match a {
+        NetMobAction::Attack { id, damage, kb, looting, fire_aspect } => {
+            b.push(MOB_ACTION_ATTACK);
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&(*damage).min(1000).to_le_bytes());
+            push_f32_3(&mut b, *kb);
+            b.push((*looting).min(3));
+            b.push((*fire_aspect).min(2));
+        }
+        NetMobAction::DeflectFireball(i) => {
+            b.push(MOB_ACTION_DEFLECT_FIREBALL);
+            b.extend_from_slice(&i.to_le_bytes());
+        }
+        NetMobAction::Feed(id) => {
+            b.push(MOB_ACTION_FEED);
+            b.extend_from_slice(&id.to_le_bytes());
+        }
+        NetMobAction::Shear(id) => {
+            b.push(MOB_ACTION_SHEAR);
+            b.extend_from_slice(&id.to_le_bytes());
+        }
+        NetMobAction::Paint { id, item } => {
+            b.push(MOB_ACTION_PAINT);
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&(*item).min(MAX_NET_ITEM_ID).to_le_bytes());
+        }
+        NetMobAction::Saddle(id) => {
+            b.push(MOB_ACTION_SADDLE);
+            b.extend_from_slice(&id.to_le_bytes());
+        }
+        NetMobAction::Pearl { from, dir } => {
+            b.push(MOB_ACTION_PEARL);
+            push_f32_3(&mut b, *from);
+            push_f32_3(&mut b, *dir);
+        }
+        NetMobAction::Eye { from, dir } => {
+            b.push(MOB_ACTION_EYE);
+            push_f32_3(&mut b, *from);
+            push_f32_3(&mut b, *dir);
+        }
+        NetMobAction::Splash { from, dir, item } => {
+            b.push(MOB_ACTION_SPLASH);
+            push_f32_3(&mut b, *from);
+            push_f32_3(&mut b, *dir);
+            b.extend_from_slice(&(*item).min(MAX_NET_ITEM_ID).to_le_bytes());
+        }
+        NetMobAction::Snowball { from, dir } => {
+            b.push(MOB_ACTION_SNOWBALL);
+            push_f32_3(&mut b, *from);
+            push_f32_3(&mut b, *dir);
+        }
+        NetMobAction::Arrow { from, dir, ratio } => {
+            b.push(MOB_ACTION_ARROW);
+            push_f32_3(&mut b, *from);
+            push_f32_3(&mut b, *dir);
+            b.extend_from_slice(&net_fix(*ratio, 0.0, 1.0).to_le_bytes());
+        }
+        NetMobAction::XpPickup { id, x, y, z } => {
+            b.push(MOB_ACTION_XP_PICKUP);
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&net_fix(*x, -1_000_000.0, 1_000_000.0).to_le_bytes());
+            b.extend_from_slice(&net_fix(*y, -1024.0, 1024.0).to_le_bytes());
+            b.extend_from_slice(&net_fix(*z, -1_000_000.0, 1_000_000.0).to_le_bytes());
+        }
+        NetMobAction::XpSpawn { x, y, z, total, dim } => {
+            b.push(MOB_ACTION_XP_SPAWN);
+            b.extend_from_slice(&net_fix(*x, -1_000_000.0, 1_000_000.0).to_le_bytes());
+            b.extend_from_slice(&net_fix(*y, -1024.0, 1024.0).to_le_bytes());
+            b.extend_from_slice(&net_fix(*z, -1_000_000.0, 1_000_000.0).to_le_bytes());
+            b.extend_from_slice(&(*total).min(1_000_000).to_le_bytes());
+            b.push((*dim).min(2));
+        }
+    }
+    b
+}
+
+pub fn decode_mob_action(data: &[u8]) -> Option<NetMobAction> {
+    if data.is_empty() || data.len() > 128 {
+        return None;
+    }
+    let mut cur = Cursor::new(data);
+    let tag = cur.u8()?;
+    let out = match tag {
+        MOB_ACTION_ATTACK => {
+            let id = cur.u32()?;
+            let damage = cur.u16()?;
+            let kb = read_f32_3(&mut cur)?;
+            let looting = cur.u8()?.min(3);
+            let fire_aspect = cur.u8()?.min(2);
+            NetMobAction::Attack { id, damage, kb, looting, fire_aspect }
+        }
+        MOB_ACTION_DEFLECT_FIREBALL => NetMobAction::DeflectFireball(cur.u16()?),
+        MOB_ACTION_FEED => NetMobAction::Feed(cur.u32()?),
+        MOB_ACTION_SHEAR => NetMobAction::Shear(cur.u32()?),
+        MOB_ACTION_PAINT => NetMobAction::Paint { id: cur.u32()?, item: cur.u16()?.min(MAX_NET_ITEM_ID) },
+        MOB_ACTION_SADDLE => NetMobAction::Saddle(cur.u32()?),
+        MOB_ACTION_PEARL => NetMobAction::Pearl { from: read_f32_3(&mut cur)?, dir: read_f32_3(&mut cur)? },
+        MOB_ACTION_EYE => NetMobAction::Eye { from: read_f32_3(&mut cur)?, dir: read_f32_3(&mut cur)? },
+        MOB_ACTION_SPLASH => NetMobAction::Splash {
+            from: read_f32_3(&mut cur)?,
+            dir: read_f32_3(&mut cur)?,
+            item: cur.u16()?.min(MAX_NET_ITEM_ID),
+        },
+        MOB_ACTION_SNOWBALL => NetMobAction::Snowball { from: read_f32_3(&mut cur)?, dir: read_f32_3(&mut cur)? },
+        MOB_ACTION_ARROW => NetMobAction::Arrow {
+            from: read_f32_3(&mut cur)?,
+            dir: read_f32_3(&mut cur)?,
+            ratio: net_fix(cur.f32()?, 0.0, 1.0),
+        },
+        MOB_ACTION_XP_PICKUP => NetMobAction::XpPickup {
+            id: cur.u32()?,
+            x: net_fix(cur.f32()?, -1_000_000.0, 1_000_000.0),
+            y: net_fix(cur.f32()?, -1024.0, 1024.0),
+            z: net_fix(cur.f32()?, -1_000_000.0, 1_000_000.0),
+        },
+        MOB_ACTION_XP_SPAWN => NetMobAction::XpSpawn {
+            x: net_fix(cur.f32()?, -1_000_000.0, 1_000_000.0),
+            y: net_fix(cur.f32()?, -1024.0, 1024.0),
+            z: net_fix(cur.f32()?, -1_000_000.0, 1_000_000.0),
+            total: cur.u32()?.min(1_000_000),
+            dim: cur.u8()?.min(2),
+        },
+        _ => return None,
+    };
+    if !cur.done() {
+        return None;
+    }
+    Some(out)
+}
+
+fn push_net_mob(buf: &mut Vec<u8>, m: &NetMobState) {
+    let m = m.sanitized();
+    buf.extend_from_slice(&m.id.to_le_bytes());
+    buf.push(m.kind);
+    for v in [m.x, m.y, m.z, m.px, m.py, m.pz, m.vx, m.vy, m.vz, m.yaw, m.prev_yaw] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(&m.hurt_anim.to_le_bytes());
+    buf.extend_from_slice(&m.hurt_dx.to_le_bytes());
+    buf.extend_from_slice(&m.hurt_dz.to_le_bytes());
+    buf.extend_from_slice(&m.health.to_le_bytes());
+    buf.extend_from_slice(&m.age.to_le_bytes());
+    buf.extend_from_slice(&m.fuse.to_le_bytes());
+    buf.push(m.color);
+    buf.push(m.size);
+    buf.extend_from_slice(&m.love.to_le_bytes());
+    buf.push(m.flags);
+}
+
+fn read_net_mob(cur: &mut Cursor) -> Option<NetMobState> {
+    let id = cur.u32()?;
+    let kind = cur.u8()?;
+    let x = cur.f32()?;
+    let y = cur.f32()?;
+    let z = cur.f32()?;
+    let px = cur.f32()?;
+    let py = cur.f32()?;
+    let pz = cur.f32()?;
+    let vx = cur.f32()?;
+    let vy = cur.f32()?;
+    let vz = cur.f32()?;
+    let yaw = cur.f32()?;
+    let prev_yaw = cur.f32()?;
+    let hurt_anim = cur.u16()?;
+    let hurt_dx = cur.f32()?;
+    let hurt_dz = cur.f32()?;
+    let health = cur.i32()?;
+    let age = cur.u32()?;
+    let fuse = cur.u16()? as i16;
+    let color = cur.u8()?;
+    let size = cur.u8()?;
+    let love = cur.u16()?;
+    let flags = cur.u8()?;
+    let m = NetMobState {
+        id, kind, x, y, z, px, py, pz, vx, vy, vz, yaw, prev_yaw,
+        hurt_anim, hurt_dx, hurt_dz, health, age, fuse, color, size, love, flags,
+    }
+    .sanitized();
+    if m.valid() { Some(m) } else { None }
+}
+
+pub fn encode_mob_snapshot(snap: &NetMobSnapshot) -> Vec<u8> {
+    let snap = snap.sanitized();
+    let mut b = Vec::with_capacity(64 + snap.mobs.len() * 80);
+    b.push(1u8);
+    b.push(snap.dim);
+    b.extend_from_slice(&snap.ticks.to_le_bytes());
+    b.extend_from_slice(&(snap.mobs.len() as u16).to_le_bytes());
+    for m in &snap.mobs {
+        push_net_mob(&mut b, m);
+    }
+    b.extend_from_slice(&(snap.xp.len() as u16).to_le_bytes());
+    for o in &snap.xp {
+        let o = o.sanitized();
+        b.extend_from_slice(&o.id.to_le_bytes());
+        for v in [o.x, o.y, o.z] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&o.value.to_le_bytes());
+        b.push(o.dim);
+    }
+    let push_pts = |b: &mut Vec<u8>, pts: &[NetPoint3]| {
+        b.push(pts.len() as u8);
+        for p in pts {
+            let p = p.sanitized();
+            for v in [p.x, p.y, p.z] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    };
+    push_pts(&mut b, &snap.arrows);
+    b.push(snap.fireballs.len() as u8);
+    for f in &snap.fireballs {
+        let f = f.sanitized();
+        for v in [f.x, f.y, f.z] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.push(f.kind);
+        b.push(f.deflected as u8);
+    }
+    push_pts(&mut b, &snap.pearls);
+    push_pts(&mut b, &snap.eyes);
+    b.push(snap.splashes.len() as u8);
+    for f in &snap.splashes {
+        let f = f.sanitized();
+        for v in [f.x, f.y, f.z] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&f.item.to_le_bytes());
+    }
+    push_pts(&mut b, &snap.snowballs);
+    b
+}
+
+pub fn decode_mob_snapshot(data: &[u8]) -> Option<NetMobSnapshot> {
+    if data.len() < 12 || data.len() > 60_000 || data[0] != 1 {
+        return None;
+    }
+    let mut cur = Cursor::new(data);
+    let _ver = cur.u8()?;
+    let dim = cur.u8()?;
+    let ticks = cur.u64()?;
+    let n_mobs = cur.u16()? as usize;
+    if n_mobs > MAX_NET_MOBS {
+        return None;
+    }
+    let mut mobs = Vec::with_capacity(n_mobs);
+    for _ in 0..n_mobs {
+        mobs.push(read_net_mob(&mut cur)?);
+    }
+    let n_xp = cur.u16()? as usize;
+    if n_xp > MAX_NET_XP_ORBS {
+        return None;
+    }
+    let mut xp = Vec::with_capacity(n_xp);
+    for _ in 0..n_xp {
+        let id = cur.u32()?;
+        let x = cur.f32()?;
+        let y = cur.f32()?;
+        let z = cur.f32()?;
+        let value = cur.u32()?;
+        let odim = cur.u8()?;
+        let o = NetXpOrbState { id, x, y, z, value, dim: odim }.sanitized();
+        if !o.valid() {
+            return None;
+        }
+        xp.push(o);
+    }
+    let read_pts = |cur: &mut Cursor| -> Option<Vec<NetPoint3>> {
+        let n = cur.u8()? as usize;
+        if n > MAX_NET_PROJECTILES {
+            return None;
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            let p = NetPoint3 { x: cur.f32()?, y: cur.f32()?, z: cur.f32()? }.sanitized();
+            v.push(p);
+        }
+        Some(v)
+    };
+    let arrows = read_pts(&mut cur)?;
+    let n_fb = cur.u8()? as usize;
+    if n_fb > MAX_NET_PROJECTILES {
+        return None;
+    }
+    let mut fireballs = Vec::with_capacity(n_fb);
+    for _ in 0..n_fb {
+        let f = NetFireballState {
+            x: cur.f32()?,
+            y: cur.f32()?,
+            z: cur.f32()?,
+            kind: cur.u8()?,
+            deflected: cur.u8()? != 0,
+        }
+        .sanitized();
+        fireballs.push(f);
+    }
+    let pearls = read_pts(&mut cur)?;
+    let eyes = read_pts(&mut cur)?;
+    let n_spl = cur.u8()? as usize;
+    if n_spl > MAX_NET_PROJECTILES {
+        return None;
+    }
+    let mut splashes = Vec::with_capacity(n_spl);
+    for _ in 0..n_spl {
+        let f = NetSplashState {
+            x: cur.f32()?,
+            y: cur.f32()?,
+            z: cur.f32()?,
+            item: cur.u16()?,
+        }
+        .sanitized();
+        splashes.push(f);
+    }
+    let snowballs = read_pts(&mut cur)?;
+    if !cur.done() {
+        return None;
+    }
+    let snap = NetMobSnapshot {
+        dim,
+        ticks,
+        mobs,
+        xp,
+        arrows,
+        fireballs,
+        pearls,
+        eyes,
+        splashes,
+        snowballs,
+    };
+    if snap.valid() { Some(snap) } else { None }
+}
+
 // ---------------------------------------------------------------------------
 // Canal seguro (X25519 + HKDF-SHA256 + ChaCha20-Poly1305)
 // ---------------------------------------------------------------------------
@@ -1568,6 +2745,8 @@ struct ServerSave {
     bans: HashMap<String, String>,
     muted: HashSet<String>,
     server_secret: [u8; 32],
+    containers: HashMap<(i32, i32, i32), NetContainer>,
+    drops: HashMap<u32, NetDrop>,
     version: u8,
 }
 
@@ -1581,7 +2760,11 @@ fn load_server_save(path: &Path) -> Result<Option<ServerSave>, String> {
         return Err(format!("guardado de servidor inválido: '{}'", path.display()));
     }
     let ver = data[4];
-    if !(ver == LEGACY_SAVE_VERSION_V1 || ver == LEGACY_SAVE_VERSION_V2 || ver == SAVE_VERSION) {
+    if !(ver == LEGACY_SAVE_VERSION_V1
+        || ver == LEGACY_SAVE_VERSION_V2
+        || ver == LEGACY_SAVE_VERSION_V3
+        || ver == SAVE_VERSION)
+    {
         return Err(format!("versión de guardado de servidor no soportada: {}", ver));
     }
     let mut cur = Cursor::new(&data[5..]);
@@ -1596,7 +2779,7 @@ fn load_server_save(path: &Path) -> Result<Option<ServerSave>, String> {
         let x = cur.i32().ok_or("guardado de servidor truncado (edits)")?;
         let y = cur.u8().ok_or("guardado de servidor truncado (edits)")? as i32;
         let z = cur.i32().ok_or("guardado de servidor truncado (edits)")?;
-        let (dim, block, variant) = if ver >= SAVE_VERSION {
+        let (dim, block, variant) = if ver >= LEGACY_SAVE_VERSION_V3 {
             let dim = cur.u8().ok_or("guardado de servidor truncado (edits)")?;
             let block = cur.u8().ok_or("guardado de servidor truncado (edits)")?;
             let variant = cur.u8().ok_or("guardado de servidor truncado (edits)")?;
@@ -1634,7 +2817,9 @@ fn load_server_save(path: &Path) -> Result<Option<ServerSave>, String> {
     let mut difficulty = 2u8;
     let mut pvp = true;
     let mut server_secret = crypto::random_array::<32>();
-    if ver >= SAVE_VERSION {
+    let mut containers = HashMap::new();
+    let mut drops = HashMap::new();
+    if ver >= LEGACY_SAVE_VERSION_V3 {
         let n_prof = cur.u32().ok_or("guardado v3 truncado (perfiles)")?;
         if n_prof as usize > 4096 {
             return Err("guardado con demasiados perfiles".into());
@@ -1700,6 +2885,29 @@ fn load_server_save(path: &Path) -> Result<Option<ServerSave>, String> {
         difficulty = cur.u8().ok_or("guardado v3 truncado (difficulty)")?.min(3);
         pvp = cur.u8().ok_or("guardado v3 truncado (pvp)")? != 0;
         server_secret = cur.array::<32>().ok_or("guardado v3 truncado (clave)")?;
+        if ver >= SAVE_VERSION {
+            let n_cont = cur.u32().ok_or("guardado v4 truncado (contenedores)")?;
+            if n_cont as usize > 65_536 {
+                return Err("guardado con demasiados contenedores".into());
+            }
+            for _ in 0..n_cont {
+                let c = read_container(&mut cur).ok_or("contenedor corrupto")?;
+                if !c.valid() {
+                    return Err("guardado v4 con contenedor inválido".into());
+                }
+                containers.insert(c.pos(), c);
+            }
+            let n_drops = cur.u32().ok_or("guardado v4 truncado (drops)")?;
+            if n_drops as usize > 65_536 {
+                return Err("guardado con demasiados drops".into());
+            }
+            for _ in 0..n_drops {
+                let d = read_net_drop(&mut cur).ok_or("drop corrupto")?;
+                if d.valid() {
+                    drops.insert(d.id, d);
+                }
+            }
+        }
     }
     if !cur.done() {
         return Err("guardado de servidor con bytes sobrantes".to_string());
@@ -1718,6 +2926,8 @@ fn load_server_save(path: &Path) -> Result<Option<ServerSave>, String> {
         bans,
         muted,
         server_secret,
+        containers,
+        drops,
         version: ver,
     }))
 }
@@ -1763,6 +2973,8 @@ fn save_server_world(
     bans: &HashMap<String, String>,
     muted: &HashSet<String>,
     server_secret: &[u8; 32],
+    containers: &HashMap<(i32, i32, i32), NetContainer>,
+    drops: &HashMap<u32, NetDrop>,
     backup_count: u8,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -1788,6 +3000,10 @@ fn save_server_world(
     ban_names.sort();
     let mut muted_names: Vec<&String> = muted.iter().collect();
     muted_names.sort();
+    let mut cont_keys: Vec<&(i32, i32, i32)> = containers.keys().collect();
+    cont_keys.sort();
+    let mut drop_ids: Vec<&u32> = drops.keys().collect();
+    drop_ids.sort();
     let mut buf = Vec::new();
     buf.extend_from_slice(SAVE_MAGIC);
     buf.push(SAVE_VERSION);
@@ -1852,6 +3068,14 @@ fn save_server_world(
     buf.push(difficulty.min(3));
     buf.push(pvp as u8);
     buf.extend_from_slice(server_secret);
+    buf.extend_from_slice(&(cont_keys.len() as u32).to_le_bytes());
+    for k in &cont_keys {
+        push_container(&mut buf, &containers[*k]);
+    }
+    buf.extend_from_slice(&(drop_ids.len() as u32).to_le_bytes());
+    for id in &drop_ids {
+        push_net_drop(&mut buf, &drops[*id]);
+    }
 
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
     {
@@ -1898,6 +3122,8 @@ struct ClientConn {
     first_state: bool,
     edit_window_start: Instant,
     edits_in_window: u16,
+    drop_window_start: Instant,
+    drops_in_window: u16,
     last_protect_msg: Instant,
 }
 
@@ -1931,6 +3157,8 @@ impl ClientConn {
             first_state: true,
             edit_window_start: Instant::now(),
             edits_in_window: 0,
+            drop_window_start: Instant::now(),
+            drops_in_window: 0,
             last_protect_msg: Instant::now() - Duration::from_secs(10),
         }
     }
@@ -1988,8 +3216,18 @@ struct ServerState {
     console_rx: Receiver<String>,
     lan_players: Arc<AtomicU16>,
     last_tick_ms: u16,
+    last_tick_warn: Option<Instant>,
     /// Equipos de sesión: nombre de jugador -> nombre de equipo (chat /t).
     teams: HashMap<String, String>,
+    /// Contenedores compartidos (cofres, hornos, brewing, jukeboxes).
+    containers: HashMap<(i32, i32, i32), NetContainer>,
+    /// Drops compartidos (objetos en el suelo).
+    drops: HashMap<u32, NetDrop>,
+    next_drop_id: u32,
+    /// Última instantánea de mobs enviada por el anfitrión autoritativo.
+    mob_snapshot: Option<Vec<u8>>,
+    /// Sesión del anfitrión autoritativo actual (propietario conectado).
+    host_id: Option<u32>,
 }
 
 fn weather_kind_at(seed: u32, total_ticks: u64) -> u8 {
@@ -2036,6 +3274,7 @@ fn welcome_payload(info: &WelcomeInfo) -> Vec<u8> {
     push_profile(&mut wp, &info.profile);
     push_world_state(&mut wp, &info.world);
     wp.push(info.new_account as u8);
+    wp.push(info.is_host as u8);
     wp
 }
 
@@ -2050,6 +3289,26 @@ fn join_payload(id: u32, color: [u8; 3], name: &str) -> Vec<u8> {
 fn world_payload(ws: &ServerWorldState) -> Vec<u8> {
     let mut p = Vec::new();
     push_world_state(&mut p, ws);
+    p
+}
+
+fn container_payload(c: &NetContainer) -> Vec<u8> {
+    let mut p = Vec::new();
+    push_container(&mut p, c);
+    p
+}
+
+fn drop_payload(d: &NetDrop) -> Vec<u8> {
+    let mut p = Vec::new();
+    push_net_drop(&mut p, d);
+    p
+}
+
+fn pos_payload(pos: (i32, i32, i32)) -> Vec<u8> {
+    let mut p = Vec::with_capacity(12);
+    p.extend_from_slice(&pos.0.to_le_bytes());
+    p.extend_from_slice(&pos.1.to_le_bytes());
+    p.extend_from_slice(&pos.2.to_le_bytes());
     p
 }
 
@@ -2092,6 +3351,8 @@ impl ServerState {
         let mut bans = HashMap::new();
         let mut muted = HashSet::new();
         let mut server_secret = crypto::random_array::<32>();
+        let mut containers = HashMap::new();
+        let mut drops = HashMap::new();
         let mut dirty_save = false;
         if let Some(path) = &save_path {
             let loaded = match load_server_save(path) {
@@ -2131,6 +3392,8 @@ impl ServerState {
                 bans = save.bans;
                 muted = save.muted;
                 server_secret = save.server_secret;
+                containers = save.containers;
+                drops = save.drops;
                 if save.version < SAVE_VERSION {
                     dirty_save = true;
                 }
@@ -2140,6 +3403,7 @@ impl ServerState {
             }
         }
         let server_pub = crypto::x25519_base(&server_secret);
+        let next_drop_id = drops.keys().max().copied().unwrap_or(0).saturating_add(1).max(1);
         let weather_kind = weather_kind_at(seed, total_ticks);
         let mut settings = settings;
         settings.difficulty = difficulty.min(3);
@@ -2174,7 +3438,13 @@ impl ServerState {
             console_rx,
             lan_players,
             last_tick_ms: 0,
+            last_tick_warn: None,
             teams: HashMap::new(),
+            containers,
+            drops,
+            next_drop_id,
+            mob_snapshot: None,
+            host_id: None,
         })
     }
 
@@ -2528,6 +3798,11 @@ impl ServerState {
                 self.edits.insert(key, se);
                 self.dirty_save = true;
                 self.clients[ci].last_heard = Instant::now();
+                if let Some(c) = self.containers.get(&(e.x, e.y, e.z)) {
+                    if c.expected_block() != e.block {
+                        self.remove_container_at((e.x, e.y, e.z));
+                    }
+                }
                 let mut p = Vec::new();
                 e.variant = e.variant.min(15);
                 push_edit(&mut p, &e);
@@ -2633,6 +3908,157 @@ impl ServerState {
                     self.queue_to_ready(S_WORLD, &wp);
                 }
             }
+            C_CONTAINER => {
+                let Some(c) = read_container(&mut cur) else { return };
+                if !cur.done() {
+                    return;
+                }
+                let c = c.sanitized();
+                if !c.valid() || c.pos().1 < 0 || c.pos().1 >= 64 {
+                    return;
+                }
+                let pos = c.pos();
+                // Un invitado no puede inventar contenedores en terreno
+                // arbitrario: un contenedor NUEVO debe corresponder a una
+                // edición de bloque conocida del tipo esperado (el
+                // anfitrión sí puede registrarlos, p.ej. cofres naturales).
+                if !self.containers.contains_key(&pos) {
+                    let sender_is_host = self
+                        .clients
+                        .get(ci)
+                        .map(|cl| self.host_id == Some(cl.id))
+                        .unwrap_or(false);
+                    let has_expected_edit = self.edits.iter().any(|(&(_, x, y, z), se)| {
+                        (x, y, z) == pos && se.block == c.expected_block()
+                    });
+                    if !sender_is_host && !has_expected_edit {
+                        return;
+                    }
+                }
+                if let Some(c)=self.check_container_block(pos, &c) {
+                    if self.containers.get(&pos) != Some(&c) {
+                        self.containers.insert(pos, c.clone());
+                        self.dirty_save = true;
+                        let p = container_payload(&c);
+                        self.queue_to_ready(S_CONTAINER, &p);
+                    }
+                }
+            }
+            C_CONTAINER_REMOVE => {
+                let (Some(x), Some(y), Some(z)) = (cur.i32(), cur.i32(), cur.i32()) else {
+                    return;
+                };
+                if !cur.done() {
+                    return;
+                }
+                self.remove_container_at((x, y, z));
+            }
+            C_DROP_SPAWN => {
+                let Some(mut d) = read_drop_body(&mut cur) else { return };
+                if !cur.done() || !d.valid() {
+                    return;
+                }
+                let st = self.clients[ci].state;
+                if d.dim != st.dim {
+                    return;
+                }
+                let dx = d.x - st.x;
+                let dy = d.y - st.y;
+                let dz = d.z - st.z;
+                if !dx.is_finite()
+                    || !dy.is_finite()
+                    || !dz.is_finite()
+                    || dx.abs() > 64.0
+                    || dy.abs() > 64.0
+                    || dz.abs() > 64.0
+                {
+                    return;
+                }
+                {
+                    let c = &mut self.clients[ci];
+                    if c.drop_window_start.elapsed() >= Duration::from_secs(1) {
+                        c.drop_window_start = Instant::now();
+                        c.drops_in_window = 0;
+                    }
+                    c.drops_in_window = c.drops_in_window.saturating_add(1);
+                    if c.drops_in_window > 256 {
+                        return;
+                    }
+                }
+                let id = self.next_drop_id;
+                self.next_drop_id = self.next_drop_id.wrapping_add(1).max(1);
+                d.id = id;
+                d.pickup_delay = d.pickup_delay.min(5.0);
+                self.drops.insert(id, d.clone());
+                self.dirty_save = true;
+                let p = drop_payload(&d);
+                self.queue_to_ready(S_DROP_SPAWN, &p);
+            }
+            C_DROP_PICK => {
+                let (Some(id), Some(remaining)) = (cur.u32(), cur.u8()) else {
+                    return;
+                };
+                if !cur.done() {
+                    return;
+                }
+                let Some(d) = self.drops.get(&id).cloned() else { return };
+                let st = self.clients[ci].state;
+                let dx = d.x - st.x;
+                let dz = d.z - st.z;
+                if d.dim != st.dim
+                    || d.pickup_delay > 0.0
+                    || !dx.is_finite()
+                    || !dz.is_finite()
+                    || (dx * dx + dz * dz).sqrt() > 4.0
+                {
+                    return;
+                }
+                if remaining > 0 && remaining < d.count {
+                    if let Some(cur_d) = self.drops.get_mut(&id) {
+                        cur_d.count = remaining;
+                        let updated = cur_d.clone();
+                        self.dirty_save = true;
+                        let p = drop_payload(&updated);
+                        self.queue_to_ready(S_DROP_SPAWN, &p);
+                    }
+                } else {
+                    self.drops.remove(&id);
+                    self.dirty_save = true;
+                    let mut p = Vec::with_capacity(4);
+                    p.extend_from_slice(&id.to_le_bytes());
+                    self.queue_to_ready(S_DROP_REMOVE, &p);
+                }
+            }
+            C_MOB_SNAPSHOT => {
+                let Some(id) = self.clients.get(ci).map(|c| c.id) else { return };
+                if self.host_id != Some(id) {
+                    return;
+                }
+                let data = payload[1..].to_vec();
+                if data.is_empty() || data.len() > 60_000 || decode_mob_snapshot(&data).is_none() {
+                    return;
+                }
+                self.mob_snapshot = Some(data.clone());
+                self.queue_to_all_ready_except(id, S_MOB_SNAPSHOT, &data);
+            }
+            C_MOB_ACTION => {
+                let Some(id) = self.clients.get(ci).map(|c| c.id) else { return };
+                if Some(id) == self.host_id {
+                    return;
+                }
+                let data = payload[1..].to_vec();
+                if data.is_empty() || data.len() > 128 || decode_mob_action(&data).is_none() {
+                    return;
+                }
+                if let Some(host_id) = self.host_id {
+                    for c in self.clients.iter_mut() {
+                        if c.id == host_id && c.joined && c.ready && !c.closing {
+                            c.queue_frame(S_MOB_ACTION, &data);
+                            break;
+                        }
+                    }
+                }
+            }
             C_DISCONNECT => {
                 self.clients[ci].closing = true;
                 self.clients[ci].closing_at = Some(Instant::now());
@@ -2655,6 +4081,17 @@ impl ServerState {
         if !self.clients[ci].joined || self.clients[ci].ready || self.clients[ci].closing {
             return;
         }
+        let container_payloads: Vec<Vec<u8>> = {
+            let mut keys: Vec<&(i32, i32, i32)> = self.containers.keys().collect();
+            keys.sort();
+            keys.into_iter().map(|k| container_payload(&self.containers[k])).collect()
+        };
+        let drop_payloads: Vec<Vec<u8>> = {
+            let mut ids: Vec<&u32> = self.drops.keys().collect();
+            ids.sort();
+            ids.into_iter().map(|id| drop_payload(&self.drops[id])).collect()
+        };
+        let mob_snap = self.mob_snapshot.clone();
         {
             let c = &mut self.clients[ci];
             c.pending_edits.clear();
@@ -2668,6 +4105,19 @@ impl ServerState {
             );
             let p = chat_payload(0, &rules);
             c.queue_frame(S_CHAT, &p);
+            let host_me = self.host_id == Some(c.id);
+            c.queue_frame(S_HOST, &[host_me as u8]);
+            for p in &container_payloads {
+                c.queue_frame(S_CONTAINER, p);
+            }
+            for p in &drop_payloads {
+                c.queue_frame(S_DROP_SPAWN, p);
+            }
+            if let Some(bytes) = mob_snap {
+                if bytes.len() <= 60_000 {
+                    c.queue_frame(S_MOB_SNAPSHOT, &bytes);
+                }
+            }
         }
         self.lan_players.store(self.joined_count().min(u16::MAX as usize) as u16, Ordering::Relaxed);
     }
@@ -2807,6 +4257,20 @@ impl ServerState {
         let session_id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let color = player_color(session_id);
+        // El primer propietario que entra es el anfitrión autoritativo de
+        // la simulación de mobs (si ya hay uno, este no).
+        let live_host = self
+            .host_id
+            .map(|h| self.clients.iter().any(|c| c.joined && !c.closing && c.id == h))
+            .unwrap_or(false);
+        let is_host = if !live_host {
+            // El primer jugador listo es el anfitrión autoritativo aunque su
+            // cuenta sea de rol jugador: el mundo nunca queda sin simulación.
+            self.host_id = Some(session_id);
+            true
+        } else {
+            false
+        };
         let mut st = PlayerNetState::default();
         if profile_initialized {
             st.x = profile.x;
@@ -2830,6 +4294,7 @@ impl ServerState {
             profile,
             world,
             new_account,
+            is_host,
         };
         let others: Vec<(u32, String, [u8; 3])> = self
             .clients
@@ -3066,6 +4531,8 @@ impl ServerState {
             &self.bans,
             &self.muted,
             &self.server_secret,
+            &self.containers,
+            &self.drops,
             self.settings.backup_count,
         )?;
         self.dirty_save = false;
@@ -3113,6 +4580,17 @@ impl ServerState {
         self.whitelist = save.whitelist;
         self.bans = save.bans;
         self.muted = save.muted;
+        self.containers = save.containers;
+        self.drops = save.drops;
+        self.next_drop_id = self
+            .drops
+            .keys()
+            .max()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
+        self.mob_snapshot = None;
         self.settings.difficulty = save.difficulty.min(3);
         self.settings.pvp = save.pvp;
         // La clave del servidor actual se conserva para no romper la
@@ -3687,6 +5165,37 @@ impl ServerState {
         }
     }
 
+    fn check_container_block(
+        &self,
+        pos: (i32, i32, i32),
+        c: &NetContainer,
+    ) -> Option<NetContainer> {
+        let expect = c.expected_block();
+        let mut any = false;
+        let mut matches = false;
+        for (&(_, x, y, z), se) in self.edits.iter() {
+            if (x, y, z) == pos {
+                any = true;
+                if se.block == expect {
+                    matches = true;
+                }
+            }
+        }
+        if any && !matches {
+            None
+        } else {
+            Some(c.clone())
+        }
+    }
+
+    fn remove_container_at(&mut self, pos: (i32, i32, i32)) {
+        if self.containers.remove(&pos).is_some() {
+            self.dirty_save = true;
+            let p = pos_payload(pos);
+            self.queue_to_ready(S_CONTAINER_REMOVE, &p);
+        }
+    }
+
     fn tick(&mut self) {
         let t_tick = Instant::now();
         self.tick = self.tick.wrapping_add(1);
@@ -3702,6 +5211,43 @@ impl ServerState {
         self.time_dirty = true;
         self.process_console();
         self.pump_joining_clients();
+        // Ticks autoritativos de contenedores (hornos, brewing, jukeboxes).
+        let mut changed_containers: Vec<NetContainer> = Vec::new();
+        for c in self.containers.values_mut() {
+            let changed = match c {
+                NetContainer::Furnace { .. } => tick_net_furnace(c),
+                NetContainer::Brewing { .. } => tick_net_brewing(c),
+                NetContainer::Jukebox { .. } => tick_net_jukebox(c),
+                NetContainer::Chest { .. } => false,
+            };
+            if changed {
+                changed_containers.push(c.clone());
+            }
+        }
+        for c in changed_containers {
+            self.dirty_save = true;
+            let p = container_payload(&c);
+            self.queue_to_ready(S_CONTAINER, &p);
+        }
+        // Envejecimiento/despawn de drops (física visual en clientes).
+        let dt = TICK_MS as f32 / 1000.0;
+        let mut remove_drops: Vec<u32> = Vec::new();
+        for d in self.drops.values_mut() {
+            d.age += dt;
+            if d.pickup_delay > 0.0 {
+                d.pickup_delay = (d.pickup_delay - dt).max(0.0);
+            }
+            if d.age > 300.0 {
+                remove_drops.push(d.id);
+            }
+        }
+        for id in remove_drops {
+            self.drops.remove(&id);
+            self.dirty_save = true;
+            let mut p = Vec::with_capacity(4);
+            p.extend_from_slice(&id.to_le_bytes());
+            self.queue_to_ready(S_DROP_REMOVE, &p);
+        }
         let count = self.ready_count();
         if count > 0 {
             let mut p = Vec::with_capacity(11 + count * 26);
@@ -3723,8 +5269,32 @@ impl ServerState {
         self.flush_clients();
         self.remove_closed();
         self.lan_players.store(self.joined_count().min(u16::MAX as usize) as u16, Ordering::Relaxed);
+        let elapsed_ms = t_tick.elapsed().as_millis();
         let micros = t_tick.elapsed().as_micros().min(u16::MAX as u128) as u16;
         self.last_tick_ms = micros / 1000;
+        // Watchdog: aviso de ticks lentos (máx. 1 cada 5 s) y parada segura si
+        // se supera `max-tick-time` (0 = desactivado). El guardado final de
+        // `run()` se ejecuta al salir del bucle.
+        if elapsed_ms >= 1000
+            && self
+                .last_tick_warn
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
+        {
+            eprintln!(
+                "[servidor] aviso: tick {} lento ({} ms)",
+                self.tick, elapsed_ms
+            );
+            self.last_tick_warn = Some(Instant::now());
+        }
+        if self.settings.max_tick_time_ms > 0
+            && elapsed_ms >= self.settings.max_tick_time_ms as u128
+        {
+            eprintln!(
+                "[servidor] WATCHDOG: el tick {} tardó {} ms (límite {} ms); deteniendo el servidor",
+                self.tick, elapsed_ms, self.settings.max_tick_time_ms
+            );
+            self.shutdown.store(true, Ordering::Relaxed);
+        }
     }
 
     fn flush_clients(&mut self) {
@@ -3795,12 +5365,42 @@ impl ServerState {
             }
             false
         });
+        let host_left = leaving
+            .iter()
+            .any(|(id, _)| self.host_id == Some(*id));
         for (id, name) in leaving {
             println!("[servidor] {} (#{}) desconectado", name, id);
             self.teams.remove(&name);
             let mut lp = Vec::with_capacity(4);
             lp.extend_from_slice(&id.to_le_bytes());
             self.queue_to_ready(S_LEAVE, &lp);
+        }
+        if host_left {
+            self.host_id = None;
+            self.mob_snapshot = None;
+            // Preferir propietario/admin; si no queda ninguno, cualquier
+            // jugador listo hereda la simulación para no dejar el mundo sin
+            // anfitrión autoritativo.
+            let new_host = self
+                .clients
+                .iter()
+                .filter(|c| c.joined && c.ready && !c.closing)
+                .min_by_key(|c| match c.role {
+                    Role::Owner => 0u8,
+                    Role::Admin => 1,
+                    Role::Mod => 2,
+                    Role::Player => 3,
+                })
+                .map(|c| c.id);
+            if let Some(new_host) = new_host {
+                self.host_id = Some(new_host);
+                for c in self.clients.iter_mut() {
+                    if c.joined && c.ready && !c.closing {
+                        c.queue_frame(S_HOST, &[(c.id == new_host) as u8]);
+                    }
+                }
+                println!("[servidor] nuevo anfitrión autoritativo: #{}", new_host);
+            }
         }
     }
 
@@ -3997,6 +5597,12 @@ enum ClientCmd {
     Teleport { x: f32, y: f32, z: f32, dim: u8 },
     Profile(NetPlayerProfile),
     Sleep,
+    Container(NetContainer),
+    ContainerRemove(i32, i32, i32),
+    DropSpawn(NetDrop),
+    DropPick { id: u32, remaining: u8 },
+    MobSnapshot(Vec<u8>),
+    MobAction(Vec<u8>),
     Disconnect,
 }
 
@@ -4013,6 +5619,13 @@ enum RawEvent {
     Chat { id: u32, text: String },
     World(ServerWorldState),
     Corrected(PlayerNetState),
+    Container(NetContainer),
+    ContainerRemove((i32, i32, i32)),
+    DropSpawn(NetDrop),
+    DropRemove(u32),
+    MobSnapshot(Vec<u8>),
+    MobAction(Vec<u8>),
+    Host(bool),
     Disconnected(String),
     Error(String),
 }
@@ -4292,6 +5905,7 @@ fn client_thread(
                     let profile = read_profile(&mut cur)?;
                     let world = read_world_state(&mut cur)?;
                     let new_account = cur.u8()? != 0;
+                    let is_host = cur.u8()? != 0;
                     if !cur.done() {
                         return None;
                     }
@@ -4310,6 +5924,7 @@ fn client_thread(
                         profile,
                         world,
                         new_account,
+                        is_host,
                     })
                 })();
                 let Some(wi) = parse else {
@@ -4432,6 +6047,37 @@ fn client_thread(
                         }
                         ClientCmd::Sleep => {
                             write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_SLEEP, &[])
+                        }
+                        ClientCmd::Container(c) => {
+                            let mut p = Vec::new();
+                            push_container(&mut p, &c);
+                            write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_CONTAINER, &p)
+                        }
+                        ClientCmd::ContainerRemove(x, y, z) => {
+                            let mut p = vec![0u8; 12];
+                            p[0..4].copy_from_slice(&x.to_le_bytes());
+                            p[4..8].copy_from_slice(&y.to_le_bytes());
+                            p[8..12].copy_from_slice(&z.to_le_bytes());
+                            write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_CONTAINER_REMOVE, &p)
+                        }
+                        ClientCmd::DropSpawn(d) => {
+                            let mut p = Vec::new();
+                            push_drop_body(&mut p, &d);
+                            write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_DROP_SPAWN, &p)
+                        }
+                        ClientCmd::DropPick { id, remaining } => {
+                            let mut p = Vec::with_capacity(5);
+                            p.extend_from_slice(&id.to_le_bytes());
+                            p.push(remaining);
+                            write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_DROP_PICK, &p)
+                        }
+                        ClientCmd::MobSnapshot(data) => {
+                            let data: Vec<u8> = data.into_iter().take(60_000).collect();
+                            write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_MOB_SNAPSHOT, &data)
+                        }
+                        ClientCmd::MobAction(data) => {
+                            let data: Vec<u8> = data.into_iter().take(512).collect();
+                            write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_MOB_ACTION, &data)
                         }
                         ClientCmd::Disconnect => {
                             salir = true;
@@ -4574,6 +6220,43 @@ fn process_stream_frames(
                     let _ = tx_ev.send(RawEvent::Corrected(st));
                 }
             }
+            S_CONTAINER => {
+                if let Some(c) = read_container(&mut cur) {
+                    let _ = tx_ev.send(RawEvent::Container(c));
+                }
+            }
+            S_CONTAINER_REMOVE => {
+                if let (Some(x), Some(y), Some(z)) = (cur.i32(), cur.i32(), cur.i32()) {
+                    let _ = tx_ev.send(RawEvent::ContainerRemove((x, y, z)));
+                }
+            }
+            S_DROP_SPAWN => {
+                if let Some(d) = read_net_drop(&mut cur) {
+                    let _ = tx_ev.send(RawEvent::DropSpawn(d));
+                }
+            }
+            S_DROP_REMOVE => {
+                if let Some(id) = cur.u32() {
+                    let _ = tx_ev.send(RawEvent::DropRemove(id));
+                }
+            }
+            S_MOB_SNAPSHOT => {
+                let data = payload[1..].to_vec();
+                if data.len() <= 60_000 {
+                    let _ = tx_ev.send(RawEvent::MobSnapshot(data));
+                }
+            }
+            S_HOST => {
+                if let Some(v) = cur.u8() {
+                    let _ = tx_ev.send(RawEvent::Host(v != 0));
+                }
+            }
+            S_MOB_ACTION => {
+                let data = payload[1..].to_vec();
+                if !data.is_empty() && data.len() <= 512 {
+                    let _ = tx_ev.send(RawEvent::MobAction(data));
+                }
+            }
             S_ERROR => {
                 let msg = cur.string().unwrap_or_else(|| "error del servidor".into());
                 return Err(msg);
@@ -4612,6 +6295,7 @@ pub struct NetClient {
     server_time: u32,
     world_state: ServerWorldState,
     client_data_path: Option<PathBuf>,
+    is_host: bool,
 }
 
 impl Default for NetClient {
@@ -4644,6 +6328,7 @@ impl NetClient {
             server_time: 0,
             world_state: ServerWorldState::default(),
             client_data_path: None,
+            is_host: false,
         }
     }
 
@@ -4769,6 +6454,7 @@ impl NetClient {
         self.new_account = false;
         self.world_state = ServerWorldState::default();
         self.server_time = 0;
+        self.is_host = false;
         thread::Builder::new()
             .name("minerust-client-net".to_string())
             .spawn(move || {
@@ -4862,6 +6548,11 @@ impl NetClient {
         self.new_account = false;
         self.last_inventory = None;
         self.last_profile = None;
+        self.is_host = false;
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.is_host
     }
 
     pub fn send_state(&self, state: PlayerNetState) {
@@ -4941,6 +6632,60 @@ impl NetClient {
         }
     }
 
+    pub fn send_container(&self, container: &NetContainer) {
+        if !self.connected {
+            return;
+        }
+        if let Some(tx) = &self.tx_cmd {
+            let _ = tx.send(ClientCmd::Container(container.sanitized()));
+        }
+    }
+
+    pub fn send_container_remove(&self, x: i32, y: i32, z: i32) {
+        if !self.connected {
+            return;
+        }
+        if let Some(tx) = &self.tx_cmd {
+            let _ = tx.send(ClientCmd::ContainerRemove(x, y, z));
+        }
+    }
+
+    pub fn send_drop_spawn(&self, d: NetDrop) {
+        if !self.connected {
+            return;
+        }
+        if let Some(tx) = &self.tx_cmd {
+            let _ = tx.send(ClientCmd::DropSpawn(d));
+        }
+    }
+
+    pub fn send_drop_pick(&self, id: u32, remaining: u8) {
+        if !self.connected || id == 0 {
+            return;
+        }
+        if let Some(tx) = &self.tx_cmd {
+            let _ = tx.send(ClientCmd::DropPick { id, remaining });
+        }
+    }
+
+    pub fn send_mob_snapshot(&self, data: &[u8]) {
+        if !self.connected || data.is_empty() || data.len() > 60_000 {
+            return;
+        }
+        if let Some(tx) = &self.tx_cmd {
+            let _ = tx.send(ClientCmd::MobSnapshot(data.to_vec()));
+        }
+    }
+
+    pub fn send_mob_action(&self, data: &[u8]) {
+        if !self.connected || data.is_empty() || data.len() > 512 {
+            return;
+        }
+        if let Some(tx) = &self.tx_cmd {
+            let _ = tx.send(ClientCmd::MobAction(data.to_vec()));
+        }
+    }
+
     pub fn poll(&mut self) -> Vec<NetEvent> {
         let mut out = Vec::new();
         let mut events: Vec<RawEvent> = Vec::new();
@@ -4971,6 +6716,7 @@ impl NetClient {
                     self.local_role = info.role;
                     self.account_id = info.account_id.clone();
                     self.new_account = info.new_account;
+                    self.is_host = info.is_host;
                     self.world_state = info.world;
                     self.server_time = info.world.time;
                     self.last_inventory = None;
@@ -5032,6 +6778,28 @@ impl NetClient {
                 RawEvent::Corrected(st) => {
                     out.push(NetEvent::Corrected(st));
                 }
+                RawEvent::Container(c) => {
+                    out.push(NetEvent::Container(c));
+                }
+                RawEvent::ContainerRemove(pos) => {
+                    out.push(NetEvent::ContainerRemoved(pos));
+                }
+                RawEvent::DropSpawn(d) => {
+                    out.push(NetEvent::DropSpawn(d));
+                }
+                RawEvent::DropRemove(id) => {
+                    out.push(NetEvent::DropRemoved(id));
+                }
+                RawEvent::MobSnapshot(data) => {
+                    out.push(NetEvent::MobSnapshot(data));
+                }
+                RawEvent::MobAction(data) => {
+                    out.push(NetEvent::MobAction(data));
+                }
+                RawEvent::Host(is_host) => {
+                    self.is_host = is_host;
+                    out.push(NetEvent::Host(is_host));
+                }
                 RawEvent::Disconnected(reason) => {
                     let was_active = self.connecting || self.connected;
                     self.connecting = false;
@@ -5088,6 +6856,7 @@ pub struct ServerConfig {
     pub gamemode: u8,
     pub backup_count: u8,
     pub lan_announce: bool,
+    pub max_tick_time_ms: u32,
 }
 
 impl Default for ServerConfig {
@@ -5110,6 +6879,7 @@ impl Default for ServerConfig {
             gamemode: s.gamemode,
             backup_count: s.backup_count,
             lan_announce: true,
+            max_tick_time_ms: s.max_tick_time_ms,
         }
     }
 }
@@ -5133,6 +6903,7 @@ impl ServerConfig {
             gamemode: s.gamemode,
             backup_count: s.backup_count,
             lan_announce: s.lan_announce,
+            max_tick_time_ms: s.max_tick_time_ms,
         }
     }
 
@@ -5152,6 +6923,7 @@ impl ServerConfig {
             gamemode: self.gamemode,
             backup_count: self.backup_count,
             lan_announce: self.lan_announce,
+            max_tick_time_ms: self.max_tick_time_ms,
         }
     }
 }
@@ -5222,6 +6994,17 @@ fn parse_server_args_with_base(args: &[String], mut cfg: ServerConfig) -> Result
                 cfg.pvp = matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes");
             }
             "--no-lan" => cfg.lan_announce = false,
+            "--max-tick-time" => {
+                let v = next(&mut i)?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| format!("max-tick-time inválido: {}", v))?;
+                cfg.max_tick_time_ms = if n == 0 {
+                    0
+                } else {
+                    n.min(3_600_000) as u32
+                };
+            }
             other => return Err(format!("argumento desconocido: '{}' (usa --help)", other)),
         }
         i += 1;
@@ -5300,6 +7083,7 @@ pub fn run_dedicated_server(args: Vec<String>) -> Result<(), String> {
         println!("  --difficulty <n>     peaceful|easy|normal|hard");
         println!("  --pvp <on|off>       PvP activado/desactivado");
         println!("  --no-lan             No anunciar por LAN multicast");
+        println!("  --max-tick-time <ms> Watchdog: límite de duración de un tick (0 desactiva)");
         println!("Los valores de server.properties se usan como base; los flags CLI los sobrescriben.");
         return Ok(());
     }
@@ -5465,7 +7249,7 @@ mod tests {
         assert!(parse_server_args(&["--max-players".into(), "99".into()]).is_err());
         assert!(parse_server_args(&["--desconocido".into()]).is_err());
 
-        let props = "# comentario\nserver-port=25566\nmax-players=7\nmotd=Mi servidor\nwhite-list=true\nspawn-protection=0\npvp=false\ndifficulty=easy\nlevel-name=otro.mcworld\nbackup-count=2\nlan-announce=false\n";
+        let props = "# comentario\nserver-port=25566\nmax-players=7\nmotd=Mi servidor\nwhite-list=true\nspawn-protection=0\npvp=false\ndifficulty=easy\nlevel-name=otro.mcworld\nbackup-count=2\nlan-announce=false\nmax-tick-time=4500\n";
         let s = ServerSettings::from_properties(props);
         assert_eq!(s.port, 25566);
         assert_eq!(s.max_players, 7);
@@ -5477,6 +7261,7 @@ mod tests {
         assert_eq!(s.save_path.as_deref(), Some("otro.mcworld"));
         assert_eq!(s.backup_count, 2);
         assert!(!s.lan_announce);
+        assert_eq!(s.max_tick_time_ms, 4500);
         let round = ServerSettings::from_properties(&s.to_properties());
         assert_eq!(round.port, s.port);
         assert_eq!(round.motd, s.motd);
@@ -5484,6 +7269,9 @@ mod tests {
         assert_eq!(round.whitelist, s.whitelist);
         assert_eq!(round.spawn_protection, s.spawn_protection);
         assert_eq!(round.pvp, s.pvp);
+        assert_eq!(round.max_tick_time_ms, 4500);
+        let wd = parse_server_args(&["--max-tick-time".into(), "0".into()]).unwrap();
+        assert_eq!(wd.max_tick_time_ms, 0);
         // base de properties + override CLI
         let base = ServerConfig::from_settings(s.clone(), None);
         let over = parse_server_args_with_base(&["--port".into(), "1234".into()], base).unwrap();
@@ -6089,6 +7877,8 @@ mod tests {
             &bans,
             &muted,
             &crypto::random_array::<32>(),
+            &HashMap::new(),
+            &HashMap::new(),
             1,
         )
         .unwrap();
@@ -6119,6 +7909,692 @@ mod tests {
         let err = wait_error(&mut c, Duration::from_secs(3));
         assert!(err.is_some(), "debe reportar error de conexión");
         c.disconnect();
+    }
+
+    #[test]
+    fn tick_net_contenedores_horno_brewing_y_jukebox() {
+        // Horno: carbón (143) funde exactamente 8 lingotes de hierro.
+        let mut c = NetContainer::Furnace {
+            x: 1,
+            y: 2,
+            z: 3,
+            slots: [
+                NetSlot { item: 13, count: 8, dur: 0, ench: 0 },
+                NetSlot { item: 143, count: 1, dur: 0, ench: 0 },
+                NetSlot::EMPTY,
+            ],
+            burn: 0,
+            burn_max: 0,
+            cook: 0,
+            cook_item: 0,
+        };
+        let mut completed = 0u32;
+        for _ in 0..1600 {
+            if tick_net_furnace(&mut c) {
+                completed += 1;
+            }
+        }
+        if let NetContainer::Furnace { slots, .. } = &c {
+            assert_eq!(slots[0].count, 0, "entrada consumida");
+            assert_eq!(slots[1].count, 0, "carbón consumido");
+            assert_eq!(slots[2].item, 147);
+            assert_eq!(slots[2].count, 8, "8 lingotes como en furnace.rs");
+        } else {
+            unreachable!();
+        }
+        assert_eq!(completed, 1600, "cada tick con llama/progreso cambia el estado");
+        // Sin combustible no avanza (el cook_item vacío se normaliza a 0).
+        let before = match &c {
+            NetContainer::Furnace { slots, burn, cook, .. } => (*slots, *burn, *cook),
+            _ => unreachable!(),
+        };
+        for _ in 0..50 {
+            tick_net_furnace(&mut c);
+        }
+        match &c {
+            NetContainer::Furnace { slots, burn, cook, .. } => {
+                assert_eq!((*slots, *burn, *cook), before)
+            }
+            _ => unreachable!(),
+        }
+
+        // Jukebox: disco 13 dura 120 s = 2400 ticks y se reproduce una vez.
+        let mut j = NetContainer::Jukebox {
+            x: 0,
+            y: 0,
+            z: 0,
+            disc: 269,
+            playing: true,
+            elapsed: 0.0,
+        };
+        for _ in 0..2399 {
+            tick_net_jukebox(&mut j);
+        }
+        if let NetContainer::Jukebox { playing, .. } = &j {
+            assert!(*playing);
+        }
+        tick_net_jukebox(&mut j);
+        if let NetContainer::Jukebox { playing, elapsed, disc, .. } = &j {
+            assert!(!*playing);
+            assert_eq!(*elapsed, 0.0);
+            assert_eq!(*disc, 269);
+        }
+
+        // Brewing: agua x3 + nether wart -> 3 pociones awkward en 400 ticks.
+        let mut b = NetContainer::Brewing {
+            x: 0,
+            y: 0,
+            z: 0,
+            ingredient: NetSlot { item: 107, count: 1, dur: 0, ench: 0 },
+            bottles: [
+                NetSlot { item: 210, count: 1, dur: 0, ench: 0 },
+                NetSlot { item: 210, count: 1, dur: 0, ench: 0 },
+                NetSlot { item: 210, count: 1, dur: 0, ench: 0 },
+            ],
+            progress: 0,
+        };
+        let mut done = 0u32;
+        for _ in 0..400 {
+            if tick_net_brewing(&mut b) {
+                done += 1;
+            }
+        }
+        assert_eq!(done, 400, "cada tick de progreso/completado cambia el estado");
+        if let NetContainer::Brewing { ingredient, bottles, progress, .. } = &b {
+            assert!(ingredient.is_empty());
+            for bt in bottles {
+                assert_eq!(bt.item, 212, "poción awkward");
+            }
+            assert_eq!(*progress, 0);
+        }
+        // Reactivo retirado: el progreso se reinicia.
+        let mut b2 = NetContainer::Brewing {
+            x: 0,
+            y: 0,
+            z: 0,
+            ingredient: NetSlot { item: 107, count: 1, dur: 0, ench: 0 },
+            bottles: [
+                NetSlot { item: 210, count: 1, dur: 0, ench: 0 },
+                NetSlot::EMPTY,
+                NetSlot::EMPTY,
+            ],
+            progress: 0,
+        };
+        for _ in 0..100 {
+            tick_net_brewing(&mut b2);
+        }
+        if let NetContainer::Brewing { progress, .. } = &b2 {
+            assert_eq!(*progress, 100);
+        }
+        if let NetContainer::Brewing { ingredient, .. } = &mut b2 {
+            *ingredient = NetSlot::EMPTY;
+        }
+        tick_net_brewing(&mut b2);
+        if let NetContainer::Brewing { progress, .. } = &b2 {
+            assert_eq!(*progress, 0, "sin reactivo válido se reinicia");
+        }
+        // Wire roundtrip de los cuatro contenedores.
+        for cont in [c, j, b, b2] {
+            let mut p = Vec::new();
+            push_container(&mut p, &cont);
+            let mut cur = Cursor::new(&p);
+            assert_eq!(read_container(&mut cur), Some(cont.sanitized()));
+            assert!(cur.done());
+        }
+    }
+
+    #[test]
+    fn instantaneas_y_acciones_de_mobs_se_codifican_y_validan() {
+        let mut snap = NetMobSnapshot::default();
+        snap.dim = 1;
+        snap.ticks = 123_456;
+        snap.mobs.push(NetMobState {
+            id: 7,
+            kind: 8,
+            x: 10.5,
+            y: 31.0,
+            z: -4.25,
+            px: 10.0,
+            py: 31.0,
+            pz: -4.0,
+            vx: 0.2,
+            vy: -0.5,
+            vz: 0.1,
+            yaw: 1.25,
+            prev_yaw: 1.0,
+            hurt_anim: 5,
+            hurt_dx: 0.6,
+            hurt_dz: -0.8,
+            health: 12,
+            age: 77,
+            fuse: 12,
+            color: 3,
+            size: 2,
+            love: 40,
+            flags: NET_MOB_FLAG_BABY | NET_MOB_FLAG_BURNING | NET_MOB_FLAG_SADDLED,
+        });
+        snap.xp.push(NetXpOrbState {
+            id: 99,
+            x: 10.0,
+            y: 32.0,
+            z: -4.0,
+            value: 5,
+            dim: 1,
+        });
+        snap.arrows.push(NetPoint3 { x: 1.0, y: 2.0, z: 3.0 });
+        snap.fireballs.push(NetFireballState {
+            x: 4.0,
+            y: 5.0,
+            z: 6.0,
+            kind: 1,
+            deflected: true,
+        });
+        snap.pearls.push(NetPoint3 { x: 7.0, y: 8.0, z: 9.0 });
+        snap.eyes.push(NetPoint3 { x: 10.0, y: 11.0, z: 12.0 });
+        snap.splashes.push(NetSplashState { x: 13.0, y: 14.0, z: 15.0, item: 250 });
+        snap.snowballs.push(NetPoint3 { x: 16.0, y: 17.0, z: 18.0 });
+        let bytes = encode_mob_snapshot(&snap);
+        assert!(bytes.len() <= 60_000);
+        let dec = decode_mob_snapshot(&bytes).expect("instantánea válida");
+        assert_eq!(dec, snap.sanitized());
+        assert!(decode_mob_snapshot(&bytes[..bytes.len() - 1]).is_none());
+        let mut bad = bytes.clone();
+        bad[0] = 9;
+        assert!(decode_mob_snapshot(&bad).is_none());
+        // Payload saneado: NaN/Inf y rangos enormes no rompen el wire.
+        let mut crazy = snap.clone();
+        crazy.mobs[0].x = f32::NAN;
+        crazy.mobs[0].y = 999_999.0;
+        crazy.mobs[0].size = 250;
+        crazy.mobs[0].color = 0xFF;
+        crazy.dim = 200;
+        let clean = crazy.sanitized();
+        assert_eq!(clean.mobs[0].x, 0.0);
+        assert!(clean.mobs[0].valid());
+        assert!(clean.dim <= 2);
+        assert_eq!(decode_mob_snapshot(&encode_mob_snapshot(&crazy)).unwrap(), clean);
+
+        let actions = vec![
+            NetMobAction::Attack {
+                id: 7,
+                damage: 9,
+                kb: [1.5, 3.0, -0.5],
+                looting: 2,
+                fire_aspect: 1,
+            },
+            NetMobAction::DeflectFireball(3),
+            NetMobAction::Feed(4),
+            NetMobAction::Shear(5),
+            NetMobAction::Paint { id: 6, item: 90 },
+            NetMobAction::Saddle(8),
+            NetMobAction::Pearl { from: [1.0, 2.0, 3.0], dir: [0.0, 0.0, 1.0] },
+            NetMobAction::Eye { from: [4.0, 5.0, 6.0], dir: [0.0, 1.0, 0.0] },
+            NetMobAction::Splash { from: [7.0, 8.0, 9.0], dir: [1.0, 0.0, 0.0], item: 250 },
+            NetMobAction::Snowball { from: [10.0, 11.0, 12.0], dir: [0.0, 0.0, -1.0] },
+            NetMobAction::Arrow { from: [13.0, 14.0, 15.0], dir: [1.0, 0.0, 0.0], ratio: 0.75 },
+            NetMobAction::XpPickup { id: 99, x: 10.0, y: 32.0, z: -4.0 },
+            NetMobAction::XpSpawn { x: 10.0, y: 32.0, z: -4.0, total: 12, dim: 1 },
+        ];
+        for a in actions {
+            let b = encode_mob_action(&a);
+            assert!(b.len() <= 128);
+            assert_eq!(decode_mob_action(&b), Some(a));
+            let mut extra = b.clone();
+            extra.push(0);
+            assert!(decode_mob_action(&extra).is_none());
+        }
+        assert!(decode_mob_action(&[]).is_none());
+        assert!(decode_mob_action(&[200]).is_none());
+    }
+
+    #[test]
+    fn protocolo_v4_contenedores_drops_mobs_y_anfitrion() {
+        let save = tmp_file("v4proto");
+        cleanup_save(&save);
+        let mut srv = LocalServer::start(
+            "127.0.0.1",
+            0,
+            Some(1337),
+            6,
+            Some(save.clone()),
+            "v4",
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", srv.addr.port());
+        let mut owner = NetClient::new();
+        owner.connect(&addr, "Anfitrion").unwrap();
+        let (info_owner, _) = wait_joined(&mut owner, Duration::from_secs(3)).unwrap();
+        assert!(info_owner.is_host, "el primer propietario es anfitrión");
+        assert!(owner.is_host());
+        let mut guest = NetClient::new();
+        guest.connect(&addr, "Invitado").unwrap();
+        let (info_guest, _) = wait_joined(&mut guest, Duration::from_secs(3)).unwrap();
+        assert!(!info_guest.is_host, "el segundo cliente es invitado");
+        assert!(!guest.is_host());
+        // Estado cerca del área de pruebas para pasar las validaciones de alcance.
+        let st = |x: f32, y: f32, z: f32| PlayerNetState {
+            x,
+            y,
+            z,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+            dim: 0,
+        };
+        owner.send_state(st(50.5, 30.0, 50.5));
+        guest.send_state(st(50.5, 30.0, 50.5));
+        thread::sleep(Duration::from_millis(80));
+
+        // Contenedor: bloque CHEST + cofre lleno se difunde del anfitrión al invitado.
+        owner.send_block(BlockEdit {
+            x: 50,
+            y: 30,
+            z: 50,
+            block: 17,
+            variant: 0,
+            dim: 0,
+        });
+        let mut slots = [NetSlot::EMPTY; CHEST_SLOTS_NET];
+        slots[0] = NetSlot { item: 5, count: 12, dur: 0, ench: 0 };
+        slots[26] = NetSlot { item: 269, count: 1, dur: 0, ench: 7 };
+        let chest = NetContainer::Chest { x: 50, y: 30, z: 50, slots };
+        owner.send_container(&chest);
+        let got_chest = wait_until(&mut guest, Duration::from_secs(2), |g| {
+            g.poll()
+                .into_iter()
+                .any(|e| matches!(e, NetEvent::Container(c) if c == chest.sanitized()))
+        });
+        assert!(got_chest, "el invitado recibe el cofre del anfitrión");
+        // El invitado actualiza una ranura del cofre -> vuelve al anfitrión.
+        let mut chest2 = chest.clone();
+        chest2 = match chest2 {
+            NetContainer::Chest { x, y, z, mut slots } => {
+                slots[0].count = 3;
+                NetContainer::Chest { x, y, z, slots }
+            }
+            _ => unreachable!(),
+        };
+        guest.send_container(&chest2);
+        let got_chest2 = wait_until(&mut owner, Duration::from_secs(2), |o| {
+            o.poll()
+                .into_iter()
+                .any(|e| matches!(e, NetEvent::Container(c) if c == chest2.sanitized()))
+        });
+        assert!(got_chest2, "el anfitrión recibe el cambio del invitado");
+        // Romper el bloque del cofre lo elimina en el servidor y avisa a todos.
+        owner.send_block(BlockEdit {
+            x: 50,
+            y: 30,
+            z: 50,
+            block: 0,
+            variant: 0,
+            dim: 0,
+        });
+        let removed = wait_until(&mut guest, Duration::from_secs(2), |g| {
+            g.poll()
+                .into_iter()
+                .any(|e| matches!(e, NetEvent::ContainerRemoved((50, 30, 50))))
+        });
+        assert!(removed, "romper el bloque elimina el contenedor compartido");
+
+        // Otra vez un contenedor para verificar que se persiste al guardar.
+        owner.send_block(BlockEdit {
+            x: 52,
+            y: 30,
+            z: 50,
+            block: 18,
+            variant: 0,
+            dim: 0,
+        });
+        let furnace = NetContainer::Furnace {
+            x: 52,
+            y: 30,
+            z: 50,
+            slots: [
+                NetSlot { item: 13, count: 2, dur: 0, ench: 0 },
+                NetSlot { item: 143, count: 2, dur: 0, ench: 0 },
+                NetSlot::EMPTY,
+            ],
+            burn: 0,
+            burn_max: 0,
+            cook: 0,
+            cook_item: 0,
+        };
+        owner.send_container(&furnace);
+        let got_furnace = wait_until(&mut guest, Duration::from_secs(2), |g| {
+            g.poll().into_iter().any(|e| matches!(e, NetEvent::Container(c) if c.pos() == (52, 30, 50)))
+        });
+        assert!(got_furnace, "el horno compartido llega al invitado");
+
+        // Drops: el anfitrión suelta un ítem -> servidor asigna id -> ambos lo ven.
+        let drop = NetDrop {
+            id: 0,
+            x: 51.0,
+            y: 30.5,
+            z: 50.5,
+            dim: 0,
+            item: 143,
+            count: 4,
+            dur: 0,
+            ench: 0,
+            age: 0.0,
+            pickup_delay: 0.0,
+        };
+        owner.send_drop_spawn(drop);
+        let mut drop_id = 0u32;
+        let got_drop = wait_until(&mut guest, Duration::from_secs(2), |g| {
+            for e in g.poll() {
+                if let NetEvent::DropSpawn(d) = e {
+                    if d.item == 143 && d.count == 4 {
+                        drop_id = d.id;
+                    }
+                }
+            }
+            drop_id != 0
+        });
+        assert!(got_drop, "el drop del anfitrión llega al invitado con id");
+        // Recogida parcial del invitado -> el anfitrión ve la cantidad restante.
+        guest.send_drop_pick(drop_id, 1);
+        let partial = wait_until(&mut owner, Duration::from_secs(2), |o| {
+            o.poll()
+                .into_iter()
+                .any(|e| matches!(e, NetEvent::DropSpawn(d) if d.id == drop_id && d.count == 1))
+        });
+        assert!(partial, "recogida parcial replica la cantidad restante");
+        guest.send_drop_pick(drop_id, 0);
+        let gone = wait_until(&mut owner, Duration::from_secs(2), |o| {
+            o.poll()
+                .into_iter()
+                .any(|e| matches!(e, NetEvent::DropRemoved(id) if id == drop_id))
+        });
+        assert!(gone, "recoger el resto elimina el drop en todos");
+
+        // Snapshot de mobs del anfitrión -> invitado; acción del invitado -> anfitrión.
+        let mut snap = NetMobSnapshot::default();
+        snap.dim = 0;
+        snap.ticks = 42;
+        snap.mobs.push(NetMobState {
+            id: 1,
+            kind: 0,
+            x: 51.0,
+            y: 30.0,
+            z: 50.0,
+            px: 51.0,
+            py: 30.0,
+            pz: 50.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            yaw: 0.0,
+            prev_yaw: 0.0,
+            hurt_anim: 0,
+            hurt_dx: 0.0,
+            hurt_dz: 0.0,
+            health: 10,
+            age: 1,
+            fuse: -1,
+            color: 0,
+            size: 2,
+            love: 0,
+            flags: NET_MOB_FLAG_ON_GROUND,
+        });
+        let snap_bytes = encode_mob_snapshot(&snap);
+        owner.send_mob_snapshot(&snap_bytes);
+        let got_snap = wait_until(&mut guest, Duration::from_secs(2), |g| {
+            g.poll().into_iter().any(|e| {
+                matches!(e, NetEvent::MobSnapshot(b) if decode_mob_snapshot(&b) == Some(snap.sanitized()))
+            })
+        });
+        assert!(got_snap, "la instantánea del anfitrión llega al invitado");
+        let action = NetMobAction::Attack {
+            id: 1,
+            damage: 4,
+            kb: [0.0, 3.0, 0.0],
+            looting: 0,
+            fire_aspect: 0,
+        };
+        let act_bytes = encode_mob_action(&action);
+        guest.send_mob_action(&act_bytes);
+        let got_act = wait_until(&mut owner, Duration::from_secs(2), |o| {
+            o.poll().into_iter().any(|e| {
+                matches!(e, NetEvent::MobAction(b) if decode_mob_action(&b) == Some(action.clone()))
+            })
+        });
+        assert!(got_act, "la acción del invitado llega al anfitrión");
+        // Un invitado no puede inyectar instantáneas y el anfitrión no actúa como invitado.
+        let mut rogue = snap.clone();
+        rogue.dim = 2;
+        guest.send_mob_snapshot(&encode_mob_snapshot(&rogue));
+        thread::sleep(Duration::from_millis(120));
+        let rogue_seen = owner
+            .poll()
+            .into_iter()
+            .any(|e| matches!(e, NetEvent::MobSnapshot(_)));
+        assert!(!rogue_seen, "el servidor ignora instantáneas de no-anfitriones");
+
+        // Promoción: al salir el anfitrión, el invitado hereda el rol.
+        owner.disconnect();
+        let promoted = wait_until(&mut guest, Duration::from_secs(3), |g| {
+            g.poll()
+                .into_iter()
+                .any(|e| matches!(e, NetEvent::Host(true)))
+        });
+        assert!(promoted && guest.is_host(), "el invitado es promovido a anfitrión");
+        // Nuevo cliente: recibe el estado persistido del servidor.
+        guest.send_state(st(50.5, 30.0, 50.0));
+        thread::sleep(Duration::from_millis(60));
+        let mut late = NetClient::new();
+        late.connect(&addr, "Tarde").unwrap();
+        let (info_late, _) = wait_joined(&mut late, Duration::from_secs(3)).unwrap();
+        assert!(!info_late.is_host);
+        let mut late_saw_furnace = false;
+        let mut late_saw_chest = false;
+        let _ = wait_until(&mut late, Duration::from_secs(2), |l| {
+            for e in l.poll() {
+                if let NetEvent::Container(c) = e {
+                    if c.pos() == (52, 30, 50) {
+                        late_saw_furnace = true;
+                    }
+                    if c.pos() == (50, 30, 50) {
+                        late_saw_chest = true;
+                    }
+                }
+            }
+            late_saw_furnace && late_saw_chest
+        });
+        assert!(late_saw_furnace, "el horno persiste para el cliente tardío");
+        assert!(!late_saw_chest, "el cofre roto no revive");
+        late.disconnect();
+        guest.disconnect();
+        thread::sleep(Duration::from_millis(100));
+        srv.stop();
+        cleanup_save(&save);
+    }
+
+    #[test]
+    fn guardado_v4_conserva_contenedores_y_drops_y_v3_sigue_cargando() {
+        // v3 legacy: mismas secciones que v4 salvo contenedores/drops.
+        let save3 = tmp_file("v3");
+        let mut d3 = Vec::new();
+        d3.extend_from_slice(SAVE_MAGIC);
+        d3.push(LEGACY_SAVE_VERSION_V3);
+        d3.extend_from_slice(&4242u32.to_le_bytes());
+        d3.extend_from_slice(&1500u32.to_le_bytes());
+        for _ in 0..5 {
+            d3.extend_from_slice(&0u32.to_le_bytes()); // edits, inv, perfiles, cuentas, whitelist
+        }
+        d3.extend_from_slice(&0u32.to_le_bytes()); // bans
+        d3.extend_from_slice(&0u32.to_le_bytes()); // muted
+        d3.extend_from_slice(&500u64.to_le_bytes()); // ticks
+        d3.push(2); // difficulty
+        d3.push(1); // pvp
+        d3.extend_from_slice(&crypto::random_array::<32>());
+        std::fs::write(&save3, &d3).unwrap();
+        let mut srv3 = LocalServer::start(
+            "127.0.0.1",
+            0,
+            Some(999),
+            4,
+            Some(save3.clone()),
+            "v3",
+        )
+        .unwrap();
+        let mut c3 = NetClient::new();
+        c3.connect(&format!("127.0.0.1:{}", srv3.addr.port()), "Legacy").unwrap();
+        let (info3, _) = wait_joined(&mut c3, Duration::from_secs(3)).unwrap();
+        assert_eq!(info3.seed, 4242);
+        assert!(info3.is_host);
+        c3.disconnect();
+        srv3.stop();
+        cleanup_save(&save3);
+
+        // v4: cofre y drop se guardan y sobreviven al reinicio del servidor.
+        let save = tmp_file("v4save");
+        cleanup_save(&save);
+        {
+            let mut srv = LocalServer::start(
+                "127.0.0.1",
+                0,
+                Some(777),
+                4,
+                Some(save.clone()),
+                "v4",
+            )
+            .unwrap();
+            let addr = format!("127.0.0.1:{}", srv.addr.port());
+            let mut owner = NetClient::new();
+            owner.connect(&addr, "Owner").unwrap();
+            let _ = wait_joined(&mut owner, Duration::from_secs(3)).unwrap();
+            owner.send_state(PlayerNetState {
+                x: 96.5,
+                y: 30.0,
+                z: 96.5,
+                yaw: 0.0,
+                pitch: 0.0,
+                flags: 0,
+                dim: 0,
+            });
+            thread::sleep(Duration::from_millis(60));
+            let mut slots = [NetSlot::EMPTY; CHEST_SLOTS_NET];
+            slots[3] = NetSlot { item: 13, count: 9, dur: 0, ench: 0 };
+            let chest = NetContainer::Chest { x: 97, y: 32, z: 97, slots };
+            owner.send_container(&chest);
+            owner.send_drop_spawn(NetDrop {
+                id: 0,
+                x: 98.0,
+                y: 32.0,
+                z: 98.0,
+                dim: 0,
+                item: 143,
+                count: 7,
+                dur: 0,
+                ench: 0,
+                age: 12.5,
+                pickup_delay: 0.0,
+            });
+            let mut seen_drop = 0u32;
+            let _ = wait_until(&mut owner, Duration::from_secs(2), |o| {
+                for e in o.poll() {
+                    if let NetEvent::DropSpawn(d) = e {
+                        if d.item == 143 {
+                            seen_drop = d.id;
+                        }
+                    }
+                }
+                seen_drop != 0
+            });
+            assert_ne!(seen_drop, 0);
+            // Dar tiempo al guardado periódico/parada ordenada.
+            thread::sleep(Duration::from_millis(80));
+            owner.disconnect();
+            srv.stop();
+        }
+        let mut srv2 = LocalServer::start(
+            "127.0.0.1",
+            0,
+            None,
+            4,
+            Some(save.clone()),
+            "v4",
+        )
+        .unwrap();
+        let addr2 = format!("127.0.0.1:{}", srv2.addr.port());
+        let mut c = NetClient::new();
+        c.connect(&addr2, "Nuevo").unwrap();
+        let mut got_chest: Option<NetContainer> = None;
+        let mut got_drop: Option<NetDrop> = None;
+        let mut joined_late = false;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline
+            && (!joined_late || got_chest.is_none() || got_drop.is_none())
+        {
+            for e in c.poll() {
+                match e {
+                    NetEvent::Joined { info, .. } => {
+                        // Tras reiniciar el servidor no hay sesión previa: el
+                        // primer jugador en entrar hereda el rol de anfitrión.
+                        assert!(info.is_host, "el primer cliente tras reiniciar es anfitrión");
+                        joined_late = true;
+                    }
+                    NetEvent::Container(cn) if cn.pos() == (97, 32, 97) => got_chest = Some(cn),
+                    NetEvent::DropSpawn(d) if d.item == 143 => got_drop = Some(d),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(joined_late, "el cliente tardío entra");
+        let chest = got_chest.expect("contenedor persistido");
+        match chest {
+            NetContainer::Chest { slots, .. } => {
+                assert_eq!(slots[3].item, 13);
+                assert_eq!(slots[3].count, 9);
+            }
+            _ => panic!("se esperaba un cofre"),
+        }
+        let drop = got_drop.expect("drop persistido");
+        assert_ne!(drop.id, 0);
+        assert_eq!(drop.count, 7);
+        assert!((drop.x - 98.0).abs() < 0.01);
+        // El siguiente drop no reutiliza el id persistido.
+        c.send_state(PlayerNetState {
+            x: 96.5,
+            y: 30.0,
+            z: 96.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+            dim: 0,
+        });
+        thread::sleep(Duration::from_millis(60));
+        c.send_drop_spawn(NetDrop {
+            id: 0,
+            x: 98.0,
+            y: 32.0,
+            z: 98.0,
+            dim: 0,
+            item: 5,
+            count: 1,
+            dur: 0,
+            ench: 0,
+            age: 0.0,
+            pickup_delay: 0.0,
+        });
+        let mut new_id = 0u32;
+        let _ = wait_until(&mut c, Duration::from_secs(2), |cl| {
+            for e in cl.poll() {
+                if let NetEvent::DropSpawn(d) = e {
+                    if d.item == 5 {
+                        new_id = d.id;
+                    }
+                }
+            }
+            new_id != 0
+        });
+        assert!(new_id > drop.id, "los ids de drop no colisionan tras reiniciar");
+        c.disconnect();
+        srv2.stop();
+        cleanup_save(&save);
     }
 
     #[test]

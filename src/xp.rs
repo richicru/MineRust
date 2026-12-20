@@ -50,6 +50,10 @@ pub struct XpOrb {
     /// Dimensión donde nació (como los drops, Fase 13C): los orbes de
     /// la OTRA dimensión se congelan hasta que el jugador vuelve.
     pub dim: Dim,
+    /// Identificador estable de red asignado por el anfitrión multijugador
+    /// (0 en partidas locales/legacy). Permite replicar la recogida de
+    /// orbes mediante acciones reenviadas al anfitrión.
+    pub net_id: u32,
 }
 
 /// Gestor de orbes de experiencia del mundo (Fase 15A).
@@ -60,6 +64,7 @@ pub struct XpManager {
     /// nuevos). Lo sincroniza main.rs al cambiar de dimensión, al
     /// cargar y al crear un mundo (mismo patrón que `DropManager`).
     pub dim: Dim,
+    next_net_id: u32,
 }
 
 impl XpManager {
@@ -67,6 +72,7 @@ impl XpManager {
         XpManager {
             orbs: Vec::new(),
             dim: Dim::Overworld,
+            next_net_id: 1,
         }
     }
 
@@ -105,11 +111,14 @@ impl XpManager {
         for (k, v) in parts.iter().enumerate() {
             let a = k as f32 * 2.399_96; // ángulo de oro (radianes)
             let r = 0.8 + (k as f32 * 0.61) % 1.0 * 0.8;
+            let net_id = self.next_net_id;
+            self.next_net_id = self.next_net_id.wrapping_add(1).max(1);
             self.orbs.push(XpOrb {
                 pos: pos + vec3(0.0, 0.3, 0.0),
                 vel: vec3(a.cos() * r, 2.0 + (k as f32 * 0.37) % 1.0, a.sin() * r),
                 value: *v,
                 dim: self.dim,
+                net_id,
             });
         }
         // Los orbes NO caducan (sin despawn, decisión documentada),
@@ -120,6 +129,52 @@ impl XpManager {
             let excess = self.orbs.len() - MAX_ORBS;
             self.orbs.drain(0..excess);
         }
+    }
+
+    /// Sustituye los orbes por la instantánea del anfitrión (invitados) y
+    /// garantiza IDs futuros por encima de los recibidos.
+    pub fn net_set_orbs(&mut self, orbs: Vec<XpOrb>) {
+        let mut max_id = self.next_net_id.saturating_sub(1);
+        for o in &orbs {
+            max_id = max_id.max(o.net_id);
+        }
+        self.next_net_id = max_id.saturating_add(1).max(1);
+        self.orbs = orbs;
+    }
+
+    pub fn remove_net_id(&mut self, id: u32) -> bool {
+        if id == 0 {
+            return false;
+        }
+        let before = self.orbs.len();
+        self.orbs.retain(|o| o.net_id != id);
+        self.orbs.len() != before
+    }
+
+    /// Recogida de orbes en un invitado: no simula física localmente (la
+    /// posición llega en cada instantánea), solo comprueba el contacto y
+    /// devuelve los `net_id` recogidos para reenviarlos al anfitrión.
+    pub fn collect_net_client(&mut self, player: &mut Player) -> Vec<u32> {
+        let mut got = Vec::new();
+        let pc = player.pos + vec3(0.0, 0.9, 0.0);
+        let mut i = 0usize;
+        while i < self.orbs.len() {
+            let o = self.orbs[i];
+            if o.dim != self.dim {
+                i += 1;
+                continue;
+            }
+            if (pc - o.pos).length() <= PICKUP_RADIUS {
+                player.add_xp(o.value);
+                if o.net_id != 0 {
+                    got.push(o.net_id);
+                }
+                self.orbs.remove(i);
+                continue;
+            }
+            i += 1;
+        }
+        got
     }
 
     /// Física + imán + recogida de todos los orbes. `dt` clampado por
@@ -315,6 +370,7 @@ mod tests {
             vel: vec3(0.0, 0.0, 0.0),
             value: 5,
             dim: Dim::Overworld,
+            net_id: 0,
         });
         for _ in 0..60 {
             mgr.update(&w, &mut p, 0.05);
@@ -336,6 +392,7 @@ mod tests {
             vel: vec3(0.0, 0.0, 0.0),
             value: 7,
             dim: Dim::Nether, // el jugador está en el Overworld.
+            net_id: 0,
         });
         mgr.update(&w, &mut p, 0.5);
         assert_eq!(mgr.len(), 1, "congelado");
@@ -353,6 +410,7 @@ mod tests {
             vel: vec3(0.0, 0.0, 0.0),
             value: 1,
             dim: Dim::Overworld,
+            net_id: 0,
         });
         let y0 = mgr.orbs[0].pos.y;
         mgr.update(&w, &mut p, 0.1);
@@ -364,4 +422,44 @@ mod tests {
         // El orbe aterró en el suelo del mundo (y >= 0): NO desaparece.
         assert!(!mgr.is_empty(), "sin despawn");
     }
+
+    #[test]
+    fn recogida_net_client_devuelve_ids_y_respeta_dimension() {
+        let mut mgr = XpManager::new();
+        let mut p = player_at(4.5, 21.0, 4.5);
+        mgr.spawn_value(p.pos + vec3(0.0, 0.9, 0.0), 25);
+        assert_eq!(mgr.len(), 3, "25 XP -> 3 orbes");
+        let ids: Vec<u32> = mgr.orbs.iter().map(|o| o.net_id).collect();
+        assert!(ids.iter().all(|&id| id != 0));
+        assert_eq!(ids, vec![1, 2, 3]);
+        let got = mgr.collect_net_client(&mut p);
+        assert_eq!(got, ids, "devuelve los ids de los orbes recogidos");
+        assert_eq!(p.xp, 25);
+        assert!(mgr.is_empty());
+        // Orbe de otra dimensión no se recoge.
+        let mut mgr2 = XpManager::new();
+        mgr2.orbs.push(XpOrb {
+            pos: p.pos + vec3(0.0, 0.9, 0.0),
+            vel: Vec3::ZERO,
+            value: 7,
+            dim: Dim::Nether,
+            net_id: 55,
+        });
+        assert!(mgr2.collect_net_client(&mut p).is_empty());
+        assert_eq!(mgr2.len(), 1);
+        // net_set_orbs no reutiliza ids y remove_net_id elimina por id.
+        mgr2.net_set_orbs(vec![XpOrb {
+            pos: p.pos,
+            vel: Vec3::ZERO,
+            value: 2,
+            dim: Dim::Overworld,
+            net_id: 90,
+        }]);
+        assert!(mgr2.remove_net_id(90));
+        assert!(!mgr2.remove_net_id(90));
+        let p2 = p;
+        mgr2.spawn_value(p2.pos + vec3(0.0, 0.9, 0.0), 5);
+        assert!(mgr2.orbs.iter().any(|o| o.net_id > 90));
+    }
+
 }

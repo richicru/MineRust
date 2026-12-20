@@ -48,7 +48,7 @@ incluye ningún recurso de Mojang/Microsoft.
   recibir un golpe tienen **animación de daño** (tinte rojo, squash e
   inclinación hacia atrás en la dirección del empuje) y **retroceso físico**
   suave con fricción.
-- **Multijugador Fase 1 (protocolo v3 cifrado)**: servidor dedicado
+- **Multijugador Fase 1 (protocolo v4 cifrado)**: servidor dedicado
   **headless** (`minerust-servidor`, sin ventana ni OpenGL; `./jugar.sh --server`),
   opción **Crear servidor y jugar** en el menú Multijugador y conexión por
   **IP:puerto** o invitación `minerust://`, con pegado multiplataforma
@@ -64,9 +64,14 @@ incluye ningún recurso de Mojang/Microsoft.
   con historial desplazable, `/msg`, canal de equipo (`/team`, `/t`), comandos
   de administración, **roles** (propietario/admin/mod/jugador), whitelist,
   bans, mute, `server.properties`, consola con comandos, copias `.bak`
-  rotativas/`backup`/`restore`, parada segura con SIGINT, **protección de
-  spawn 33×33**, kit inicial, panel de normas y **guardado MRSV v3**
-  retrocompatible con v1/v2. Los jugadores remotos tienen **skin básica
+  rotativas/`backup`/`restore`, parada segura con SIGINT, watchdog
+  (`max-tick-time`), **protección de spawn 33×33**, kit inicial, panel de
+  normas y **guardado MRSV v4** retrocompatible con v1/v2/v3. La simulación
+  compartida incluye **cofres, hornos, brewing y jukeboxes autoritativos en el
+  servidor**, **drops con id del servidor** (incluidos los de muerte) y
+  **mobs, proyectiles y orbes de XP** mediante un **anfitrión autoritativo
+  explícito** con instantáneas a 20 Hz y acciones reenviadas para invitados.
+  Los jugadores remotos tienen **skin básica
   original** con cara por defecto, **nombre encima de la cabeza**, orientación
   según hacia dónde miran y **brazos/piernas articulados** que se balancean al
   andar y con mayor amplitud al esprintar.
@@ -139,16 +144,16 @@ incluye ningún recurso de Mojang/Microsoft.
   **Jugar** se pide un nombre para el mundo nuevo. En pausa están **Guardar
   mundo**, **Guardar como...** (crea o actualiza un mundo con ese nombre en
   `mundos/`) y **Guardar y salir**. Cada guardado nuevo graba en sus metadatos
-  el **nombre del mundo** y la **versión del juego** (`v0.5.0`) además del
+  el **nombre del mundo** y la **versión del juego** (`v0.6.0`) además del
   formato (`v25`), y la lista muestra ambos datos en cada fila. El guardado
   clásico `mundo.mcworld` y los guardados antiguos siguen cargando (se marcan
   como «sin versión registrada»).
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (19-dic-2026): `cargo test` **738/738**
-> (724 del juego + 14 de red/cripto), `selftest_bugs.py` **24/24**,
-> `MC_AUTOTEST=1` **896/896** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
+> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **744/744**
+> (726 del juego + 18 de red/cripto), `selftest_bugs.py` **24/24**,
+> `MC_AUTOTEST=1` **899/899** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
 > Las cifras pueden variar al añadir tests.
 
 ## Controles
@@ -242,7 +247,7 @@ automáticamente el camino de respaldo y sigue funcionando. En `llvmpipe`
 ## Descargas (sin instalar Rust)
 
 En **[Releases](https://github.com/richicru/MineRust/releases/latest)** están los
-binarios de la versión **v0.5.0**, compilados automáticamente en GitHub Actions
+binarios de la versión **v0.6.0**, compilados automáticamente en GitHub Actions
 para cada sistema (no hace falta instalar Rust, Cargo ni ningún entorno de
 desarrollo):
 
@@ -332,11 +337,13 @@ Opciones CLI: `--config <ruta>` (defecto `server.properties`),
 `--seed <u32>`, `--max-players <1-16>`, `--world <ruta>` (defecto
 `servidor.mcworld`), `--no-save`, `--motd <texto>`, `--whitelist`,
 `--spawn-protection <n>`, `--difficulty <peaceful|easy|normal|hard>`,
-`--pvp <on|off>`, `--no-lan`. Si `server.properties` no existe se crea con
+`--pvp <on|off>`, `--no-lan`, `--max-tick-time <ms>` (watchdog de ticks
+lentos; 0 lo desactiva). Si `server.properties` no existe se crea con
 valores por defecto; el archivo admiten claves como `server-ip`, `server-port`,
 `max-players`, `motd`, `level-name`, `level-seed`, `white-list`,
 `enforce-whitelist`, `spawn-protection` (radio en bloques, 16 = 33×33),
-`pvp`, `difficulty`, `gamemode`, `backup-count` y `lan-announce`.
+`pvp`, `difficulty`, `gamemode`, `backup-count`, `lan-announce` y
+`max-tick-time`.
 
 **Consola**: acepta `help`, `status`, `list`, `say <texto>`, `seed`,
 `motd <texto>`, `time get|set|add`, `weather <clear|rain|storm>`,
@@ -346,10 +353,12 @@ valores por defecto; el archivo admiten claves como `server-ip`, `server-port`,
 `whitelist on|off|add|remove|list`, `save`, `backup`,
 `restore [copia|latest]` y `stop`. Ctrl+C (SIGINT/SIGTERM en Unix) guarda y
 detiene de forma segura. `save` escribe de forma atómica en el formato
-`MRSV` v3 (semilla, tiempo, ediciones por dimensión con variante, perfiles,
-inventarios, cuentas, whitelist/bans/mute y clave de identidad del servidor)
-y rota copias `.bak`/`.bak.N`; `backup` crea una instantánea con marca de
-tiempo y `restore` recarga una copia en caliente.
+`MRSV` v4 (semilla, tiempo, ediciones por dimensión con variante, perfiles,
+inventarios, cuentas, whitelist/bans/mute, clave de identidad del servidor,
+contenedores y drops) y rota copias `.bak`/`.bak.N`; `backup` crea una
+instantánea con marca de tiempo y `restore` recarga una copia en caliente. El
+watchdog avisa por consola de ticks lentos y detiene el servidor con guardado
+final si un tick supera `max-tick-time` (60 s por defecto).
 
 ### Conectarse
 
@@ -411,15 +420,33 @@ router o usar una VPN LAN (ZeroTier/Tailscale).
   jugador; el cliente revierte sus propias ediciones protegidas. El tiempo,
   clima, dificultad, PvP, dormir en cama y el mensaje del día se sincronizan
   desde el servidor.
-- **Límite actual de la Fase 1**: la autoridad de servidor cubre bloques,
-  variantes/dimensiones, perfil/inventario, tiempo/clima, permisos y
-  protección del spawn. La simulación de **mobs, contenedores (cofres,
-  hornos, brewing, jukeboxes, vagonetas), fluidos/TNT y drops del suelo** sigue
-  siendo local de cada cliente y no se comparte todavía entre jugadores; los
-  jugadores remotos se dibujan con skin básica, nombre, orientación y
-  animación de brazos/piernas. El chat es texto plano (sin prefijos de color
-  ni autocompletado); los equipos son de sesión y aún no persisten entre
-  reinicios.
+- **Contenedores, drops y entidades compartidas (v0.6.0)**:
+  - **Contenedores autoritativos en servidor**: cofres, hornos, mesas de
+    brewing y jukeboxes se guardan en el servidor, se validan contra el bloque
+    existente, se tickean a 20 Hz en el servidor (fundición, destilación y
+    reproducción de discos) y se difunden a todos los clientes; romper el bloque
+    los elimina y se persisten en `MRSV` v4.
+  - **Drops compartidos**: los objetos del suelo (incluidos los soltados al
+    romper bloques, contenedores y al morir) reciben un id del servidor; los
+    clientes simulan la caída localmente, el servidor valida el alta y la
+    recogida (parcial o total), envejece/despawnea a los 5 min y persiste los
+    drops en `MRSV` v4.
+  - **Anfitrión autoritativo de entidades**: el primer cliente conectado (o el
+    siguiente listo si se va) es el anfitrión; su simulación de mobs,
+    proyectiles (flechas, fireballs, perlas, ojos, splash y bolas de nieve) y
+    orbes de XP se replica a los invitados con instantáneas a 20 Hz. Los
+    invitados ven los mobs interpolados y sus golpes/interacciones (atacar,
+    esquilar, ordeñar/teñir, comerciar con trigo, lanzar proyectiles, disparar
+    el arco y recoger XP) se reenvían como acciones al anfitrión, que las
+    aplica sobre la simulación y difunde el botín resultante.
+  - **Límites documentados**: los mobs y proyectiles del anfitrión pertenecen a
+    su dimensión activa (un invitado en otra dimensión no ve esos mobs); la IA
+    de los mobs apunta al jugador del anfitrión (no a los invitados); las
+    vagonetas, fluidos, redstone, fuego, TNT, cultivos y clima local siguen
+    simulándose en cada cliente; el inventario y el perfil se aceptan del
+    cliente autenticado (sin anti-cheat de inventario). El chat es texto plano
+    (sin prefijos de color ni autocompletado); los equipos son de sesión y aún
+    no persisten entre reinicios.
 
 ## Audio
 
@@ -465,7 +492,7 @@ src/
   redstone.rs      redstone, puertas, trampillas, repetidores
   save.rs          guardado/carga MCBS v25 (mundos con nombre, versión, chunks dinámicos y .bak)
   menu.rs          menús, lista de mundos guardados, entrada de nombre y Multijugador
-  net.rs           protocolo TCP v3, identidades, chat, configuración, servidor dedicado y cliente
+  net.rs           protocolo TCP v4, identidades, chat, configuración, contenedores, drops, instantáneas, servidor dedicado y cliente
   crypto.rs        SHA-256/HMAC/HKDF/PBKDF2, ChaCha20-Poly1305 y X25519 en Rust puro
   lib.rs           biblioteca compartida (crypto + net) con el servidor headless
   bin/servidor.rs  binario `minerust-servidor` (servidor dedicado sin ventana)
@@ -483,7 +510,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (738 en el último cierre)
+cargo test                 # tests unitarios (744 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 

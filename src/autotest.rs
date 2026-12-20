@@ -16405,6 +16405,344 @@ pub async fn run(mut b: &mut Boot) -> i32 {
                 "42/44: jugador remoto con skin básica, orientación y balanceo de brazos (sprint) renderizado",
                 remote_anim_ok
             );
+
+            // --- Fase 1 (v0.6): contenedores, drops y entidades compartidas ---
+            // Cofre autoritativo: bloque + contenido se replican del anfitrión
+            // al invitado y las ediciones del invitado vuelven al anfitrión.
+            let (cx, cy, cz) = (hx + 2, hy, hz);
+            b.world.set(cx, cy, cz, blocks::CHEST);
+            let mut chest_slots = crate::chest::empty();
+            chest_slots[0] = Slot::of(items::COAL, 11);
+            b.chests.insert((cx, cy, cz), chest_slots);
+            crate::pump_net_playing(b, 0.05);
+            let mut chest_evt: Option<crate::net::NetContainer> = None;
+            for _ in 0..300 {
+                for ev in otro.poll() {
+                    if let crate::net::NetEvent::Container(c) = ev {
+                        if c.pos() == (cx, cy, cz) {
+                            chest_evt = Some(c);
+                        }
+                    }
+                }
+                if chest_evt.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let chest_guest_ok = matches!(
+                &chest_evt,
+                Some(crate::net::NetContainer::Chest { slots, .. })
+                    if slots[0].item == items::COAL && slots[0].count == 11
+            );
+            b.chests.get_mut(&(cx, cy, cz)).unwrap()[0].count = 5;
+            crate::pump_net_playing(b, 0.05);
+            let mut chest_guest_edit = false;
+            for _ in 0..300 {
+                for ev in otro.poll() {
+                    if let crate::net::NetEvent::Container(c) = ev {
+                        if c.pos() == (cx, cy, cz) {
+                            if let crate::net::NetContainer::Chest { slots, .. } = c {
+                                if slots[0].count == 5 {
+                                    chest_guest_edit = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if chest_guest_edit {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if let Some(crate::net::NetContainer::Chest { x, y, z, mut slots }) = chest_evt {
+                slots[0].count = 5;
+                otro.send_container(&crate::net::NetContainer::Chest { x, y, z, slots });
+            }
+            let mut chest_host_ok = false;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                if b.chests
+                    .get(&(cx, cy, cz))
+                    .map(|s| s[0].item == items::COAL && s[0].count == 5)
+                    == Some(true)
+                {
+                    chest_host_ok = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Romper el bloque del cofre lo elimina en el servidor y en el invitado.
+            b.chests.remove(&(cx, cy, cz));
+            b.world.set(cx, cy, cz, blocks::AIR);
+            crate::pump_net_playing(b, 0.05);
+            let mut chest_removed = false;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                for ev in otro.poll() {
+                    if let crate::net::NetEvent::ContainerRemoved(p) = ev {
+                        if p == (cx, cy, cz) {
+                            chest_removed = true;
+                        }
+                    }
+                }
+                if chest_removed {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Horno: el servidor lo tickea y difunde el estado ardiendo.
+            let (fx, fy, fz) = (hx + 3, hy, hz);
+            b.world.set(fx, fy, fz, blocks::FURNACE);
+            let mut furn = crate::furnace::FurnaceState::new();
+            furn.slots[crate::furnace::SLOT_INPUT] = Slot::of(blocks::IRON_ORE as u16, 1);
+            furn.slots[crate::furnace::SLOT_FUEL] = Slot::of(items::COAL, 1);
+            b.furnaces.insert((fx, fy, fz), furn);
+            crate::pump_net_playing(b, 0.05);
+            let mut furnace_ticking = false;
+            for _ in 0..250 {
+                for ev in otro.poll() {
+                    if let crate::net::NetEvent::Container(c) = ev {
+                        if c.pos() == (fx, fy, fz) {
+                            if let crate::net::NetContainer::Furnace { burn, .. } = c {
+                                if burn > 0 {
+                                    furnace_ticking = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if furnace_ticking {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            check!(
+                "42/1: cofre compartido — ida y vuelta, rotura elimina contenedor y horno del servidor arde (tick autoritativo)",
+                chest_guest_ok && chest_guest_edit && chest_host_ok && chest_removed && furnace_ticking
+            );
+
+            // Drops: altas del anfitrión/invitado con id del servidor y recogida.
+            let host_drop_pos = vec3(
+                b.player.pos.x + 1.5,
+                b.player.pos.y + 0.5,
+                b.player.pos.z + 1.5,
+            );
+            b.drops.spawn(host_drop_pos, items::COAL, 3);
+            crate::pump_net_playing(b, 0.05);
+            let mut host_drop_id = 0u32;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                if let Some(d) = b
+                    .drops
+                    .drops
+                    .iter()
+                    .find(|d| d.item == items::COAL && d.count == 3 && d.net_id != 0)
+                {
+                    host_drop_id = d.net_id;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let mut guest_saw_host_drop = false;
+            for _ in 0..200 {
+                for ev in otro.poll() {
+                    if let crate::net::NetEvent::DropSpawn(d) = ev {
+                        if d.id == host_drop_id && d.item == items::COAL && d.count == 3 {
+                            guest_saw_host_drop = true;
+                        }
+                    }
+                }
+                if guest_saw_host_drop {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            otro.send_state(crate::net::PlayerNetState {
+                x: host_drop_pos.x,
+                y: host_drop_pos.y,
+                z: host_drop_pos.z,
+                yaw: 0.0,
+                pitch: 0.0,
+                flags: 0,
+                dim: 0,
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            otro.send_drop_spawn(crate::net::NetDrop {
+                id: 0,
+                x: host_drop_pos.x + 0.5,
+                y: host_drop_pos.y,
+                z: host_drop_pos.z,
+                dim: 0,
+                item: items::IRON_INGOT,
+                count: 2,
+                dur: 0,
+                ench: 0,
+                age: 0.0,
+                pickup_delay: 0.0,
+            });
+            let mut guest_drop_id = 0u32;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                if let Some(d) = b
+                    .drops
+                    .drops
+                    .iter()
+                    .find(|d| d.item == items::IRON_INGOT && d.count == 2 && d.net_id != 0)
+                {
+                    guest_drop_id = d.net_id;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if guest_drop_id != 0 {
+                otro.send_drop_pick(guest_drop_id, 0);
+            }
+            let mut drop_removed = false;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                if !b.drops.drops.iter().any(|d| d.net_id == guest_drop_id) {
+                    drop_removed = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            check!(
+                "42/1: drops compartidos — anfitrión e invitado reciben ids del servidor y la recogida elimina el drop",
+                host_drop_id != 0
+                    && guest_saw_host_drop
+                    && guest_drop_id != 0
+                    && drop_removed
+            );
+
+            // Mobs: instantánea del anfitrión -> invitado y acciones del
+            // invitado (golpe/muerte) aplicadas por el anfitrión; orbes XP.
+            let pig_pos = vec3(
+                b.player.pos.x + 0.5,
+                b.player.pos.y,
+                b.player.pos.z - 3.0,
+            );
+            let pig1 = b.mobs.spawn_at(crate::mobs::MobKind::Pig, pig_pos);
+            let pig2 = b.mobs.spawn_at(crate::mobs::MobKind::Pig, pig_pos + vec3(1.0, 0.0, 0.0));
+            let mut snap_pig = false;
+            for _ in 0..40 {
+                crate::pump_net_playing(b, 0.06);
+                for ev in otro.poll() {
+                    if let crate::net::NetEvent::MobSnapshot(bytes) = ev {
+                        if let Some(snap) = crate::net::decode_mob_snapshot(&bytes) {
+                            if snap.mobs.iter().any(|m| {
+                                m.id == pig1
+                                    && m.kind == 0
+                                    && (m.x - pig_pos.x).abs() < 0.1
+                                    && m.health == 10
+                            }) && snap.mobs.iter().any(|m| m.id == pig2)
+                            {
+                                snap_pig = true;
+                            }
+                        }
+                    }
+                }
+                if snap_pig {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let act_hit = crate::net::encode_mob_action(&crate::net::NetMobAction::Attack {
+                id: pig1,
+                damage: 4,
+                kb: [0.0, 3.0, 0.0],
+                looting: 0,
+                fire_aspect: 0,
+            });
+            otro.send_mob_action(&act_hit);
+            let mut host_hit_ok = false;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                if b.mobs.get(pig1).map(|m| m.health) == Some(6) {
+                    host_hit_ok = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let xp_before: std::collections::HashSet<u32> = b
+                .mobs
+                .xp
+                .orbs
+                .iter()
+                .map(|o| o.net_id)
+                .collect();
+            let act_kill = crate::net::encode_mob_action(&crate::net::NetMobAction::Attack {
+                id: pig2,
+                damage: 100,
+                kb: [0.0, 0.0, 0.0],
+                looting: 0,
+                fire_aspect: 0,
+            });
+            otro.send_mob_action(&act_kill);
+            let mut host_kill_ok = false;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                if b.mobs.get(pig2).is_none() {
+                    host_kill_ok = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let new_orb = b
+                .mobs
+                .xp
+                .orbs
+                .iter()
+                .find(|o| !xp_before.contains(&o.net_id) && o.net_id != 0)
+                .copied();
+            let mut guest_saw_xp = false;
+            if let Some(orb) = new_orb {
+                for _ in 0..40 {
+                    crate::pump_net_playing(b, 0.06);
+                    for ev in otro.poll() {
+                        if let crate::net::NetEvent::MobSnapshot(bytes) = ev {
+                            if let Some(snap) = crate::net::decode_mob_snapshot(&bytes) {
+                                if snap
+                                    .xp
+                                    .iter()
+                                    .any(|o| o.id == orb.net_id && o.value == orb.value)
+                                    && !snap.mobs.iter().any(|m| m.id == pig2)
+                                {
+                                    guest_saw_xp = true;
+                                }
+                            }
+                        }
+                    }
+                    if guest_saw_xp {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let pick = crate::net::encode_mob_action(&crate::net::NetMobAction::XpPickup {
+                    id: orb.net_id,
+                    x: orb.pos.x,
+                    y: orb.pos.y,
+                    z: orb.pos.z,
+                });
+                otro.send_mob_action(&pick);
+            }
+            let mut host_xp_pick = false;
+            for _ in 0..300 {
+                crate::poll_network(b);
+                if let Some(orb) = new_orb {
+                    if !b.mobs.xp.orbs.iter().any(|o| o.net_id == orb.net_id) {
+                        host_xp_pick = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            check!(
+                "42/1: mobs compartidos — instantánea al invitado, golpes/muerte del invitado en el anfitrión y orbe XP recogido",
+                snap_pig && host_hit_ok && host_kill_ok && new_orb.is_some() && guest_saw_xp && host_xp_pick
+            );
+            b.mobs.mobs.retain(|m| m.id != pig1);
             otro.disconnect();
             // Inventario por nombre (protocolo/guardado v2): un cliente
             // sincroniza inventario, cursor y armadura; al reconectar con
