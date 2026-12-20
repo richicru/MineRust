@@ -567,8 +567,8 @@ def run_probe():
         # (tintes/cactus) -> 117; Fase 22B: +15 (lanas de colores
         # teñidas) -> 132.
         send("recipes")
-        r = wait_line("AI> RECIPES 145:")
-        check("recipes lista las 145 recetas de fabricación "
+        r = wait_line("AI> RECIPES 148:")
+        check("recipes lista las 148 recetas de fabricación "
               "(Fase 6 + 10 + 11 + 12 + 12B + 12C + 13A + 13C + 13D + 14A + 15A + 15B + 16A + 16B + 16C + 16E + 16F + 17B + 18A + 18B + 18C + 18D + 19 + 20 + 21A + 21B + 22A + 22B)",
               r is not None)
         # Fabricación directa desde el inventario (economía):
@@ -1233,12 +1233,12 @@ def run_probe():
         wait_line("AI> OK pitch")
         time.sleep(0.4)
         send("screenshot", "probe_fase8_noche.png")
-        wait_line("AI> SHOT")
+        wait_line("AI> SHOT probe_fase8_noche.png guardada")
         send("time", "set", "day")
         wait_line("AI> OK time")
         time.sleep(0.4)
         send("screenshot", "probe_fase8_dia.png")
-        wait_line("AI> SHOT")
+        wait_line("AI> SHOT probe_fase8_dia.png guardada")
         from PIL import Image
 
         def band_lum(path):
@@ -2202,7 +2202,8 @@ def run_probe():
         # y alimenta el cable; el pulso dura 18 ticks (0.9 s, wiki Button)
         # y después salta solo (ticks automáticos del juego a 20 Hz).
         check("botón preparado (botón + cable)",
-              set_batch([(cx - 8, CY, cz + 6, "56"),
+              set_batch([(cx - 9, CY, cz + 6, "1"),   # soporte lateral (1.0)
+                         (cx - 8, CY, cz + 6, "56"),
                          (cx - 7, CY, cz + 6, "36")]))
         rs_step(1)
         send("clear_inv")
@@ -2235,7 +2236,8 @@ def run_probe():
         check("el cable del botón vuelve a 0 al soltarse (wiki Button)",
               wire_level(cx - 7, CY, cz + 6) == 0)
         # Limpieza.
-        set_batch([(cx - 8, CY, cz + 6, "air"), (cx - 7, CY, cz + 6, "air")])
+        set_batch([(cx - 9, CY, cz + 6, "air"), (cx - 8, CY, cz + 6, "air"),
+                   (cx - 7, CY, cz + 6, "air")])
         rs_step(1)
 
         # (h) Mineral de redstone: el clic lo enciende (luz 9, 3 s = 60
@@ -7082,8 +7084,8 @@ def run_probe():
         send("recipes")
         r34 = wait_line("AI> RECIPES", timeout=15)
         m34 = re.search(r"AI> RECIPES (\d+):", r34 or "")
-        check("16E: 145 recetas disponibles (132 previas + 2 reactivos de pociones de la mejora 2)",
-              m34 is not None and int(m34.group(1)) == 145, r34 or "")
+        check("16E: 148 recetas disponibles (145 previas + 3 de la fase 24)",
+              m34 is not None and int(m34.group(1)) == 148, r34 or "")
         send("clear_inv")
         wait_line("AI> OK clear_inv", timeout=10)
         send("give", "oak_planks", "6")
@@ -7508,8 +7510,8 @@ def run_probe():
         send("recipes")
         r35 = wait_line("AI> RECIPES", timeout=15)
         m35 = re.search(r"AI> RECIPES (\d+):", r35 or "")
-        check("16F: 145 recetas disponibles (132 previas + 2 reactivos de pociones de la mejora 2)",
-              m35 is not None and int(m35.group(1)) == 145, r35 or "")
+        check("16F: 148 recetas disponibles (145 previas + 3 de la fase 24)",
+              m35 is not None and int(m35.group(1)) == 148, r35 or "")
         send("clear_inv")
         wait_line("AI> OK clear_inv", timeout=10)
         send("give", "snowball", "4")
@@ -8389,7 +8391,7 @@ def run_probe():
                 mask39 = int.from_bytes(
                     data39[achv_off39:achv_off39 + 4], "little")
                 mask_ok = (mask39 < (1 << 27)
-                           and b"0.6.0" in data39[meta39:])
+                           and b"0.7.0" in data39[meta39:])
         check("17D: archivo v24 — máscara antes de v23/metadatos (< 2^27) "
               "y versión del juego grabada",
               mask_ok)
@@ -11513,13 +11515,13 @@ def run_probe():
         r52s = wait_line("AI> LOCATE stronghold", timeout=10)
         check("5: locate stronghold sigue funcionando", r52s is not None)
         send("recipes")
-        r52r = wait_line("AI> RECIPES 145:", timeout=10)
+        r52r = wait_line("AI> RECIPES 148:", timeout=10)
         check("5: recetas de la mejora 2 siguen presentes (134)", r52r is not None)
 
         # =================================================================
         # §53 (Varios mundos con nombre + versión del juego en cada uno):
         # saveas crea dos mundos con nombre en mundos/, sus metadatos v24
-        # guardan nombre + versión (0.6.0); worlds los lista con versión;
+        # guardan nombre + versión (0.7.0); worlds los lista con versión;
         # la pantalla de mundos y la entrada de nombre se abren por menú.
         # =================================================================
         send("saveas", "Casa Probe")
@@ -11532,9 +11534,9 @@ def run_probe():
         check("v24: saveas 'Casa Probe' crea mundos/ con metadatos nombre+versión",
               r53a is not None and path53a.startswith("mundos/")
               and 'name="Casa Probe"' in (r53a or "")
-              and "version=0.6.0" in (r53a or "")
+              and "version=0.7.0" in (r53a or "")
               and b"MRM1" in meta53a and b"Casa Probe" in meta53a
-              and b"0.6.0" in meta53a,
+              and b"0.7.0" in meta53a,
               str(r53a))
         send("saveas", "Playa Probe")
         r53b = wait_line("AI> OK saveas ", timeout=60)
@@ -11548,7 +11550,7 @@ def run_probe():
         st53 = wait_line("AI> STATE", timeout=10)
         check("v24: STATE expone world_name y game_version",
               st53 is not None and '"world_name":"Playa Probe"' in st53
-              and '"game_version":"0.6.0"' in st53,
+              and '"game_version":"0.7.0"' in st53,
               (st53 or "")[-160:])
 
         send("worlds")
@@ -11557,11 +11559,11 @@ def run_probe():
         wlines = [l for l in lines53 if l.startswith("AI> WORLD ")]
         casa53 = [l for l in wlines if 'name="Casa Probe"' in l]
         playa53 = [l for l in wlines if 'name="Playa Probe"' in l]
-        check("v24: comando worlds lista ambos mundos con version=0.6.0 y formato v25",
+        check("v24: comando worlds lista ambos mundos con version=0.7.0 y formato v25",
               ok53.startswith("AI> OK worlds ")
-              and len(casa53) == 1 and "version=0.6.0" in casa53[0]
+              and len(casa53) == 1 and "version=0.7.0" in casa53[0]
               and "format=v25" in casa53[0]
-              and len(playa53) == 1 and "version=0.6.0" in playa53[0]
+              and len(playa53) == 1 and "version=0.7.0" in playa53[0]
               and "format=v25" in playa53[0],
               f"OK={ok53} casa={casa53} playa={playa53}")
 
@@ -11591,7 +11593,7 @@ def run_probe():
                   r53l is not None and st53l is not None
                   and '"screen":"playing"' in st53l
                   and '"world_name":"Casa Probe"' in st53l
-                  and '"game_version":"0.6.0"' in st53l,
+                  and '"game_version":"0.7.0"' in st53l,
                   (st53l or "")[-160:])
         else:
             check("v24: cargar un mundo con nombre recupera su nombre y versión",

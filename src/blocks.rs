@@ -1517,6 +1517,57 @@ pub fn same_slab_material(a: u8, b: u8) -> bool {
     ma == mb
 }
 
+/// Fase 24 (soporte de bloques; wiki Java 1.0): ¿es un bloque que se
+/// rompe/poppea cuando falta el bloque que lo sostiene? Incluye plantas
+/// de suelo, cultivos, nieve, componentes de redstone y fijaciones.
+pub fn support_dependent(id: u8) -> bool {
+    matches!(
+        id,
+        ROSE | DANDELION
+            | TALL_GRASS
+            | MUSHROOM_BROWN
+            | MUSHROOM_RED
+            | SNOW_LAYER
+            | SUGAR_CANE
+            | MELON_STEM
+            | PUMPKIN_STEM
+            | NETHER_WART
+            | CAKE
+            | LADDER
+            | TORCH
+            | LEVER_OFF
+            | LEVER_ON
+            | STONE_BUTTON_UP
+            | STONE_BUTTON_DOWN
+            | WOOD_PLATE
+            | STONE_PLATE
+            | RAIL
+            | POWERED_RAIL
+            | DETECTOR_RAIL
+            | WOOD_DOOR_CLOSED_BOTTOM
+            | WOOD_DOOR_CLOSED_TOP
+            | WOOD_DOOR_OPEN_BOTTOM
+            | WOOD_DOOR_OPEN_TOP
+            | TRAPDOOR
+    ) || is_wheat_crop(id)
+        || is_rs_torch(id)
+        || is_repeater(id)
+        || is_wire(id)
+}
+
+/// Fase 24: celda del bloque de SOPORTE de una escalera según la
+/// variante (0=+X, 1=−X, 2=+Z, 3=−Z — dirección HACIA el soporte,
+/// misma convención que `ladder_variant_from_normal`).
+#[inline]
+pub fn ladder_support_cell(x: i32, y: i32, z: i32, variant: u8) -> (i32, i32, i32) {
+    match variant & 3 {
+        0 => (x + 1, y, z),
+        1 => (x - 1, y, z),
+        2 => (x, y, z + 1),
+        _ => (x, y, z - 1),
+    }
+}
+
 /// Orientación de una escalera colocada MIRANDO AL JUGADOR (wiki
 /// Stairs Behavior: "Stairs are placed facing the player so they may
 /// be immediately climbed"): la orientación es la dirección horizontal

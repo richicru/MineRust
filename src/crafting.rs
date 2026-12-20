@@ -41,6 +41,22 @@ use crate::blocks;
 use crate::inventory::{Inventory, Slot};
 use crate::items;
 
+/// Fase 24: ingrediente comodín «cualquier lana» (blanca o cualquiera de
+/// las 15 teñidas) para la receta de la cama 1.0.
+pub const ANY_WOOL: u16 = u16::MAX;
+
+fn is_wool_item(id: u16) -> bool {
+    id == blocks::WOOL as u16 || (items::ORANGE_WOOL..=items::BLACK_WOOL).contains(&id)
+}
+
+fn matches_ingredient(expected: u16, actual: u16) -> bool {
+    if expected == ANY_WOOL {
+        is_wool_item(actual)
+    } else {
+        expected == actual
+    }
+}
+
 /// Tipo de receta.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecipeKind {
@@ -96,7 +112,47 @@ pub fn recipes() -> Vec<Recipe> {
     out.extend(mejora2_potion_recipes());
     // Fase 23: recetas clásicas de 1.0 que faltaban.
     out.extend(fase23_recipes());
+    // Fase 24: cama (cualquier lana), semillas de melón y valla de
+    // ladrillo del Nether (receta 1.0 previa a 1.5).
+    out.extend(fase24_recipes());
     out
+}
+
+/// Fase 24: tres recetas 1.0 para ítems/bloques YA presentes en el clon:
+/// - **Bed** (wiki Bed_2011): 3 lanas (cualquier color, incluso mezcladas)
+///   sobre 3 tablones de roble. `ANY_WOOL` acepta las 16 lanas.
+/// - **Melon Seeds** (wiki Melon_Seeds_2011): 1 rodaja de melón → 1 semilla.
+/// - **Nether Brick Fence** (wiki 1.0 previa a 1.5): 6 bloques de ladrillo
+///   del Nether (2×3) → 6 vallas.
+fn fase24_recipes() -> Vec<Recipe> {
+    let p = blocks::OAK_PLANKS as u16;
+    let nb = blocks::NETHER_BRICK as u16;
+    vec![
+        Recipe {
+            name: "Bed",
+            kind: RecipeKind::Shaped {
+                pattern: vec![
+                    vec![ANY_WOOL, ANY_WOOL, ANY_WOOL],
+                    vec![p, p, p],
+                ],
+            },
+            result: (blocks::BED as u16, 1),
+        },
+        Recipe {
+            name: "Melon Seeds",
+            kind: RecipeKind::Shapeless {
+                ingredients: vec![items::MELON_SLICE],
+            },
+            result: (items::MELON_SEEDS, 1),
+        },
+        Recipe {
+            name: "Nether Brick Fence",
+            kind: RecipeKind::Shaped {
+                pattern: vec![vec![nb, nb, nb], vec![nb, nb, nb]],
+            },
+            result: (blocks::NETHER_BRICK_FENCE as u16, 6),
+        },
+    ]
 }
 
 /// Fase 23 (huecos clásicos de 1.0; wiki Cookie/Sandstone/Clay/Bricks/
@@ -1393,11 +1449,26 @@ pub fn recipe_matches(recipe: &Recipe, grid: &[Slot], size: usize) -> bool {
             if ingredients.is_empty() {
                 return false;
             }
-            let mut g: Vec<u16> = ids.iter().copied().filter(|&i| i != 0).collect();
-            let mut ing = ingredients.clone();
-            g.sort_unstable();
-            ing.sort_unstable();
-            g == ing
+            let g: Vec<u16> = ids.iter().copied().filter(|&i| i != 0).collect();
+            if g.len() != ingredients.len() {
+                return false;
+            }
+            fn match_shapeless(ing: &[u16], items: &[u16]) -> bool {
+                let Some((&first, rest)) = ing.split_first() else {
+                    return items.is_empty();
+                };
+                for (i, &it) in items.iter().enumerate() {
+                    if matches_ingredient(first, it) {
+                        let mut remaining = items.to_vec();
+                        remaining.remove(i);
+                        if match_shapeless(rest, &remaining) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            match_shapeless(ingredients, &g)
         }
         RecipeKind::Shaped { pattern } => {
             // Recortar la rejilla a la caja envolvente de celdas no vacías.
@@ -1432,7 +1503,8 @@ pub fn recipe_matches(recipe: &Recipe, grid: &[Slot], size: usize) -> bool {
             }
             for (r, row) in pat.iter().enumerate() {
                 for (c, &item) in row.iter().enumerate() {
-                    if ids[(min_r + r) * size + (min_c + c)] != item {
+                    let actual = ids[(min_r + r) * size + (min_c + c)];
+                    if !matches_ingredient(item, actual) {
                         return false;
                     }
                 }
@@ -1524,11 +1596,39 @@ pub fn ingredient_totals(recipe: &Recipe) -> Vec<(u16, u8)> {
     out
 }
 
+fn inv_count_wool(inv: &Inventory) -> u32 {
+    inv.slots
+        .iter()
+        .filter(|s| !s.is_empty() && is_wool_item(s.item))
+        .map(|s| s.count as u32)
+        .sum()
+}
+
+fn inv_remove_wool(inv: &mut Inventory, mut n: u32) {
+    for s in inv.slots.iter_mut() {
+        if n == 0 {
+            break;
+        }
+        if !s.is_empty() && is_wool_item(s.item) {
+            let take = n.min(s.count as u32) as u8;
+            s.count -= take;
+            n -= take as u32;
+            if s.count == 0 {
+                *s = Slot::EMPTY;
+            }
+        }
+    }
+}
+
 /// ¿El inventario tiene todos los ingredientes de la receta?
 pub fn has_ingredients(inv: &Inventory, recipe: &Recipe) -> bool {
-    ingredient_totals(recipe)
-        .iter()
-        .all(|&(item, n)| inv.count_of(item) >= n as u32)
+    ingredient_totals(recipe).iter().all(|&(item, n)| {
+        if item == ANY_WOOL {
+            inv_count_wool(inv) >= n as u32
+        } else {
+            inv.count_of(item) >= n as u32
+        }
+    })
 }
 
 /// Fabrica directamente desde el inventario (comodidad de IA / libro de
@@ -1544,11 +1644,15 @@ pub fn craft_from_inventory(inv: &mut Inventory, recipe: &Recipe, times: u32) ->
     let mut done = 0u32;
     let mut leftover = 0u8;
     for _ in 0..times {
-        if !totals.iter().all(|&(i, n)| inv.count_of(i) >= n as u32) {
+        if !has_ingredients(inv, recipe) {
             break;
         }
         for &(i, n) in &totals {
-            inv.remove_item(i, n);
+            if i == ANY_WOOL {
+                inv_remove_wool(inv, n as u32);
+            } else {
+                inv.remove_item(i, n);
+            }
         }
         let left = inv.add(item, count);
         leftover = leftover.saturating_add(left);
@@ -1750,7 +1854,7 @@ mod tests {
     #[test]
     fn there_are_40_recipes_with_16_tools() {
         let recipes = recipes();
-        assert_eq!(recipes.len(), 145, "+2 reactivos de pociones (mejora 2) + 7 básicas (Chest/Furnace/Jukebox…) + 16 herramientas + 2 de mobs + 1 de fluidos + 7 de redstone + 6 de raíles/vagonetas + 1 de fuego + 1 de nether (Glowstone) + 2 de 13D (pepita↔lingote) + 3 de 14A (Stone Brick, Blaze Powder, Eye of Ender) + 6 de 15A (Paper, Sugar, Book, Bookshelf, Lapis Block, Enchantment Table) + 2 de 15B (Brewing Stand, Glass Bottle) + 2 de 16A (Bow, Arrow) + 16 de 16B (armaduras) + 5 de 16C (Bowl, Mushroom Stew, Glistering Melon, Melon, Bone Meal) + 8 de 16E (4 escaleras + 4 losas) + 1 de 16F (Snow Block) + 1 de 17B (Jukebox) + 6 de 18A (5 azadas + pan) + 1 de 18B (pastel) + 1 de 18C (caña de pescar) + 1 de 18D (silla) + 2 de 19 (Pumpkin Seeds, Jack-O-Lantern) + 3 de 20 (Fence, Iron Bars, Glass Pane) + 1 de 21A (Ladder) + 2 de 21B (Trapdoor, Fence Gate) + 14 de 22A (2 flores directas + 7 secundarios + 2 terciarios + 2 alternativas + cocoa beans relleno) + 15 de 22B (lanas de colores teñidas)");
+        assert_eq!(recipes.len(), 148, "+2 reactivos de pociones (mejora 2) + 7 básicas (Chest/Furnace/Jukebox…) + 16 herramientas + 2 de mobs + 1 de fluidos + 7 de redstone + 6 de raíles/vagonetas + 1 de fuego + 1 de nether (Glowstone) + 2 de 13D (pepita↔lingote) + 3 de 14A (Stone Brick, Blaze Powder, Eye of Ender) + 6 de 15A (Paper, Sugar, Book, Bookshelf, Lapis Block, Enchantment Table) + 2 de 15B (Brewing Stand, Glass Bottle) + 2 de 16A (Bow, Arrow) + 16 de 16B (armaduras) + 5 de 16C (Bowl, Mushroom Stew, Glistering Melon, Melon, Bone Meal) + 8 de 16E (4 escaleras + 4 losas) + 1 de 16F (Snow Block) + 1 de 17B (Jukebox) + 6 de 18A (5 azadas + pan) + 1 de 18B (pastel) + 1 de 18C (caña de pescar) + 1 de 18D (silla) + 2 de 19 (Pumpkin Seeds, Jack-O-Lantern) + 3 de 20 (Fence, Iron Bars, Glass Pane) + 1 de 21A (Ladder) + 2 de 21B (Trapdoor, Fence Gate) + 14 de 22A (2 flores directas + 7 secundarios + 2 terciarios + 2 alternativas + cocoa beans relleno) + 15 de 22B (lanas de colores teñidas)");
         // Cada herramienta tiene su receta.
         for &(id, _, _) in items::TOOLS.iter() {
             assert!(
@@ -3201,11 +3305,11 @@ mod tests {
 
     /// Fase 22A (ROADMAP 22A §2): los tintes DIRECTOS (azul = LAPIS,
     /// blanco = BONE_MEAL — «can be used immediately») NO llevan
-    /// receta; y el conteo total de recetas es 145 (134 previas + 11 de la Fase 23).
+    /// receta; y el conteo total de recetas es 148 (145 previas + 3 de la Fase 24).
     #[test]
     fn fase22a_sin_receta_directos_y_conteos() {
         let recipes = recipes();
-        assert_eq!(recipes.len(), 145);
+        assert_eq!(recipes.len(), 148);
         // Ninguna receta produce LAPIS o BONE_MEAL como tintes nuevos
         // (los tintes directos son los ítems existentes).
         assert!(recipe_for_result(&recipes, items::LAPIS).is_none());
@@ -3335,7 +3439,7 @@ mod tests {
     #[test]
     fn fase23_recetas_clasicas_de_1_0() {
         let recipes = recipes();
-        assert_eq!(recipes.len(), 145);
+        assert_eq!(recipes.len(), 148);
         // Cookie: trigo + cacao + trigo (fila) → 8.
         let mut grid = g(&[
             (3, items::WHEAT, 1),
@@ -3457,6 +3561,85 @@ mod tests {
         ] {
             assert!(recipe_for_result(&recipes, out).is_some(), "{}", items::name(out));
         }
+    }
+
+    #[test]
+    fn fase24_cama_semillas_de_melon_y_valla_del_nether() {
+        let recipes = recipes();
+        // --- Cama: 3 lanas (cualquier color, incluso mezcladas) + 3 tablones.
+        let bed = recipe_for_result(&recipes, blocks::BED as u16).expect("receta de cama");
+        assert_eq!(bed.result, (blocks::BED as u16, 1));
+        let planks = blocks::OAK_PLANKS as u16;
+        let mut grid = [Slot::EMPTY; 9];
+        for c in 0..3 {
+            grid[c] = Slot::of(blocks::WOOL as u16, 1);
+            grid[3 + c] = Slot::of(planks, 1);
+        }
+        assert_eq!(
+            craft_from_grid(&mut grid, 3, &recipes),
+            Some((blocks::BED as u16, 1))
+        );
+        // Lanas de colores mezcladas: también vale.
+        for (c, item) in [
+            (0usize, items::ORANGE_WOOL),
+            (1, items::RED_WOOL),
+            (2, items::BLACK_WOOL),
+        ] {
+            grid[c] = Slot::of(item, 1);
+            grid[3 + c] = Slot::of(planks, 1);
+        }
+        assert_eq!(
+            craft_from_grid(&mut grid, 3, &recipes),
+            Some((blocks::BED as u16, 1))
+        );
+        // No cabe en la rejilla 2x2 del inventario (patrón 2x3) y exige 3 lanas.
+        let mut grid2 = [Slot::EMPTY; 4];
+        grid2[0] = Slot::of(blocks::WOOL as u16, 1);
+        grid2[1] = Slot::of(blocks::WOOL as u16, 1);
+        grid2[2] = Slot::of(planks, 1);
+        grid2[3] = Slot::of(planks, 1);
+        assert!(match_recipe(&grid2, 2, &recipes)
+            .map(|i| recipes[i].result != (blocks::BED as u16, 1))
+            .unwrap_or(true));
+        let mut inv = Inventory::new();
+        inv.add(blocks::WOOL as u16, 2);
+        inv.add(items::RED_WOOL, 1);
+        inv.add(planks, 3);
+        assert!(has_ingredients(&inv, bed));
+        let (done, left) = craft_from_inventory(&mut inv, bed, 1);
+        assert_eq!((done, left), (1, 0));
+        assert_eq!(inv.count_of(blocks::WOOL as u16), 0);
+        assert_eq!(inv.count_of(items::RED_WOOL), 0);
+        assert_eq!(inv.count_of(planks), 0);
+        assert_eq!(inv.count_of(blocks::BED as u16), 1);
+
+        // --- Semillas de melón: 1 rodaja → 1 semilla.
+        let ms = recipe_for_result(&recipes, items::MELON_SEEDS).expect("semillas de melón");
+        let mut g = [Slot::EMPTY; 9];
+        g[4] = Slot::of(items::MELON_SLICE, 1);
+        assert_eq!(
+            craft_from_grid(&mut g, 3, &recipes),
+            Some((items::MELON_SEEDS, 1))
+        );
+        let mut inv = Inventory::new();
+        inv.add(items::MELON_SLICE, 2);
+        assert!(has_ingredients(&inv, ms));
+        assert_eq!(craft_from_inventory(&mut inv, ms, 2), (2, 0));
+        assert_eq!(inv.count_of(items::MELON_SEEDS), 2);
+
+        // --- Valla de ladrillo del Nether: 6 bloques (2×3) → 6 vallas.
+        let nbf = recipe_for_result(&recipes, blocks::NETHER_BRICK_FENCE as u16)
+            .expect("valla de ladrillo del Nether");
+        assert_eq!(nbf.result, (blocks::NETHER_BRICK_FENCE as u16, 6));
+        let mut g = [Slot::EMPTY; 9];
+        for c in 0..3 {
+            g[c] = Slot::of(blocks::NETHER_BRICK as u16, 1);
+            g[3 + c] = Slot::of(blocks::NETHER_BRICK as u16, 1);
+        }
+        assert_eq!(
+            craft_from_grid(&mut g, 3, &recipes),
+            Some((blocks::NETHER_BRICK_FENCE as u16, 6))
+        );
     }
 
 }

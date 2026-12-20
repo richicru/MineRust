@@ -1,6 +1,6 @@
 [package]
 name = "minecraft-basico"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "MineRust: clon jugable de Minecraft básico en Rust (macroquad), con texturas pixel-art procedurales originales"
 license = "MIT"

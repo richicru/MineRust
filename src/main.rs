@@ -7996,6 +7996,41 @@ fn remesh_dirty_streamed(
     }
 }
 
+/// Fase 24: celdas vecinas que perderán el soporte cuando `hit` deje de
+/// ser sólido/soporte (para soltar sus drops antes de escribir AIR).
+fn support_dependents_lost_by_break(
+    world: &World,
+    hit: (i32, i32, i32),
+) -> Vec<((i32, i32, i32), u8)> {
+    let mut out = Vec::new();
+    for &(dx, dy, dz) in &[
+        (1i32, 0i32, 0i32),
+        (-1, 0, 0),
+        (0, 1, 0),
+        (0, -1, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ] {
+        let c = (hit.0 + dx, hit.1 + dy, hit.2 + dz);
+        let id = world.get(c.0, c.1, c.2);
+        if !blocks::support_dependent(id) {
+            continue;
+        }
+        // Caña, cactus, trampillas y pastel tienen su propio tratamiento
+        // explícito más abajo (columnas / variante / sin drop).
+        if id == blocks::SUGAR_CANE
+            || id == blocks::TRAPDOOR
+            || id == blocks::CAKE
+        {
+            continue;
+        }
+        if !world.support_valid_if_removed(c.0, c.1, c.2, id, hit) {
+            out.push((c, id));
+        }
+    }
+    out
+}
+
 /// Rompe el bloque apuntado si es rompible. Devuelve true si mutó el mundo.
 /// Compartido por el ratón físico, el modo IA y el autotest.
 ///
@@ -8074,17 +8109,18 @@ fn do_break(
         // RECogen los segmentos superiores antes de poner AIR la celda
         // rota (se sueltan como ítems y se borran; en creativo solo se
         // borran).
-        let cane_above: Vec<(i32, i32, i32)> = if b == blocks::SUGAR_CANE {
-            let mut v = Vec::new();
-            let mut y = hit.block.y + 1;
-            while world.get(hit.block.x, y, hit.block.z) == blocks::SUGAR_CANE {
-                v.push((hit.block.x, y, hit.block.z));
-                y += 1;
-            }
-            v
-        } else {
-            Vec::new()
-        };
+        let cane_above: Vec<(i32, i32, i32)> =
+            if world.get(hit.block.x, hit.block.y + 1, hit.block.z) == blocks::SUGAR_CANE {
+                let mut v = Vec::new();
+                let mut y = hit.block.y + 1;
+                while world.get(hit.block.x, y, hit.block.z) == blocks::SUGAR_CANE {
+                    v.push((hit.block.x, y, hit.block.z));
+                    y += 1;
+                }
+                v
+            } else {
+                Vec::new()
+            };
         // Fase 21B (wiki Trapdoor_2011: «If that block is destroyed, the
         // trapdoor will break off into a resource»): al romper el
         // bloque B, las TRAMPILLAS vecinas que usaban B como soporte se
@@ -8139,6 +8175,14 @@ fn do_break(
             }
             v
         };
+        // Fase 24: dependientes por soporte (nieve, hiervas, flores, setas,
+        // cultivos, antorchas, escaleras, raíles, cables, puertas, placas…)
+        // se capturan ANTES de escribir AIR; `World::set` los retirará y
+        // aquí se sueltan sus drops con la herramienta actual.
+        let support_lost = support_dependents_lost_by_break(
+            world,
+            (hit.block.x, hit.block.y, hit.block.z),
+        );
         world.set(hit.block.x, hit.block.y, hit.block.z, blocks::AIR);
         // Fase 23 (wiki Ice_2011): el hielo roto con un bloque sólido
         // debajo se convierte en agua (si no, se deshace sin soltar
@@ -8164,6 +8208,28 @@ fn do_break(
         // documentado.
         if world.get(hit.block.x, hit.block.y + 1, hit.block.z) == blocks::CAKE {
             world.set(hit.block.x, hit.block.y + 1, hit.block.z, blocks::AIR);
+        }
+        for &((cx, cy, cz), id) in &support_lost {
+            if world.get(cx, cy, cz) == id {
+                if blocks::is_door_bottom(id) {
+                    world.set(cx, cy, cz, blocks::AIR);
+                    world.set(cx, cy + 1, cz, blocks::AIR);
+                } else {
+                    world.set(cx, cy, cz, blocks::AIR);
+                }
+            }
+            // Las flores conservan su drop en creativo (mismo trato que
+            // `flower_popout_step`, wiki Flower_2011).
+            if !creative || blocks::is_flower(id) {
+                let pos = drops::spawn_pos(cx, cy, cz);
+                if id == blocks::NETHER_WART {
+                    drops.spawn(pos, blocks::NETHER_WART as u16, 1);
+                } else {
+                    for (item, count) in items::drops_for(id, rng_roll, tool) {
+                        drops.spawn(pos, item, count);
+                    }
+                }
+            }
         }
         for &(cx, cy, cz) in &cane_above {
             world.set(cx, cy, cz, blocks::AIR);
@@ -14389,4 +14455,186 @@ mod tests {
         }
     }
 
+    /// Fase 24: bloques que se rompen al perder el soporte (nieve, hiervas,
+    /// flores, setas, caña, cultivos, moco, antorchas, escaleras, puertas,
+    /// placas/raíles/cables…) y drops con la herramienta del jugador.
+    #[test]
+    fn fase24_soporte_rompe_bloques_dependientes_y_suelta_drops() {
+        let mut w = World::new(WORLD_SEED);
+        let y = 50i32;
+        let z = 150i32;
+        let hit = |x: i32, yy: i32, zz: i32| RayHit {
+            block: IVec3::new(x, yy, zz),
+            adjacent: IVec3::new(x, yy + 1, zz),
+        };
+        // Helper de rotura real (do_break) con drops.
+        let break_support = |w: &mut World,
+                             drops: &mut DropManager,
+                             x: i32,
+                             yy: i32,
+                             tool: Option<items::ToolInfo>,
+                             roll: f32| {
+            let mut furnaces = crate::furnace::FurnaceRegistry::new();
+            let mut chests = crate::chest::ChestRegistry::new();
+            let mut brewing = std::collections::BTreeMap::new();
+            let mut jukeboxes = crate::jukebox::JukeboxRegistry::new();
+            let ok = do_break(
+                w,
+                hit(x, yy, z),
+                drops,
+                false,
+                roll,
+                tool,
+                0,
+                &mut furnaces,
+                &mut chests,
+                &mut brewing,
+                &mut jukeboxes,
+            );
+            assert!(ok, "do_break({},{},{})", x, yy, z);
+        };
+
+        // (a) Nieve: se rompe al quitar el bloque de debajo; con pala suelta
+        //     una bola de nieve.
+        w.set(10, y, z, blocks::STONE);
+        w.set(10, y + 1, z, blocks::SNOW_LAYER);
+        w.set(10, y, z, blocks::AIR);
+        assert_eq!(w.get(10, y + 1, z), blocks::AIR, "nieve sin soporte");
+        w.set(12, y, z, blocks::STONE);
+        w.set(12, y + 1, z, blocks::SNOW_LAYER);
+        let mut drops = DropManager::new();
+        let shovel = Some(items::ToolInfo {
+            kind: items::ToolKind::Shovel,
+            material: items::Material::Wood,
+        });
+        break_support(&mut w, &mut drops, 12, y, shovel, 0.5);
+        assert_eq!(w.get(12, y + 1, z), blocks::AIR);
+        assert!(drops.drops.iter().any(|d| d.item == items::SNOWBALL));
+
+        // (b) Flor, hierva alta y setas (con su drop; la flor cae incluso en
+        //     rompimiento creativo-like del soporte, patrón flower_popout).
+        w.set(14, y, z, blocks::GRASS_BLOCK);
+        w.set(14, y + 1, z, blocks::ROSE);
+        drops = DropManager::new();
+        break_support(&mut w, &mut drops, 14, y, None, 0.5);
+        assert_eq!(w.get(14, y + 1, z), blocks::AIR);
+        assert!(drops.drops.iter().any(|d| d.item == items::ROSE));
+
+        w.set(16, y, z, blocks::GRASS_BLOCK);
+        w.set(16, y + 1, z, blocks::TALL_GRASS);
+        drops = DropManager::new();
+        break_support(&mut w, &mut drops, 16, y, None, 0.05);
+        assert_eq!(w.get(16, y + 1, z), blocks::AIR);
+        assert!(drops.drops.iter().any(|d| d.item == items::WHEAT_SEEDS));
+
+        w.set(18, y, z, blocks::DIRT);
+        w.set(18, y + 1, z, blocks::MUSHROOM_BROWN);
+        w.set(18, y + 2, z, blocks::AIR);
+        // Sustituir el sustrato por otro sólido mantiene la seta (Beta 1.6+).
+        w.set(18, y, z, blocks::STONE);
+        assert_eq!(w.get(18, y + 1, z), blocks::MUSHROOM_BROWN);
+        drops = DropManager::new();
+        break_support(&mut w, &mut drops, 18, y, None, 0.5);
+        assert_eq!(w.get(18, y + 1, z), blocks::AIR);
+        assert!(drops
+            .drops
+            .iter()
+            .any(|d| d.item == blocks::MUSHROOM_BROWN as u16));
+
+        // (c) Caña: el soporte roto tira TODA la columna con sus drops.
+        w.set(20, y, z, blocks::GRASS_BLOCK);
+        w.set(20, y + 1, z, blocks::SUGAR_CANE);
+        w.set(20, y + 2, z, blocks::SUGAR_CANE);
+        w.set(20, y + 3, z, blocks::SUGAR_CANE);
+        drops = DropManager::new();
+        break_support(&mut w, &mut drops, 20, y, None, 0.5);
+        assert_eq!(w.get(20, y + 1, z), blocks::AIR);
+        assert_eq!(w.get(20, y + 2, z), blocks::AIR);
+        assert_eq!(w.get(20, y + 3, z), blocks::AIR);
+        let cane_count: u32 = drops
+            .drops
+            .iter()
+            .filter(|d| d.item == blocks::SUGAR_CANE as u16)
+            .map(|d| d.count as u32)
+            .sum();
+        assert_eq!(cane_count, 3, "3 cañas caen");
+
+        // (d) Trigo sobre farmland, tallo de melón y moco del Nether.
+        w.set(22, y, z, blocks::FARMLAND_DRY);
+        w.set(22, y + 1, z, blocks::WHEAT_CROP_7);
+        drops = DropManager::new();
+        break_support(&mut w, &mut drops, 22, y, None, 0.5);
+        assert_eq!(w.get(22, y + 1, z), blocks::AIR);
+        assert!(drops.drops.iter().any(|d| d.item == items::WHEAT));
+
+        w.set(24, y, z, blocks::DIRT);
+        w.set(24, y + 1, z, blocks::MELON_STEM);
+        drops = DropManager::new();
+        break_support(&mut w, &mut drops, 24, y, None, 0.5);
+        assert_eq!(w.get(24, y + 1, z), blocks::AIR);
+        assert!(drops.drops.iter().any(|d| d.item == items::MELON_SEEDS));
+
+        w.set(26, y, z, blocks::SOUL_SAND);
+        w.set(26, y + 1, z, blocks::NETHER_WART);
+        drops = DropManager::new();
+        break_support(&mut w, &mut drops, 26, y, None, 0.5);
+        assert_eq!(w.get(26, y + 1, z), blocks::AIR);
+        assert!(drops
+            .drops
+            .iter()
+            .any(|d| d.item == blocks::NETHER_WART as u16));
+
+        // (e) Antorcha, palanca, botón, placa, repetidor, raíl y cable.
+        for (k, id) in [
+            (30, blocks::TORCH),
+            (32, blocks::STONE_BUTTON_UP),
+            (34, blocks::WOOD_PLATE),
+            (36, blocks::RAIL),
+            (38, blocks::wire_id(0)),
+            (40, blocks::repeater_id(0, 1, false)),
+        ] {
+            w.set(k, y, z, blocks::STONE);
+            w.set(k, y + 1, z, id);
+            drops = DropManager::new();
+            break_support(&mut w, &mut drops, k, y, None, 0.5);
+            assert_eq!(w.get(k, y + 1, z), blocks::AIR, "componente {}", k);
+            assert!(!drops.drops.is_empty(), "drop de componente {}", k);
+        }
+        // Palanca en cara lateral de un bloque (sin otro soporte).
+        w.set(42, y, z, blocks::STONE);
+        w.set(43, y, z, blocks::LEVER_OFF);
+        w.set(42, y, z, blocks::AIR);
+        assert_eq!(w.get(43, y, z), blocks::AIR, "palanca lateral sin soporte");
+
+        // (f) Escalera y puerta: soporte lateral/inferior y drops.
+        w.set(48, y, z, blocks::STONE);
+        w.set(47, y, z, blocks::LADDER);
+        w.set_variant(47, y, z, 0); // soporte en +X (48,y,z).
+        drops = DropManager::new();
+        break_support(&mut w, &mut drops, 48, y, None, 0.5);
+        assert_eq!(w.get(47, y, z), blocks::AIR, "escalera sin soporte");
+        assert!(drops.drops.iter().any(|d| d.item == items::LADDER));
+
+        w.set(50, y, z, blocks::STONE);
+        w.set(50, y + 1, z, blocks::WOOD_DOOR_CLOSED_BOTTOM);
+        w.set(50, y + 2, z, blocks::WOOD_DOOR_CLOSED_TOP);
+        drops = DropManager::new();
+        break_support(&mut w, &mut drops, 50, y, None, 0.5);
+        assert_eq!(w.get(50, y + 1, z), blocks::AIR);
+        assert_eq!(w.get(50, y + 2, z), blocks::AIR);
+        assert!(drops.drops.iter().any(|d| d.item == items::WOOD_DOOR));
+
+        // (g) Pastel: se destruye sin drop; cambiar hierba por tierra NO
+        //     rompe la flor (sigue siendo sustrato válido).
+        w.set(52, y, z, blocks::STONE);
+        w.set(52, y + 1, z, blocks::CAKE);
+        w.set(52, y, z, blocks::AIR);
+        assert_eq!(w.get(52, y + 1, z), blocks::AIR, "pastel sin soporte");
+        w.set(54, y, z, blocks::GRASS_BLOCK);
+        w.set(54, y + 1, z, blocks::ROSE);
+        w.set(54, y, z, blocks::DIRT);
+        assert_eq!(w.get(54, y + 1, z), blocks::ROSE, "flor sobre tierra");
+        w.set(54, y, z, blocks::AIR);
+        assert_eq!(w.get(54, y + 1, z), blocks::AIR, "flor sin soporte");
+    }
 }

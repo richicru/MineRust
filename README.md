@@ -40,6 +40,15 @@ incluye ningún recurso de Mojang/Microsoft.
   mesa de encantamiento, brewing stand, pociones, tintes, lanas de colores,
   escaleras, losas, puertas (que al abrirse se apoyan en un lateral y dejan
   pasar sin colisión), trampillas, portones, vallas, cristales, antorchas…
+  Incluye las recetas clásicas de 1.0 que faltaban: **cama** (3 lanas de
+  cualquier color + 3 tablones), **semillas de melón** (1 rodaja → 1 semilla) y
+  **valla de ladrillo del Nether** (6 bloques → 6 vallas).
+- **Soporte de bloques clásico**: la nieve, hierba alta, flores, setas,
+  cultivos de trigo, tallos de melón/calabaza, moco del Nether, caña de azúcar
+  (toda la columna), antorchas, palancas, botones, placas, repetidores, raíles,
+  cable de redstone, escaleras, puertas y trampillas se rompen (y sueltan su
+  drop con la herramienta correspondiente) al retirar el bloque que los
+  sostiene.
 - **Mobs**: cerdo, oveja, vaca, pollo, calamar, zombi, esqueleto, creeper, araña,
   enderman, pigman zombi, ghast, blaze, cubo de magma, slime y jefe final
   (dragón del End con cristales curativos); cría, esquilado, drops y combate.
@@ -144,16 +153,16 @@ incluye ningún recurso de Mojang/Microsoft.
   **Jugar** se pide un nombre para el mundo nuevo. En pausa están **Guardar
   mundo**, **Guardar como...** (crea o actualiza un mundo con ese nombre en
   `mundos/`) y **Guardar y salir**. Cada guardado nuevo graba en sus metadatos
-  el **nombre del mundo** y la **versión del juego** (`v0.6.0`) además del
+  el **nombre del mundo** y la **versión del juego** (`v0.7.0`) además del
   formato (`v25`), y la lista muestra ambos datos en cada fila. El guardado
   clásico `mundo.mcworld` y los guardados antiguos siguen cargando (se marcan
   como «sin versión registrada»).
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **744/744**
-> (726 del juego + 18 de red/cripto), `selftest_bugs.py` **24/24**,
-> `MC_AUTOTEST=1` **899/899** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
+> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **746/746**
+> (728 del juego + 18 de red/cripto), `selftest_bugs.py` **24/24**,
+> `MC_AUTOTEST=1` **901/901** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
 > Las cifras pueden variar al añadir tests.
 
 ## Controles
@@ -247,7 +256,7 @@ automáticamente el camino de respaldo y sigue funcionando. En `llvmpipe`
 ## Descargas (sin instalar Rust)
 
 En **[Releases](https://github.com/richicru/MineRust/releases/latest)** están los
-binarios de la versión **v0.6.0**, compilados automáticamente en GitHub Actions
+binarios de la versión **v0.7.0**, compilados automáticamente en GitHub Actions
 para cada sistema (no hace falta instalar Rust, Cargo ni ningún entorno de
 desarrollo):
 
@@ -510,7 +519,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (744 en el último cierre)
+cargo test                 # tests unitarios (746 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 

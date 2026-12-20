@@ -2665,6 +2665,7 @@ mod tests {
         let mut w = World::new(WORLD_SEED);
         let base_y = 50i32;
         let (x, z) = (10i32, 10i32);
+        w.set(x, base_y - 1, z, crate::blocks::STONE);
         w.set(x, base_y, z, WOOD_DOOR_CLOSED_BOTTOM);
         w.set(x, base_y + 1, z, WOOD_DOOR_CLOSED_TOP);
         w.set_variant(x, base_y, z, 0);
@@ -2715,8 +2716,9 @@ mod tests {
                 w.set(x, base_y, z, crate::blocks::STONE);
             }
         }
-        // Columna de escaleras en (10, 21..30, 10) — aire alrededor.
+        // Columna de escaleras en (10, 21..30, 10) — muro soporte en +X.
         for y in 21..31 {
+            w.set(11, y, 10, crate::blocks::STONE);
             w.set(10, y, 10, crate::blocks::LADDER);
         }
         // La escalera NO es sólida: el jugador la atraviesa (pies en la

@@ -237,6 +237,9 @@ pub struct World {
     /// SIN drops); el bucle principal drena la lista y suelta los
     /// ítems. Se reinicia en cada colocación.
     pub cactus_pending_drops: Vec<(i32, i32, i32)>,
+    /// Fase 24: guarda de reentrancia del colapso por pérdida de soporte
+    /// (mismo patrón que `cactus_collapsing`).
+    pub support_collapsing: bool,
     /// Fase 13C/14A (wiki The Nether / The End): ¿qué dimensión es este
     /// mundo? La generación ([`World::new_nether`], [`World::new_end`]),
     /// el guardado (save.rs v13) y los ticks lo consultan; el bucle
@@ -827,6 +830,7 @@ impl World {
             portal_sweep: false,
             cactus_collapsing: false,
             cactus_pending_drops: Vec::new(),
+            support_collapsing: false,
             dim: Dim::Overworld,
             // Fase 14A (wiki Stronghold): los strongholds se DISTRIBUYEN
             // de la semilla antes de construir (build_strongholds los
@@ -929,6 +933,7 @@ impl World {
             portal_sweep: false,
             cactus_collapsing: false,
             cactus_pending_drops: Vec::new(),
+            support_collapsing: false,
             dim: Dim::Nether,
             // Fase 14A: los strongholds solo existen en el Overworld.
             strongholds: Vec::new(),
@@ -1002,6 +1007,7 @@ impl World {
             portal_sweep: false,
             cactus_collapsing: false,
             cactus_pending_drops: Vec::new(),
+            support_collapsing: false,
             dim: Dim::End,
             strongholds: Vec::new(),
             villages: Vec::new(),
@@ -1427,6 +1433,182 @@ impl World {
         if old != block && !self.cactus_collapsing {
             self.cactus_silent_collapse(x, y, z);
         }
+        // Fase 24: tras cualquier cambio válido, las plantas/componentes
+        // que dependían de la celda pierden el soporte y se rompen.
+        if old != block && !self.support_collapsing {
+            self.collapse_unsupported_around(x, y, z);
+        }
+    }
+
+    /// Fase 24: ¿el bloque `id` en (x,y,z) tiene soporte válido? `ignore`
+    /// permite simular que una celda (la que se va a romper) ya es AIR
+    /// para recolectar los dependientes ANTES de escribir (drops).
+    fn support_valid_ignoring(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        id: u8,
+        ignore: Option<(i32, i32, i32)>,
+    ) -> bool {
+        let get = |gx: i32, gy: i32, gz: i32| {
+            if ignore == Some((gx, gy, gz)) {
+                crate::blocks::AIR
+            } else {
+                self.get(gx, gy, gz)
+            }
+        };
+        let below = get(x, y - 1, z);
+        let solid_below = crate::blocks::is_solid(below);
+        match id {
+            crate::blocks::ROSE | crate::blocks::DANDELION | crate::blocks::TALL_GRASS => {
+                matches!(
+                    below,
+                    crate::blocks::GRASS_BLOCK | crate::blocks::DIRT
+                )
+            }
+            crate::blocks::MUSHROOM_BROWN | crate::blocks::MUSHROOM_RED => solid_below,
+            crate::blocks::SNOW_LAYER => solid_below,
+            crate::blocks::SUGAR_CANE => {
+                below == crate::blocks::SUGAR_CANE
+                    || matches!(
+                        below,
+                        crate::blocks::GRASS_BLOCK | crate::blocks::DIRT | crate::blocks::SAND
+                    )
+            }
+            crate::blocks::MELON_STEM | crate::blocks::PUMPKIN_STEM => {
+                below == crate::blocks::GRASS_BLOCK || below == crate::blocks::DIRT
+            }
+            crate::blocks::NETHER_WART => below == crate::blocks::SOUL_SAND,
+            crate::blocks::CAKE => solid_below,
+            crate::blocks::LADDER => {
+                let v = self.variant_at(x, y, z);
+                let c = crate::blocks::ladder_support_cell(x, y, z, v);
+                crate::blocks::ladder_support_ok(get(c.0, c.1, c.2))
+            }
+            crate::blocks::TORCH
+            | crate::blocks::REDSTONE_TORCH_OFF
+            | crate::blocks::REDSTONE_TORCH_ON => {
+                solid_below
+                    || [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+                        .iter()
+                        .any(|&(dx, dz)| crate::blocks::is_solid(get(x + dx, y, z + dz)))
+            }
+            crate::blocks::LEVER_OFF | crate::blocks::LEVER_ON => [
+                (1i32, 0i32, 0i32),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            ]
+            .iter()
+            .any(|&(dx, dy, dz)| crate::blocks::is_solid(get(x + dx, y + dy, z + dz))),
+            crate::blocks::STONE_BUTTON_UP | crate::blocks::STONE_BUTTON_DOWN => {
+                [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
+                    .iter()
+                    .any(|&(dx, dz)| crate::blocks::is_solid(get(x + dx, y, z + dz)))
+            }
+            id if crate::blocks::is_wheat_crop(id) => crate::blocks::is_farmland(below),
+            id if crate::blocks::is_repeater(id)
+                || id == crate::blocks::WOOD_PLATE
+                || id == crate::blocks::STONE_PLATE
+                || crate::blocks::is_rail(id) =>
+            {
+                solid_below
+            }
+            id if crate::blocks::is_wire(id) => solid_below && below != crate::blocks::GLASS,
+            id if crate::blocks::is_door_bottom(id) => solid_below,
+            id if crate::blocks::is_door_top(id) => {
+                crate::blocks::is_door_bottom(self.get(x, y - 1, z))
+            }
+            crate::blocks::TRAPDOOR => {
+                let v = self.variant_at(x, y, z);
+                let c = crate::blocks::trapdoor_support_cell(x, y, z, v);
+                crate::blocks::is_solid(get(c.0, c.1, c.2))
+            }
+            _ => true,
+        }
+    }
+
+    /// Fase 24: validación de soporte usada por `do_break` para saber qué
+    /// bloques dependientes se romperán al convertir `removed` en AIR.
+    pub fn support_valid_if_removed(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        id: u8,
+        removed: (i32, i32, i32),
+    ) -> bool {
+        self.support_valid_ignoring(x, y, z, id, Some(removed))
+    }
+
+    /// Fase 24: colapso silencioso de dependientes sin soporte alrededor
+    /// de (cx,cy,cz) tras un cambio de bloque. Los drops del jugador los
+    /// recoge `do_break` ANTES de escribir (patrón cactus/caña); aquí solo
+    /// se garantiza que el mundo no deje bloques flotando inválidos.
+    fn collapse_unsupported_around(&mut self, cx: i32, cy: i32, cz: i32) {
+        let mut queue: std::collections::VecDeque<(i32, i32, i32)> =
+            std::collections::VecDeque::new();
+        for &(dx, dy, dz) in &[
+            (1i32, 0i32, 0i32),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ] {
+            queue.push_back((cx + dx, cy + dy, cz + dz));
+        }
+        let mut steps = 0usize;
+        self.support_collapsing = true;
+        while let Some((x, y, z)) = queue.pop_front() {
+            steps += 1;
+            if steps > 1024 || y < 0 || y >= WORLD_HEIGHT as i32 {
+                continue;
+            }
+            let id = self.get(x, y, z);
+            if id == crate::blocks::AIR || !crate::blocks::support_dependent(id) {
+                continue;
+            }
+            if self.support_valid_ignoring(x, y, z, id, None) {
+                continue;
+            }
+            let mut removed = Vec::new();
+            if id == crate::blocks::SUGAR_CANE {
+                let mut yy = y;
+                while self.get(x, yy, z) == crate::blocks::SUGAR_CANE {
+                    removed.push((x, yy, z));
+                    yy += 1;
+                }
+            } else if crate::blocks::is_door_bottom(id) {
+                removed.push((x, y, z));
+                if crate::blocks::is_door_top(self.get(x, y + 1, z)) {
+                    removed.push((x, y + 1, z));
+                }
+            } else if crate::blocks::is_door_top(id) {
+                removed.push((x, y, z));
+            } else {
+                removed.push((x, y, z));
+            }
+            for &(rx, ry, rz) in &removed {
+                if self.get(rx, ry, rz) != crate::blocks::AIR {
+                    self.set(rx, ry, rz, crate::blocks::AIR);
+                }
+                for &(dx, dy, dz) in &[
+                    (1i32, 0i32, 0i32),
+                    (-1, 0, 0),
+                    (0, 1, 0),
+                    (0, -1, 0),
+                    (0, 0, 1),
+                    (0, 0, -1),
+                ] {
+                    queue.push_back((rx + dx, ry + dy, rz + dz));
+                }
+            }
+        }
+        self.support_collapsing = false;
     }
 
     /// Fase 22A (ROADMAP 22A §3.2; wiki Cactus_2011: «found naturally
@@ -2435,6 +2617,7 @@ impl World {
             portal_sweep: false,
             cactus_collapsing: false,
             cactus_pending_drops: Vec::new(),
+            support_collapsing: false,
             dim,
             // Fase 14A: los strongholds solo existen en el Overworld
             // (los pone `from_chunks_dim` con `stronghold_layout`); los

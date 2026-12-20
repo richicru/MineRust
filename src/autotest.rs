@@ -814,7 +814,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     // Cake_2011. Fase 18C: +1 caña de pescar, wiki Fishing_Rod_2011.
     check!(
         "las 117 recetas de fabricación están disponibles (6 básicas + 16 herramientas + 2 de mobs + 1 cubo + 7 de redstone + 6 de raíles/vagonetas/cofre + 1 de fuego + 1 de Nether + 2 de oro + 3 del End + 6 de papel/libro/estantería/lapis/mesa + 2 de brewing/botella + 2 de 16A bow/flecha + 16 de 16B armaduras + 5 de 16C bowl/estofado/Glistering/melón/Bone Meal + 8 de 16E escaleras/losas + 1 de 16F snow block + 1 de 17B jukebox + 6 de 18A azadas/pan + 1 de 18B pastel + 1 de 18C caña + 1 de 18D silla + 2 de 19 Pumpkin Seeds/Jack-O-Lantern + 3 de 20 Fence/Iron Bars/Glass Pane + 1 de 21A escalera + 2 de 21B trampilla/portón + 14 de 22A tintes/cactus)",
-        recipes.len() == 145
+        recipes.len() == 148
     );
 
     // (a) Sin forma: tronco de roble -> 4 tablones (rejilla 2x2 del
@@ -8692,7 +8692,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             // 16B: 116 ítems no-bloque; +8 de 16C +1 de 16D +1 de 16F
             // (Snowball) +11 de 17B (discos) = 137; 18A: +5 azadas +
             // semillas de trigo = 143; 18B: + cubo de leche + pastel
-            // = 145; 18C: + caña + 2 pescados = 148; 18D: + silla = 149.
+            // = 148 (tras 24: +3); 18C: + caña + 2 pescados = 148; 18D: + silla = 149.
             && items::NON_BLOCK_ITEMS == 226
             && (0..16).all(|i| {
                 let (id, _, dur) = items::ARMOR_ITEMS[i];
@@ -8722,7 +8722,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     let recipes22 = crate::crafting::recipes();
     check!(
         "Recetas: 95 disponibles (76 previas + 8 de 16E + 1 de 16F + 1 de 17B + 6 de 18A + 1 de 18B + 1 de 18C + 1 de 18D)",
-        recipes22.len() == 145
+        recipes22.len() == 148
     );
     let mut inv22 = Inventory::new();
     inv22.add(items::LEATHER, 24);
@@ -9489,7 +9489,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     let recipes23 = crafting::recipes();
     check!(
         "16C: las 5 recetas nuevas (Bowl, Mushroom Stew, Glistering Melon, Melon, Bone Meal) — total 117 (76 + 8 de 16E + 1 de 16F + 1 de 17B + 6 de 18A + 1 de 18B + 1 de 18C + 1 de 18D + 2 de 19 + 3 de 20 + 1 de 21A + 2 de 21B + 14 de 22A)",
-        recipes23.len() == 145
+        recipes23.len() == 148
             && ["Bowl", "Mushroom Stew", "Glistering Melon", "Melon", "Bone Meal"]
                 .iter()
                 .all(|n| recipes23.iter().any(|r| r.name == *n))
@@ -10036,7 +10036,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     let recipes25 = crate::crafting::recipes();
     check!(
         "16E: 8 recetas (4 escaleras + 4 losas); sin receta de dobles (total 117 con 16F+17B+18A+18B+18C+18D+19+20+21A+21B+22A)",
-        recipes25.len() == 145
+        recipes25.len() == 148
             && recipes25.iter().filter(|r| r.name.ends_with("Stairs")).count() == 5
             && recipes25.iter().filter(|r| r.name.ends_with("Slab")).count() == 6
             && !recipes25.iter().any(|r| r.name.contains("Double"))
@@ -10784,7 +10784,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     let craft26 = crafting::craft_from_grid(&mut b.craft_grid, 2, &recipes26);
     check!(
         "16F: 100 recetas (86 + 6 de 18A + 1 de 18B + 1 de 18C + 1 de 18D + 2 de 19 + 3 de 20) — 4 Snowballs en 2×2 fabrican 1 Snow Block (wiki Snow_Block)",
-        recipes26.len() == 145 && craft26 == Some((blocks::SNOW_BLOCK as u16, 1))
+        recipes26.len() == 148 && craft26 == Some((blocks::SNOW_BLOCK as u16, 1))
     );
     b.craft_grid = [Slot::EMPTY; 9];
     check!(
@@ -11377,7 +11377,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     );
     check!(
         "17B: receta Jukebox — anillo 3×3 de 8 tablillas + diamante al centro (wiki Jukebox_2011); total 117 (18A: +6, 18B: +1, 18C: +1, 18D: +1, 19: +2, 20: +3, 21A: +1, 21B: +2, 22A: +14)",
-        crafting::recipes().len() == 145
+        crafting::recipes().len() == 148
             && crafting::recipes().iter().any(|r| {
                 r.name == "Jukebox"
                     && r.result == (blocks::JUKEBOX as u16, 1)
@@ -13081,7 +13081,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         .count();
     check!(
         "18C: receta Fishing Rod (3 palos + 2 hilo) — total 100 recetas, crafteo IA OK",
-        crafting::recipes().len() == 145
+        crafting::recipes().len() == 148
             && out.iter().any(|l| l.starts_with("AI> CRAFT OK"))
             && rods == 1
     );
@@ -13214,7 +13214,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     let out = ai_cmd(b, "craft saddle");
     check!(
         "18D: receta — 4 cuero → 1 silla (total 100 recetas, crafteo IA OK)",
-        crafting::recipes().len() == 145
+        crafting::recipes().len() == 148
             && out.iter().any(|l| l.starts_with("AI> CRAFT OK"))
             && saddles_left(b) == 1
     );
@@ -13469,7 +13469,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             && items::icon_index(items::DANDELION) == Some(152)
             && items::icon_index(items::PUMPKIN_SEEDS) == Some(153)
             && textures::ITEM_ICON_ROWS == 57
-            && crafting::recipes().len() == 145
+            && crafting::recipes().len() == 148
             && blocks::light_emission(blocks::JACK_O_LANTERN) == 15
             && blocks::needs_variant(blocks::PUMPKIN)
             && blocks::needs_variant(blocks::JACK_O_LANTERN)
@@ -13536,10 +13536,10 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     b.drops.clear();
     b.player.pos = vec3(120.5, 40.0, 120.5);
     b.player.vel = Vec3::ZERO;
-    b.world.set(119, 39, 119, blocks::GRASS_BLOCK);
+    b.world.set(117, 39, 121, blocks::GRASS_BLOCK);
     let ok_rose = do_place(
         &mut b.world,
-        hit36(119, 39, 119),
+        hit36(117, 39, 121),
         blocks::ROSE,
         &b.player,
         &mut b.inventory,
@@ -13569,7 +13569,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     check!(
         "19: place — rosa sobre hierba OK; rosa sobre piedra y calabaza sin soporte rechazan",
         ok_rose
-            && b.world.get(119, 40, 119) == blocks::ROSE
+            && b.world.get(117, 40, 121) == blocks::ROSE
             && !bad_rose
             && b.world.get(121, 40, 121) == blocks::AIR
             && !bad_pumpkin
@@ -13815,7 +13815,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             .map(|d| d.count as u32)
             .sum()
     };
-    let rose_drop = break_drop(b, 119, 40, 119, items::ROSE);
+    let rose_drop = break_drop(b, 117, 40, 121, items::ROSE);
     let pumpkin_drop = break_drop(b, 122, 40, 122, items::PUMPKIN);
     let jack_drop = break_drop(b, 120, 40, 123, items::JACK_O_LANTERN);
     let stem_drop = break_drop(b, 119, 40, 118, items::PUMPKIN_SEEDS);
@@ -13905,7 +13905,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             && items::GLASS_PANE == 299
             && items::NON_BLOCK_ITEMS == 226
             && textures::ITEM_ICON_ROWS == 57
-            && crafting::recipes().len() == 145
+            && crafting::recipes().len() == 148
     );
     // (b) Definiciones de bloque + propiedades del mundo.
     check!(
@@ -14193,7 +14193,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             && items::LADDER == 300
             && items::NON_BLOCK_ITEMS == 226
             && textures::ITEM_ICON_ROWS == 57
-            && crafting::recipes().len() == 145
+            && crafting::recipes().len() == 148
     );
     // (b) Def del bloque: NO sólida (se atraviesa), no opaca, hardness
     //     0.4 (RELLENO), tool=None (wiki sword; el clon no tiene
@@ -14285,6 +14285,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             }
         }
         for y in 51..61 {
+            b.world.set(141, y, 140, blocks::STONE); // pared de soporte (+X)
             b.world.set(140, y, 140, blocks::LADDER);
         }
         let lp = vec3(140.5, 51.0, 140.5);
@@ -14495,7 +14496,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             && items::FENCE_GATE == 302
             && items::NON_BLOCK_ITEMS == 226
             && textures::ITEM_ICON_ROWS == 57
-            && crafting::recipes().len() == 145
+            && crafting::recipes().len() == 148
     );
     // (b) Defs: trampilla sólida/no opaca/hardness 3.0/Pico; portón
     //     sólido/no opaco/hardness 2.0/sin herramienta; ambos con
@@ -14956,7 +14957,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             && items::ORANGE_DYE == 317
             && items::NON_BLOCK_ITEMS == 226
             && textures::ITEM_ICON_ROWS == 57
-            && crafting::recipes().len() == 145
+            && crafting::recipes().len() == 148
             && crate::mobs::MobKind::ALL.len() == 17
     );
     // (b) Calamar: stats wiki Squid_2011 (infobox + hitbox).
@@ -15543,7 +15544,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             && items::BLACK_WOOL == 332
             && items::NON_BLOCK_ITEMS == 226
             && textures::ITEM_ICON_ROWS == 57
-            && crafting::recipes().len() == 145
+            && crafting::recipes().len() == 148
             && MobKind::ALL.len() == 17
     );
     // (b) Defs de las 15 lanas: sólidas, opacas, placeables, hardness
@@ -16884,9 +16885,9 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             && blocks::CAULDRON == 196
             && items::CLAY_BALL == 351
             && items::CAULDRON == 368
-            && crafting::recipes().len() == 145;
+            && crafting::recipes().len() == 148;
         check!(
-            "43: tablas — BLOCK_COUNT 197, tile::COUNT 141, ATLAS_ROWS 36, NON_BLOCK_ITEMS 226, ITEM_ICON_ROWS 57, 145 recetas",
+            "43: tablas — BLOCK_COUNT 197, tile::COUNT 141, ATLAS_ROWS 36, NON_BLOCK_ITEMS 226, ITEM_ICON_ROWS 57, 148 recetas",
             tablas43
         );
         let recetas43 = crafting::recipes();
@@ -17155,6 +17156,63 @@ pub async fn run(mut b: &mut Boot) -> i32 {
             ang_n43.abs() < 1e-5
                 && (ang_e43 - std::f32::consts::FRAC_PI_2).abs() < 1e-4
                 && clk43
+        );
+        // (i) Fase 24: recetas clásicas que faltaban (cama con cualquier
+        //     lana, semillas de melón, valla de ladrillo del Nether) y
+        //     soporte de bloques (nieve, seta, hierva alta se rompen al
+        //     romper el bloque de debajo).
+        let bed43 = crate::crafting::recipe_for_result(&recetas43, blocks::BED as u16)
+            .map(|r| r.result)
+            == Some((blocks::BED as u16, 1));
+        let ms43 = crate::crafting::recipe_for_result(&recetas43, items::MELON_SEEDS)
+            .map(|r| r.result)
+            == Some((items::MELON_SEEDS, 1));
+        let nbf43 = crate::crafting::recipe_for_result(&recetas43, blocks::NETHER_BRICK_FENCE as u16)
+            .map(|r| r.result)
+            == Some((blocks::NETHER_BRICK_FENCE as u16, 6));
+        let mut bed_grid = [Slot::EMPTY; 9];
+        for c in 0..3 {
+            bed_grid[c] = Slot::of(items::PINK_WOOL, 1);
+            bed_grid[3 + c] = Slot::of(blocks::OAK_PLANKS as u16, 1);
+        }
+        let bed_craft = crate::crafting::craft_from_grid(&mut bed_grid, 3, &recetas43)
+            == Some((blocks::BED as u16, 1));
+        check!(
+            "24: recetas — cama (3 lanas de color + 3 tablones), semillas de melón y valla de ladrillo del Nether",
+            bed43 && ms43 && nbf43 && bed_craft
+        );
+        let (sx, sy, sz) = (ax + 1, 41, az + 1);
+        b.world.set(sx, sy, sz, blocks::STONE);
+        b.world.set(sx, sy + 1, sz, blocks::SNOW_LAYER);
+        b.world.set(sx + 1, sy, sz, blocks::STONE);
+        b.world.set(sx + 1, sy + 1, sz, blocks::MUSHROOM_BROWN);
+        b.world.set(sx + 2, sy, sz, blocks::DIRT);
+        b.world.set(sx + 2, sy + 1, sz, blocks::TALL_GRASS);
+        b.inventory = Inventory::new();
+        for k in 0..3 {
+            let hit = RayHit {
+                block: IVec3::new(sx + k, sy, sz),
+                adjacent: IVec3::new(sx + k, sy + 1, sz),
+            };
+            crate::break_with_tool(
+                &mut b.world,
+                hit,
+                &mut b.drops,
+                &mut b.inventory,
+                0,
+                false,
+                0.5,
+                &mut b.furnaces,
+                &mut b.chests,
+                &mut b.brewing,
+                &mut b.jukeboxes,
+                &mut b.food,
+            );
+        }
+        let support43 = (0..3).all(|k| b.world.get(sx + k, sy + 1, sz) == blocks::AIR);
+        check!(
+            "24: soporte — nieve, seta e hierva alta caen al romper el bloque de debajo",
+            support43
         );
         // Limpieza y mundo fresco para el resto del guion.
         b.drops.clear();

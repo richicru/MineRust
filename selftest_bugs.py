@@ -474,16 +474,21 @@ try:
     # transparentes de esos quads escribían profundidad y tapaban la
     # pared → huecos de cielo (color de fondo) con su silueta.
     # (y < 64 = WORLD_HEIGHT: fuera del mundo `set` devuelve SET ERR.)
-    arena = []
-    for x in range(34, 44):
-        for z in range(35, 47):
-            arena.append((x, 58, z, "stone"))
-    for y in range(59, 64):
-        for z in range(33, 49):
-            arena.append((41, y, z, "stone"))
     flores = [(39, 59, 40, "tall_grass"), (39, 59, 41, "rose"),
               (39, 59, 39, "dandelion"), (40, 59, 40, "tall_grass"),
               (40, 59, 41, "dandelion"), (40, 59, 39, "rose")]
+    # Fase 24: flores y hierba alta se rompen si pierden el sustrato de
+    # hierba/tierra (soporte 1.0) — el suelo bajo ellas es grass_block.
+    suelo_flores = {(x, 58, z) for (x, _, z, _) in flores}
+    arena = []
+    for x in range(34, 44):
+        for z in range(35, 47):
+            arena.append((x, 58, z,
+                          "grass_block" if (x, 58, z) in suelo_flores
+                          else "stone"))
+    for y in range(59, 64):
+        for z in range(33, 49):
+            arena.append((41, y, z, "stone"))
     arena += flores
     for (x, y, z, blk) in arena:
         send("set", x, y, z, blk)
