@@ -95,7 +95,7 @@ incluye ningún recurso de Mojang/Microsoft.
   `ffplay`, `afplay` o PowerShell); `M` silencia/reactiva. Sin assets externos.
 - **Mecánicas**: minería con herramientas y durabilidad, **sigilo** (`Ctrl`:
   velocidad reducida, no caer de bordes, no pisar cultivos), cultivos y
-  agricultura, pesca, clima (lluvia, tormenta, nieve, rayos), ciclo día/noche,
+  agricultura, pesca, **soltar objetos con `Q`** (pila completa con `Ctrl+Q`), clima (lluvia, tormenta, nieve, rayos), ciclo día/noche,
   redstone (cable, antorcha, repetidor, palanca, botón, placas, puerta), raíles y
   vagonetas, **TNT** (mechero o redstone, mecha de 4 s, explosión potencia 4 y
   reacciones en cadena), **gravedad de arena y grava**, **hielo deslizante**
@@ -165,9 +165,9 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **751/751**
-> (730 del juego + 21 de red/cripto), `selftest_bugs.py` **24/24**,
-> `MC_AUTOTEST=1` **903/903** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
+> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **752/752**
+> (731 del juego + 21 de red/cripto), `selftest_bugs.py` **24/24**,
+> `MC_AUTOTEST=1` **905/905** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
 > Las cifras pueden variar al añadir tests.
 
 ## Controles
@@ -184,6 +184,7 @@ incluye ningún recurso de Mojang/Microsoft.
 | Clic derecho | Colocar bloque / interactuar / comer / usar arco / montar o bajar de una vagoneta |
 | Clic central (creativo) | Copiar el bloque apuntado a la ranura seleccionada |
 | `1`–`9` o rueda | Elegir ranura de la hotbar |
+| `Q` / `Ctrl+Q` | Soltar 1 objeto / la pila completa de la ranura seleccionada delante del jugador |
 | `E` | Inventario (en creativo: catálogo con buscador y categorías) / cerrar GUI |
 | `T` | Abrir el chat multijugador (Enter envía · Esc cierra · ↑/↓ historial) |
 | `Ctrl+V` / `Cmd+V` / `Shift+Insert` | Pegar en los campos de texto (IP:puerto, nombre de jugador y nombre de mundo) |
@@ -527,7 +528,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (751 en el último cierre)
+cargo test                 # tests unitarios (752 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 

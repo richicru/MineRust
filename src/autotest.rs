@@ -695,6 +695,72 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     );
     shot(b, "test_inv_drops.png").await;
 
+    // Q / Ctrl+Q (wiki Controls): soltar 1 objeto o la pila completa de la
+    // ranura seleccionada delante del jugador, fuera del radio de recogida
+    // (2 celdas) y con retardo para que sirva también con el inventario lleno.
+    b.inventory = Inventory::new();
+    b.inventory.add(blocks::DIRT as u16, 5);
+    b.slot = 0;
+    b.drops.clear();
+    let pxq = b.player.pos.x.floor() as i32;
+    let pzq = b.player.pos.z.floor() as i32;
+    let q1_ok = crate::drop_selected_item(b, false);
+    let q1 = b.drops.drops.last().copied();
+    let q2_ok = crate::drop_selected_item(b, true);
+    let q2 = b.drops.drops.last().copied();
+    let far_enough = |d: crate::drops::ItemDrop| {
+        let dx = (d.pos.x.floor() as i32 - pxq).abs();
+        let dz = (d.pos.z.floor() as i32 - pzq).abs();
+        (dx > 1 || dz > 1) && d.pickup_delay > 0.0
+    };
+    check!(
+        "Q suelta 1 objeto y Ctrl+Q la pila completa delante (fuera del radio 3x3, conserva retardo); la ranura queda vacía",
+        q1_ok
+            && q2_ok
+            && b.drops.len() == 2
+            && b.inventory.get(0).is_empty()
+            && q1.map_or(false, |d| d.item == blocks::DIRT as u16 && d.count == 1 && far_enough(d))
+            && q2.map_or(false, |d| d.item == blocks::DIRT as u16 && d.count == 4 && far_enough(d))
+    );
+    // Inventario lleno + drop en contacto: no se transfiere nada, así que
+    // `drops.update` no debe devolver picked (el bucle de sonido de pickup
+    // que quedaba sonando al reconectar) ni encolar recogidas al servidor.
+    b.inventory = Inventory::new();
+    for s in b.inventory.slots.iter_mut() {
+        *s = crate::inventory::Slot::of(blocks::DIRT as u16, 64);
+    }
+    b.drops.clear();
+    let pp = b.player.pos;
+    b.drops.insert_net_drop(crate::drops::ItemDrop {
+        pos: vec3(pp.x + 0.2, pp.y + 0.9, pp.z),
+        vel: Vec3::ZERO,
+        item: blocks::DIRT as u16,
+        count: 10,
+        dur: 0,
+        ench: 0,
+        age: 0.0,
+        dim: crate::world::Dim::Overworld,
+        pickup_delay: 0.0,
+        net_id: 77,
+    });
+    let mut claimed_any = false;
+    for _ in 0..30 {
+        claimed_any |= !b
+            .drops
+            .update(&b.world, &b.player, &mut b.inventory, 1.0 / 60.0)
+            .is_empty();
+    }
+    check!(
+        "inventario lleno + drop en contacto: no se reclama pickup ni se encola al servidor (sin sonido en bucle)",
+        !claimed_any
+            && b.drops.len() == 1
+            && b.drops.drops[0].count == 10
+            && b.drops.net_picked.is_empty()
+            && b.inventory.count_of(blocks::DIRT as u16) == 36 * 64
+    );
+    b.drops.clear();
+    b.inventory = Inventory::new();
+
     // Operaciones de ratón del inventario (lógica pura de inventory.rs).
     b.inventory = Inventory::new();
     b.inventory.add(blocks::DIRT as u16, 7);

@@ -13,6 +13,7 @@
 //!     Fase 5; sobre un Furnace: abre su GUI de fundición, Fase 7) o
 //!     COMER si llevas comida en la mano (Fase 9; wiki Food)
 //!   - 1-9 o rueda del ratón: seleccionar ranura (hotbar)
+//!   - Q: soltar 1 objeto de la ranura seleccionada (Ctrl+Q: pila completa)
 //!   - E: abrir/cerrar el inventario (Fase 4: drops + 36 ranuras +
 //!     rejilla de fabricación 2x2, Fase 5)
 //!   - F: activar/desactivar vuelo (creativo) | Shift: correr
@@ -4159,6 +4160,19 @@ fn apply_net_world_state(boot: &mut Boot) {
     boot.mp_pvp = ws.pvp;
 }
 
+/// ¿La pantalla actual está editando texto y consume `get_char_pressed()`
+/// en este frame? Fuera de estos casos el bucle drena la cola de caracteres
+/// al final del frame para que WASD/teclas de juego no se acumulen y
+/// aparezcan de golpe en el campo de IP/nombre/contraseña al reconectar.
+fn text_input_active(boot: &Boot) -> bool {
+    match boot.screen {
+        menu::Screen::Multiplayer | menu::Screen::WorldName => true,
+        menu::Screen::Playing => boot.chat_open && boot.net.is_connected(),
+        menu::Screen::Inventory => boot.creative_search_focused,
+        _ => false,
+    }
+}
+
 /// Entrada del chat multijugador en partida: T abre, Enter envía, Esc
 /// cierra, ↑/↓/RePág/AvPág recorren el historial; Ctrl+V/Cmd+V/Shift+Insert
 /// pegan. Mientras está abierto, el resto de entradas de juego se bloquean.
@@ -6835,6 +6849,16 @@ async fn main() {
                     }
                 }
             } else {
+                // Q (wiki Controls): soltar 1 objeto de la ranura
+                // seleccionada; Ctrl+Q suelta la pila completa. Se lanza
+                // 2 celdas delante (fuera del radio de recogida) con un
+                // pequeño retardo para que sea útil incluso con el
+                // inventario lleno.
+                if !boot.chat_open && is_key_pressed(KeyCode::Q) {
+                    let whole_stack = is_key_down(KeyCode::LeftControl)
+                        || is_key_down(KeyCode::RightControl);
+                    drop_selected_item(&mut boot, whole_stack);
+                }
                 // Fase 9 (wiki Exhaustion): el movimiento esprintado, los
                 // saltos y el daño recibido acumulan agotamiento. Valores
                 // de la época 1.0: esprint 0.1/m, salto 0.2, salto
@@ -7765,6 +7789,14 @@ async fn main() {
             // confirmación (el comando IA `menu play` no pasa por aquí) ---
             let action = menu::interactive_menu_step(&mut boot);
             menu::apply_action(&mut boot, action, &mut quit);
+        }
+
+        // Cola de caracteres de macroquad: si la pantalla actual no edita
+        // texto, se descarta lo tecleado en este frame (movimiento WASD,
+        // atajos, etc.). Sin esto se acumulaba durante la partida y al
+        // volver a Multijugador se volcaba entera en el campo de IP.
+        if !text_input_active(&boot) {
+            while get_char_pressed().is_some() {}
         }
 
         // --- Hornos (Fase 7): 20 ticks de juego por segundo; solo con el
@@ -9828,6 +9860,67 @@ fn push_carts(boot: &mut Boot, dt: f32) {
             }
         }
     }
+}
+
+/// Retardo de recogida de un objeto lanzado con Q (0,5 s): evita que el
+/// propio jugador lo recupere al instante.
+pub const THROW_DROP_PICKUP_DELAY: f32 = 0.5;
+
+/// Posición a 2 celdas de distancia en la dirección cardinal dominante de
+/// la mirada: queda fuera del radio de recogida por contacto (3×3 celdas)
+/// para poder soltar objetos aunque el inventario esté lleno.
+fn throw_drop_pos(player: &Player) -> Vec3 {
+    let f = player.horizontal_forward();
+    let (mut dx, mut dz) = if f.x.abs() >= f.z.abs() {
+        (if f.x >= 0.0 { 2 } else { -2 }, 0)
+    } else {
+        (0, if f.z >= 0.0 { 2 } else { -2 })
+    };
+    let px = player.pos.x.floor() as i32;
+    let pz = player.pos.z.floor() as i32;
+    let wx = crate::world::WORLD_SIZE_X as i32;
+    let wz = crate::world::WORLD_SIZE_Z as i32;
+    if px + dx < 0 || px + dx >= wx {
+        dx = if px < wx / 2 { 2 } else { -2 };
+    }
+    if pz + dz < 0 || pz + dz >= wz {
+        dz = if pz < wz / 2 { 2 } else { -2 };
+    }
+    vec3(
+        px as f32 + dx as f32 + 0.5,
+        player.eye_pos().y - 0.35,
+        pz as f32 + dz as f32 + 0.5,
+    )
+}
+
+/// Suelta con Q uno o toda la pila de la ranura seleccionada (conservando
+/// durabilidad y encantamientos) como drop delante del jugador. Devuelve
+/// true si había algo que soltar. En multijugador pasa por la cola de
+/// altas del servidor como cualquier drop local.
+pub fn drop_selected_item(boot: &mut Boot, whole_stack: bool) -> bool {
+    if boot.player.dead {
+        return false;
+    }
+    let slot = boot.slot.min(crate::inventory::SLOTS - 1);
+    let s = boot.inventory.get(slot);
+    if s.is_empty() || s.item == 0 || s.count == 0 {
+        return false;
+    }
+    let want = if whole_stack { s.count } else { 1 };
+    let removed = boot.inventory.remove(slot, want);
+    if removed == 0 {
+        return false;
+    }
+    let pos = throw_drop_pos(&boot.player);
+    boot.drops.spawn_full_delayed(
+        pos,
+        s.item,
+        removed,
+        s.dur,
+        s.ench,
+        THROW_DROP_PICKUP_DELAY,
+    );
+    true
 }
 
 /// Devuelve la pila del cursor al inventario; lo que no cupo se tira al

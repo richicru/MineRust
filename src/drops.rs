@@ -269,9 +269,6 @@ impl DropManager {
             // jugador —yace donde cayó—; se recoge cuando la caja del
             // jugador toca la caja del ítem).
             if d.pickup_delay <= 0.0 && Self::touches_player(d.pos, player) {
-                // Fase 17D: el contacto cuenta como recogida para los
-                // logros (aunque el inventario solo trague una parte).
-                picked.push(d.item);
                 // Recogida: añadir al inventario conservando la
                 // durabilidad de las herramientas (Fase 6) y sus
                 // encantamientos (Fase 15A).
@@ -281,17 +278,30 @@ impl DropManager {
                     dur: d.dur,
                     ench: d.ench,
                 });
-                if d.net_id != 0 && left < d.count {
-                    self.net_picked.push((d.net_id, left));
+                let moved = left < d.count;
+                if moved {
+                    // Fase 17D: el contacto cuenta como recogida para los
+                    // logros (aunque el inventario solo trague una parte).
+                    // Solo si de verdad se transfirió algo: con el
+                    // inventario lleno NO se reclama recogida (antes se
+                    // repetía el sonido de pickup cada frame sin fin).
+                    picked.push(d.item);
+                    if d.net_id != 0 {
+                        self.net_picked.push((d.net_id, left));
+                    }
                 }
                 if left == 0 {
                     self.drops.remove(i);
                     continue;
                 }
-                d.count = left;
-                self.drops[i] = d;
-                i += 1;
-                continue;
+                if moved {
+                    d.count = left;
+                    self.drops[i] = d;
+                    i += 1;
+                    continue;
+                }
+                // Nada cupo: el drop sigue en el suelo y conserva su
+                // física normal (sin sonido ni acción de red).
             }
 
             // Física: gravedad + colisión sencilla con el terreno.
@@ -562,6 +572,70 @@ mod tests {
         assert_eq!(dm.len(), 1);
         assert_eq!(dm.drops[0].count, 100);
         assert_eq!(inv.count_of(blocks::DIRT as u16), 36 * 64);
+    }
+
+    #[test]
+    fn full_inventory_does_not_repeat_pickup_claims() {
+        let w = test_world();
+        let p = player_at(4.5, 21.0, 4.5);
+        let mut inv = Inventory::new();
+        for s in inv.slots.iter_mut() {
+            *s = Slot {
+                item: blocks::DIRT as u16,
+                count: 64,
+                dur: 0,
+                ench: 0,
+            };
+        }
+        let mut dm = DropManager::new();
+        dm.insert_net_drop(ItemDrop {
+            pos: vec3(4.7, 21.5, 4.5),
+            vel: Vec3::ZERO,
+            item: blocks::DIRT as u16,
+            count: 10,
+            dur: 0,
+            ench: 0,
+            age: 0.0,
+            dim: crate::world::Dim::Overworld,
+            pickup_delay: 0.0,
+            net_id: 77,
+        });
+        // Inventario lleno: no se recoge nada, no se reclama pickup (que
+        // dispararía el sonido en bucle) y no se envía recogida al servidor.
+        for _ in 0..10 {
+            let got = dm.update(&w, &p, &mut inv, 1.0 / 60.0);
+            assert!(got.is_empty(), "inventario lleno no debe sonar pickup");
+        }
+        assert_eq!(dm.len(), 1);
+        assert_eq!(dm.drops[0].count, 10);
+        assert!(dm.net_picked.is_empty());
+
+        // Recogida parcial real: solo se reclama lo transferido, y tras
+        // llenarse la última pila deja de reclamar/sonar.
+        let mut inv = Inventory::new();
+        for s in inv.slots.iter_mut() {
+            *s = Slot {
+                item: blocks::STONE as u16,
+                count: 64,
+                dur: 0,
+                ench: 0,
+            };
+        }
+        inv.slots[0] = Slot {
+            item: blocks::DIRT as u16,
+            count: 60,
+            dur: 0,
+            ench: 0,
+        };
+        let got = dm.update(&w, &p, &mut inv, 1.0 / 60.0);
+        assert_eq!(got, vec![blocks::DIRT as u16]);
+        assert_eq!(dm.drops[0].count, 6);
+        assert_eq!(dm.net_picked, vec![(77, 6)]);
+        dm.net_picked.clear();
+        let got2 = dm.update(&w, &p, &mut inv, 1.0 / 60.0);
+        assert!(got2.is_empty(), "pila llena: sin sonido repetido");
+        assert!(dm.net_picked.is_empty());
+        assert_eq!(dm.drops[0].count, 6);
     }
 
     #[test]
