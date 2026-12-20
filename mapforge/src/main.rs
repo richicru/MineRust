@@ -24,6 +24,9 @@ Uso:
   mapforge info <mapa.mcworld>
   mapforge preview <mapa.mcworld> <vista.png> [--view top|front|side] [--scale 3]
 
+Mapa plano vacío:
+  mapforge blank --out <mapa.mcworld> [--name "Mi mapa"] [--seed 1337]
+
 Generar una construcción:
   mapforge colosseum [--out <mapa.mcworld> | --into <mapa.mcworld>] [--structure <s.mcstruct>]
                      [--width 170] [--bays 60] [--name "Coliseo"] [--seed 1337] [--at x,y,z]
@@ -38,6 +41,7 @@ Generar una construcción:
 
 Editar un mapa existente:
   mapforge place <mapa.mcworld> <estructura.mcstruct> <x> <y> <z>
+  mapforge spawn <mapa.mcworld> <x> <y> <z> [yaw_grados]
   mapforge set   <mapa.mcworld> <x> <y> <z> <bloque>
   mapforge fill  <mapa.mcworld> <x1> <y1> <z1> <x2> <y2> <z2> <bloque>
   mapforge extract <mapa.mcworld> <x1> <y1> <z1> <x2> <y2> <z2> <salida.mcstruct> [--name N]
@@ -438,6 +442,44 @@ fn cmd_preview(args: &ArgParser) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_blank(args: &ArgParser) -> Result<(), String> {
+    let out = args
+        .val("out")
+        .ok_or_else(|| "blank requiere --out <mapa.mcworld>".to_string())?;
+    let name = args.val("name").unwrap_or("Mundo");
+    let seed = parse_u32_opt(args, "seed", 1337)?;
+    let map = MapDoc::new_flat(name, seed);
+    map.save(out)?;
+    println!(
+        "Mapa plano creado: {} — 192×192×128, suelo en y=4, construye desde y=5, spawn (96.5,5.0,168.5), nombre «{}»",
+        out, name
+    );
+    Ok(())
+}
+
+fn cmd_spawn(args: &ArgParser) -> Result<(), String> {
+    if args.pos.len() < 4 {
+        return Err("spawn requiere <mapa.mcworld> <x> <y> <z> [yaw_grados]".into());
+    }
+    let path = &args.pos[0];
+    let x: f32 = args.pos[1].parse().map_err(|_| "x inválida")?;
+    let y: f32 = args.pos[2].parse().map_err(|_| "y inválida")?;
+    let z: f32 = args.pos[3].parse().map_err(|_| "z inválida")?;
+    let yaw_deg: f32 = if args.pos.len() >= 5 {
+        args.pos[4].parse().map_err(|_| "yaw inválido")?
+    } else {
+        0.0
+    };
+    let mut map = MapDoc::load(path)?;
+    map.set_spawn(x, y, z, yaw_deg.to_radians(), 0.0);
+    map.save(path)?;
+    println!(
+        "Spawn de {} fijado en ({:.2},{:.2},{:.2}) yaw {:.1}° (mirando al norte con yaw 0)",
+        path, x, y, z, yaw_deg
+    );
+    Ok(())
+}
+
 fn cmd_place(args: &ArgParser) -> Result<(), String> {
     if args.pos.len() < 5 {
         return Err("place requiere <mapa.mcworld> <estructura.mcstruct> <x> <y> <z>".into());
@@ -546,6 +588,8 @@ fn run(args: &[String]) -> Result<(), String> {
         "model" => cmd_model(&p),
         "photo" => cmd_photo(&p),
         "colosseum" => cmd_colosseum(&p),
+        "blank" => cmd_blank(&p),
+        "spawn" => cmd_spawn(&p),
         "place" => cmd_place(&p),
         "set" => cmd_set(&p),
         "fill" => cmd_fill(&p),

@@ -68,7 +68,85 @@ $BIN info coliseo.mcworld
 
 # Catálogo de bloques aceptados (nombre o ID 0..196)
 $BIN list-blocks
+
+# Mapa plano vacío (suelo en y=4, construye desde y=5) y spawn manual
+$BIN blank --out mapa.mcworld --name "Mi mapa"
+$BIN spawn mapa.mcworld 96.5 5 168.5 0
 ```
+
+## Importar construcciones de Minecraft (`mc_import.py`)
+
+`mapforge/mc_import.py` es un script Python 3 **solo con biblioteca estándar**
+(sin `pip`, sin dependencias) que convierte construcciones/modelos de
+Minecraft a MineRust pasando por el formato `.mcstruct` de MapForge o
+generando/actualizando directamente un `.mcworld`.
+
+Formatos de entrada soportados:
+
+| Formato | Origen habitual | Notas |
+|---|---|---|
+| `.schematic` | MCEdit / WorldEdit clásico | IDs numéricos + `Data` + `AddBlocks` |
+| `.schem` | WorldEdit moderno (Sponge v1, v2 y v3) | Paleta con nombres/estados (incluye propiedades `[half=…]`) |
+| `.nbt` | Structure Block / data packs / `/structure` | Estructura vanilla con `size`, `palette`, `blocks` |
+| `.litematic` | Litematica | Regiones, paleta y `BlockStates` empaquetados (incluye cruce de longs) |
+
+Ejemplos:
+
+```bash
+# Guardar como estructura reutilizable
+python3 mapforge/mc_import.py castillo.schem --out castillo.mcstruct
+
+# Crear un mapa plano nuevo 192×192×128 con la construcción centrada y el spawn fuera
+python3 mapforge/mc_import.py castillo.schem --out castillo.mcworld --name "Castillo"
+
+# Insertar en un mapa existente en una esquina mínima concreta (sin borrar aire)
+python3 mapforge/mc_import.py torre.schematic --map mundo.mcworld --at 20,5,30
+
+# Guardar además .mcstruct, girar/espejar y recortar aire sobrante
+python3 mapforge/mc_import.py casa.litematic --out casa.mcworld --structure casa.mcstruct \
+    --rotate 90 --mirror x --trim --name "Casa girada"
+```
+
+Opciones útiles:
+
+- `--out archivo.mcstruct` guarda la estructura; `--out archivo.mcworld` crea
+  el mapa con `mapforge blank`, coloca la construcción con `place`, fija un
+  spawn exterior con `spawn` y conserva el formato MCBS v26.
+- `--map mapa.mcworld` inserta la construcción en un mapa existente (con
+  `--at x,y,z` o centrada por defecto). MapForge omite las celdas AIR para no
+  destruir el terreno existente.
+- `--rotate 0|90|180|270` y `--mirror x|z` transforman la construcción;
+  `--trim` recorta el aire sobrante.
+- `--structure archivo.mcstruct` guarda además una copia reutilizable.
+- `--strict` aborta si aparece un bloque sin equivalencia; sin `--strict` se
+  usa `--fallback` (por defecto `stone`) y se muestra un informe con los
+  bloques exactos, aproximados y desconocidos.
+- Si la construcción no cabe en 192×192×128, el script da un error claro y
+  propone guardarla solo como `.mcstruct` o recortar la región.
+
+Mapeo de bloques: se traduce la paleta de Minecraft a los bloques reales de
+MineRust 1.0 (piedra, ladrillos de piedra con musgo/agrietados, arenisca,
+ladrillos, arcilla, maderas, cristal, lanas de colores, puertas, escaleras,
+losas, raíles, redstone, bloques del Nether/End, etc.). Los bloques que no
+existen en MineRust se aproximan al bloque más parecido (por ejemplo granito →
+piedra, hormigón de color → lana del color, cuarzo → arenisca, piedra del
+End/obsidiana según el caso). Se conservan las mitades inferior/superior de
+puertas y el estado abierto/cerrado; la orientación de escaleras/losas y
+estados complejos no se exportan como variantes de bloque (MapForge guarda
+bloques, no estados).
+
+Para exportar desde Minecraft: con WorldEdit selecciona la región (`//pos1`,
+`//pos2`), cópiala y guárdala con `//schem save nombre` (genera `.schem` o
+`.schematic`); con Litematica guarda un `.litematic`; o con un Structure Block
+guarda un `.nbt` en `saves/<mundo>/generated/<namespace>/structures/`.
+**No se leen directamente mundos completos `.mca` ni `.mcstructure` de
+Bedrock** (little-endian): exporta la zona como esquema con WorldEdit o
+Litematica y luego impórtala.
+
+El script busca automáticamente el binario MapForge en
+`mapforge/target/release/mapforge`, `mapforge/target/debug/mapforge`, o en
+`PATH`; también puedes indicar `MAPFORGE_BIN=/ruta/mapforge`. Para generar
+solo `.mcstruct` no necesita el binario compilado.
 
 ## Opciones principales
 
@@ -131,4 +209,5 @@ por defecto 60, 24..96). Se genera con suelo en `y=4`, construcción desde
 
 ```bash
 cargo test --manifest-path mapforge/Cargo.toml
+python3 mapforge/test_mc_import.py
 ```

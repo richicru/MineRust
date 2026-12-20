@@ -185,8 +185,8 @@ incluye ningún recurso de Mojang/Microsoft.
 
 > Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **758/758**
 > (734 del juego + 24 de red/cripto), `selftest_bugs.py` **24/24**,
-> `MC_AUTOTEST=1` **905/905**, `ai_probe.py` **869/869** y MapForge
-> `cargo test` **10/10** (ver [Pruebas](#pruebas)).
+> `MC_AUTOTEST=1` **905/905**, `ai_probe.py` **869/869**, MapForge
+> `cargo test` **10/10** e importador Minecraft **6/6** (ver [Pruebas](#pruebas)).
 > Las cifras pueden variar al añadir tests.
 
 ## Controles
@@ -503,8 +503,15 @@ grandes y coherentes, sin cargar el juego:
   elíptico con tres pisos de arcos, ático, pilastras, cornisas, ambulatorio,
   graderío escalonado, pasillos radiales y arena; se genera en un mapa
   192×192×128 en segundos.
-- **Editor**: `set`, `fill`, `place` (estructuras `.mcstruct`), `extract`,
-  `info` y `preview` (PNG de planta / alzado frontal / lateral).
+- **Importador de Minecraft (`mapforge/mc_import.py`)**: script Python 3 solo
+  con biblioteca estándar que convierte construcciones exportadas de Minecraft
+  (`.schematic`, `.schem` Sponge v1/v2/v3, estructuras vanilla `.nbt` y
+  `.litematic`) a `.mcstruct`/`.mcworld`, con mapeo a los bloques de MineRust,
+  informe de bloques aproximados/desconocidos, rotación/espejo/recorte y
+  colocación en mapas nuevos (`--out`) o existentes (`--map`, `--at`).
+- **Editor**: `blank`, `set`, `fill`, `place` (estructuras `.mcstruct`),
+  `spawn`, `extract`, `info` y `preview` (PNG de planta / alzado frontal /
+  lateral).
 
 ```bash
 cargo build --release --manifest-path mapforge/Cargo.toml
@@ -518,6 +525,11 @@ $BIN place coliseo.mcworld estructura.mcstruct 10 5 30
 $BIN fill coliseo.mcworld 96 80 96 96 82 96 "Stone Brick"
 $BIN set coliseo.mcworld 96 90 96 Air
 $BIN info coliseo.mcworld
+
+# Importar una construcción de Minecraft (WorldEdit .schem/.schematic,
+# estructura vanilla .nbt o Litematica .litematic)
+python3 mapforge/mc_import.py castillo.schem --out castillo.mcworld --name "Castillo"
+python3 mapforge/mc_import.py torre.schematic --map castillo.mcworld --at 20,5,30
 ```
 
 Los mapas generados se abren directamente con **Continuar** / **Mundos
@@ -592,6 +604,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ```bash
 cargo test                 # tests unitarios (758 en el último cierre: 734 juego + 24 red)
 cargo test --manifest-path mapforge/Cargo.toml   # MapForge (10 tests)
+python3 mapforge/test_mc_import.py               # importador Minecraft (6 tests)
 cargo build --release      # binario optimizado del juego
 cargo build --release --manifest-path mapforge/Cargo.toml   # binario MapForge
 ```
