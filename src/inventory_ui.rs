@@ -516,14 +516,14 @@ pub fn draw_inventory(boot: &crate::Boot) {
     draw_craft_area(boot, &cells, out, &boot.craft_grid, 2);
     // Corrección C1: «Fabricación» con tilde (el resto de la UI las usa).
     let label = "Fabricación 2x2";
-    let lw = measure_text(label, None, 15, 1.0).width;
+    let lw = measure_text(label, None, 17, 1.0).width;
     let grid_cx = cells[0].x + (2.0 * INV_SLOT + INV_GAP) / 2.0;
     draw_text(
         label,
         grid_cx - lw / 2.0,
         cells[0].y - 8.0,
-        15.0,
-        Color::new(1.0, 1.0, 1.0, 0.6),
+        17.0,
+        Color::new(0.96, 0.98, 1.0, 1.0),
     );
 
     // Nombre del ítem bajo el cursor (wiki: al pasar el ratón se ve el nombre).
@@ -550,8 +550,8 @@ pub fn draw_inventory(boot: &crate::Boot) {
         None
     }) {
         let name = items::name(item);
-        let nw = measure_text(name, None, 18, 1.0).width;
-        draw_text(name, (sw - nw) / 2.0, rects[0].y - 22.0, 18.0, WHITE);
+        let nw = measure_text(name, None, 20, 1.0).width;
+        draw_text(name, (sw - nw) / 2.0, rects[0].y - 24.0, 20.0, WHITE);
     }
 
     // Pila que lleva el ratón (encima de todo).
@@ -559,13 +559,15 @@ pub fn draw_inventory(boot: &crate::Boot) {
 
     // Ayuda.
     let hint = "Clic izq: coger/dejar/intercambiar · Clic der: mitad/1 unidad · E o Esc: cerrar";
-    let hw = measure_text(hint, None, 15, 1.0).width;
+    let hw = measure_text(hint, None, 16, 1.0).width;
+    let hy = sh - 10.0;
+    draw_rectangle((sw - hw) / 2.0 - 10.0, hy - 14.0, hw + 20.0, 22.0, Color::new(0.0, 0.0, 0.0, 0.72));
     draw_text(
         hint,
         (sw - hw) / 2.0,
-        sh - 8.0,
-        15.0,
-        Color::new(1.0, 1.0, 1.0, 0.55),
+        hy,
+        16.0,
+        Color::new(0.98, 0.99, 1.0, 1.0),
     );
 }
 
@@ -579,8 +581,8 @@ pub fn draw_creative_inventory(boot: &crate::Boot) {
 
     // Título.
     let title = "Inventario creativo";
-    let tw = measure_text(title, None, 32, 1.0).width;
-    draw_text(title, (sw - tw) / 2.0, 36.0, 32.0, WHITE);
+    let tw = measure_text(title, None, 36, 1.0).width;
+    draw_text(title, (sw - tw) / 2.0, 38.0, 36.0, WHITE);
 
     // Cuadro de búsqueda.
     draw_rectangle(
@@ -609,7 +611,7 @@ pub fn draw_creative_inventory(boot: &crate::Boot) {
         } else {
             (
                 "Buscar... (haz clic aquí para escribir)".to_string(),
-                Color::new(0.65, 0.65, 0.7, 1.0),
+                Color::new(0.82, 0.85, 0.92, 1.0),
             )
         }
     } else {
@@ -625,8 +627,8 @@ pub fn draw_creative_inventory(boot: &crate::Boot) {
     draw_text(
         &search_txt,
         lay.search.x + 8.0,
-        lay.search.y + 21.0,
-        18.0,
+        lay.search.y + 22.0,
+        20.0,
         search_col,
     );
 
@@ -646,12 +648,12 @@ pub fn draw_creative_inventory(boot: &crate::Boot) {
             draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, WHITE);
         }
         let label = cat.label();
-        let lw = measure_text(label, None, 15, 1.0).width;
+        let lw = measure_text(label, None, 16, 1.0).width;
         draw_text(
             label,
             r.x + (r.w - lw) / 2.0,
-            r.y + 20.0,
-            15.0,
+            r.y + 21.0,
+            16.0,
             WHITE,
         );
     }
@@ -676,8 +678,8 @@ pub fn draw_creative_inventory(boot: &crate::Boot) {
             msg,
             (sw - mw) / 2.0,
             lay.grid_y + 130.0,
-            22.0,
-            Color::new(1.0, 1.0, 1.0, 0.7),
+            24.0,
+            Color::new(0.96, 0.97, 1.0, 1.0),
         );
     }
 
@@ -706,13 +708,13 @@ pub fn draw_creative_inventory(boot: &crate::Boot) {
         );
     }
     let info = format!("Página {} / {} · {} ítems", page + 1, pages, all.len());
-    let iw = measure_text(&info, None, 16, 1.0).width;
+    let iw = measure_text(&info, None, 18, 1.0).width;
     draw_text(
         &info,
         (sw - iw) / 2.0,
         lay.page_y,
-        16.0,
-        Color::new(0.8, 0.85, 0.9, 1.0),
+        18.0,
+        Color::new(0.93, 0.96, 1.0, 1.0),
     );
 
     // Hotbar (9 ranuras inferiores) con la selección actual.
@@ -724,13 +726,13 @@ pub fn draw_creative_inventory(boot: &crate::Boot) {
         }
     }
     let hb = "Haz clic en un ítem del catálogo (pila completa) y luego en una ranura de la hotbar";
-    let hw = measure_text(hb, None, 15, 1.0).width;
+    let hw = measure_text(hb, None, 16, 1.0).width;
     draw_text(
         hb,
         (sw - hw) / 2.0,
         lay.hotbar_y - 12.0,
-        15.0,
-        Color::new(1.0, 1.0, 1.0, 0.65),
+        16.0,
+        Color::new(0.96, 0.98, 1.0, 1.0),
     );
 
     // Nombre del ítem bajo el ratón o del cursor.
@@ -757,12 +759,12 @@ pub fn draw_creative_inventory(boot: &crate::Boot) {
     });
     if let Some(item) = shown {
         let name = items::name(item);
-        let nw = measure_text(name, None, 18, 1.0).width;
+        let nw = measure_text(name, None, 20, 1.0).width;
         draw_text(
             name,
             (sw - nw) / 2.0,
-            lay.grid_y - 12.0,
-            18.0,
+            lay.grid_y - 14.0,
+            20.0,
             WHITE,
         );
     }
@@ -770,13 +772,15 @@ pub fn draw_creative_inventory(boot: &crate::Boot) {
     draw_cursor_stack(boot);
 
     let hint = "Clic izq: coger pila · Clic der: coger 1 · Clic en hotbar: colocar/coger · E o Esc: cerrar";
-    let hint_w = measure_text(hint, None, 15, 1.0).width;
+    let hint_w = measure_text(hint, None, 16, 1.0).width;
+    let hy = sh - 10.0;
+    draw_rectangle((sw - hint_w) / 2.0 - 10.0, hy - 14.0, hint_w + 20.0, 22.0, Color::new(0.0, 0.0, 0.0, 0.72));
     draw_text(
         hint,
         (sw - hint_w) / 2.0,
-        sh - 8.0,
-        15.0,
-        Color::new(1.0, 1.0, 1.0, 0.55),
+        hy,
+        16.0,
+        Color::new(0.98, 0.99, 1.0, 1.0),
     );
 }
 
@@ -939,13 +943,15 @@ pub fn draw_crafting_table(boot: &crate::Boot) {
 
     // Ayuda.
     let hint = "Coloca ingredientes en la rejilla y clic en el resultado para fabricar · E o Esc: cerrar";
-    let hw = measure_text(hint, None, 15, 1.0).width;
+    let hw = measure_text(hint, None, 16, 1.0).width;
+    let hy = sh - 10.0;
+    draw_rectangle((sw - hw) / 2.0 - 10.0, hy - 14.0, hw + 20.0, 22.0, Color::new(0.0, 0.0, 0.0, 0.72));
     draw_text(
         hint,
         (sw - hw) / 2.0,
-        sh - 8.0,
-        15.0,
-        Color::new(1.0, 1.0, 1.0, 0.55),
+        hy,
+        16.0,
+        Color::new(0.98, 0.99, 1.0, 1.0),
     );
 }
 
@@ -958,13 +964,13 @@ fn draw_armor_slots(boot: &crate::Boot, rects: &[Rect; 4]) {
     for (i, r) in rects.iter().enumerate() {
         draw_slot_rect(*r);
         draw_slot_content(boot, boot.player.armor[i], *r, INV_SLOT - 10.0);
-        let lw = measure_text(labels[i], None, 13, 1.0).width;
+        let lw = measure_text(labels[i], None, 16, 1.0).width;
         draw_text(
             labels[i],
             r.x - 8.0 - lw,
             r.y + r.h / 2.0 - 6.0,
-            13.0,
-            Color::new(1.0, 1.0, 1.0, 0.55),
+            16.0,
+            Color::new(0.96, 0.98, 1.0, 1.0),
         );
     }
 }
@@ -1242,13 +1248,15 @@ pub fn draw_furnace(boot: &crate::Boot) {
     // inventario (Coal/Stick/Oak Planks), sin mezclar «Carbón/Palo» en
     // español con «Oak Planks» en inglés en la misma lista.
     let hint = "Entrada: qué fundir · Combustible: Coal/Stick/Oak Planks · Salida: resultado · E o Esc: cerrar";
-    let hw = measure_text(hint, None, 15, 1.0).width;
+    let hw = measure_text(hint, None, 16, 1.0).width;
+    let hy = sh - 10.0;
+    draw_rectangle((sw - hw) / 2.0 - 10.0, hy - 14.0, hw + 20.0, 22.0, Color::new(0.0, 0.0, 0.0, 0.72));
     draw_text(
         hint,
         (sw - hw) / 2.0,
-        sh - 8.0,
-        15.0,
-        Color::new(1.0, 1.0, 1.0, 0.55),
+        hy,
+        16.0,
+        Color::new(0.98, 0.99, 1.0, 1.0),
     );
 }
 
@@ -1478,13 +1486,15 @@ pub fn draw_brewing(boot: &crate::Boot) {
 
     // Ayuda.
     let hint = "Arriba: reactivo · Abajo: 3 botellas · E o Esc: cerrar";
-    let hw = measure_text(hint, None, 15, 1.0).width;
+    let hw = measure_text(hint, None, 16, 1.0).width;
+    let hy = sh - 10.0;
+    draw_rectangle((sw - hw) / 2.0 - 10.0, hy - 14.0, hw + 20.0, 22.0, Color::new(0.0, 0.0, 0.0, 0.72));
     draw_text(
         hint,
         (sw - hw) / 2.0,
-        sh - 8.0,
-        15.0,
-        Color::new(1.0, 1.0, 1.0, 0.55),
+        hy,
+        16.0,
+        Color::new(0.98, 0.99, 1.0, 1.0),
     );
 }
 
@@ -1634,13 +1644,15 @@ pub fn draw_chest(boot: &crate::Boot) {
 
     // Ayuda.
     let hint = "Cofre: 27 ranuras · clic izq coger/dejar · clic der mitad/1 unidad · E o Esc: cerrar";
-    let hw = measure_text(hint, None, 15, 1.0).width;
+    let hw = measure_text(hint, None, 16, 1.0).width;
+    let hy = sh - 10.0;
+    draw_rectangle((sw - hw) / 2.0 - 10.0, hy - 14.0, hw + 20.0, 22.0, Color::new(0.0, 0.0, 0.0, 0.72));
     draw_text(
         hint,
         (sw - hw) / 2.0,
-        sh - 8.0,
-        15.0,
-        Color::new(1.0, 1.0, 1.0, 0.55),
+        hy,
+        16.0,
+        Color::new(0.98, 0.99, 1.0, 1.0),
     );
 }
 
@@ -1920,7 +1932,7 @@ pub fn draw_enchanting(boot: &crate::Boot) {
         None => 0,
     };
     let st = format!("Bookshelves: {}", shelves);
-    draw_text(&st, px + 8.0, py - 10.0, 18.0, Color::new(0.9, 0.8, 0.5, 1.0));
+    draw_text(&st, px + 8.0, py - 10.0, 20.0, Color::new(1.0, 0.92, 0.66, 1.0));
 
     // Ranura de ítem.
     draw_slot_rect(item_r);
@@ -1974,7 +1986,7 @@ pub fn draw_enchanting(boot: &crate::Boot) {
 
     // Nivel de experiencia del jugador (referencia de asequibilidad).
     let lv = format!("Level: {}", level);
-    draw_text(&lv, px + 8.0, py + ph - 10.0, 18.0, green);
+    draw_text(&lv, px + 8.0, py + ph - 10.0, 20.0, Color::new(0.62, 1.0, 0.52, 1.0));
 
     // Inventario del jugador debajo (como en Minecraft).
     let rects = inv_slot_rects(sw, sh);
@@ -1989,13 +2001,15 @@ pub fn draw_enchanting(boot: &crate::Boot) {
 
     // Ayuda.
     let hint = "Coloca una espada o herramienta · Clic en una opción para encantarla (cuesta niveles) · E o Esc: cerrar";
-    let hw = measure_text(hint, None, 15, 1.0).width;
+    let hw = measure_text(hint, None, 16, 1.0).width;
+    let hy = sh - 10.0;
+    draw_rectangle((sw - hw) / 2.0 - 10.0, hy - 14.0, hw + 20.0, 22.0, Color::new(0.0, 0.0, 0.0, 0.72));
     draw_text(
         hint,
         (sw - hw) / 2.0,
-        sh - 8.0,
-        15.0,
-        Color::new(1.0, 1.0, 1.0, 0.55),
+        hy,
+        16.0,
+        Color::new(0.98, 0.99, 1.0, 1.0),
     );
 }
 

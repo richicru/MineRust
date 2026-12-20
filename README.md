@@ -8,7 +8,7 @@ incluye ningún recurso de Mojang/Microsoft.
 
 ## Características
 
-- **Mundo voxel** de 192×192×64 (144 chunks, semilla fija `1337`) con generación
+- **Mundo voxel** de 192×192×128 (144 chunks de 16×16×128, semilla fija `1337`) con generación
   determinista, minerales, árboles, plantas y las tres dimensiones:
   **Overworld**, **Nether** y **End**. El Overworld tiene **7 biomas**
   (Llanura, Bosque, Desierto, Nevado, Montaña, Pantano e Islas de hongos) con
@@ -20,9 +20,9 @@ incluye ningún recurso de Mojang/Microsoft.
   (castillete, escalera, corredores con raíles, soportes, antorchas y cofre).
   El renderizado y los buffers usan **streaming de chunks** alrededor del
   jugador (`MC_CHUNK_RADIUS`, 9 por defecto) con **generación automática**:
-  al acercarse al borde de la región inicial de 192×192×64, el Overworld
+  al acercarse al borde de la región inicial de 192×192×128, el Overworld
   genera chunks nuevos (terreno, biomas, cuevas, menas, agua, árboles y
-  plantas, con luz propia) y los guarda en el formato v25; caminar más allá
+  plantas, con luz propia) y los guarda en el formato v26; caminar más allá
   de x/z = 0 o 192 ya no choca con un muro. El Nether y el End conservan su
   extensión actual.
 - **Supervivencia y creativo**: vida, hambre, agotamiento, experiencia/niveles,
@@ -56,17 +56,26 @@ incluye ningún recurso de Mojang/Microsoft.
   interpola posición y yaw entre ticks (con snap en teletransportes); al
   recibir un golpe tienen **animación de daño** (tinte rojo, squash e
   inclinación hacia atrás en la dirección del empuje) y **retroceso físico**
-  suave con fricción. Las espadas de madera/piedra/hierro/diamante hacen
+  suave con fricción que **tiene prioridad sobre la IA mientras dura** (así
+  los animales y enemigos que persiguen también retroceden visiblemente al
+  ser golpeados y después reanudan su persecución). Las espadas de
+  madera/piedra/hierro/diamante hacen
   4/5/6/7 HP (Minecraft 1.0) y los picos respetan los niveles de cosecha
   clásicos (hierro y lapislázuli: piedra+; oro y diamante: hierro+).
-- **Multijugador Fase 1 (protocolo v5 cifrado)**: servidor dedicado
+- **Multijugador Fase 1 (protocolo v6 cifrado)**: servidor dedicado
   **headless** (`minerust-servidor`, sin ventana ni OpenGL; `./jugar.sh --server`),
   opción **Crear servidor y jugar** en el menú Multijugador y conexión por
   **IP:puerto** o invitación `minerust://`, con pegado multiplataforma
   (`Ctrl+V`, `Cmd+V`, `Shift+Insert`). El menú incluye **nombre y contraseña
   opcional**, lista de **servidores guardados y LAN** con ping/MOTD/versión,
   botones **Reconectar** y **Copiar invitación**, y descubrimiento multicast
-  en la red local. El transporte usa **X25519 + ChaCha20-Poly1305** (claves de
+  en la red local. **Comprobación de versión cliente/servidor**: el handshake
+  intercambia la versión de MineRust y el protocolo y **rechaza cualquier
+  desajuste** con un mensaje explícito (`ERROR DE VERSIÓN: cliente … ≠
+  servidor …`); la pantalla Multijugador muestra siempre una banda visible con
+  las versiones de cliente y servidor (y el estado por servidor en la lista) y
+  el HUD de partida muestra ambas versiones conectadas. El transporte usa
+  **X25519 + ChaCha20-Poly1305** (claves de
   sesión con HKDF, huella TOFU del servidor) y cuentas persistentes con **ID,
   token de dispositivo o contraseña**; el servidor guarda por cuenta
   **posición, vida, hambre, XP, modo, cama/spawn, logros, inventario, cursor y
@@ -159,15 +168,25 @@ incluye ningún recurso de Mojang/Microsoft.
   mundo**, **Guardar como...** (crea o actualiza un mundo con ese nombre en
   `mundos/`) y **Guardar y salir**. Cada guardado nuevo graba en sus metadatos
   el **nombre del mundo** y la **versión del juego** (`v0.7.0`) además del
-  formato (`v25`), y la lista muestra ambos datos en cada fila. El guardado
+  formato (`v26`), y la lista muestra ambos datos en cada fila. El guardado
   clásico `mundo.mcworld` y los guardados antiguos siguen cargando (se marcan
   como «sin versión registrada»).
+- **Altura ampliada a 128 capas**: el mundo pasa de 64 a **128 bloques de
+  altura** (Y 0..127, altura clásica de Minecraft 1.0) para construcciones
+  grandes. Los guardados legacy v25 y anteriores (chunks de 64 capas) se
+  migran al cargar expandiendo cada columna con 64 capas de aire arriba, sin
+  perder posiciones ni ediciones; los mapas nuevos se escriben en `MCBS v26`.
+- **Interfaz legible**: revisión de tamaños y colores de fuente en menús,
+  pantalla Multijugador, HUD, inventario, hornos, cofres y mesas (textos de
+  ayuda más grandes y con contraste, bandas oscuras bajo el HUD, avisos de
+  error sobre recuadro rojo y versión visible en el menú principal).
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **752/752**
-> (731 del juego + 21 de red/cripto), `selftest_bugs.py` **24/24**,
-> `MC_AUTOTEST=1` **905/905** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
+> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **758/758**
+> (734 del juego + 24 de red/cripto), `selftest_bugs.py` **24/24**,
+> `MC_AUTOTEST=1` **905/905**, `ai_probe.py` **869/869** y MapForge
+> `cargo test` **10/10** (ver [Pruebas](#pruebas)).
 > Las cifras pueden variar al añadir tests.
 
 ## Controles
@@ -466,6 +485,48 @@ router o usar una VPN LAN (ZeroTier/Tailscale).
     (sin prefijos de color ni autocompletado); los equipos son de sesión y aún
     no persisten entre reinicios.
 
+## MapForge (aplicación externa para editar mapas)
+
+En `mapforge/` hay una **aplicación externa independiente en Rust (solo `std`,
+sin dependencias)** para generar y editar mapas `.mcworld` con estructuras
+grandes y coherentes, sin cargar el juego:
+
+- **Desde un modelo 3D** (`.obj` con materiales/colores `.mtl` o `.stl` binario
+  o ASCII): voxelización exacta triángulo-caja, escala/altura ajustables,
+  materiales mapeados a bloques, relleno macizo opcional y limpieza de
+  fragmentos.
+- **Desde una fotografía** (PNG/BMP/PPM nativo; JPEG mediante ImageMagick o
+  ffmpeg si están instalados): bajorrelieve, fachada en relieve o mosaico de
+  bloques con cuantización a la paleta de MineRust, dithering opcional y
+  pedestal.
+- **Plantilla procedural del Coliseo Romano** (`mapforge colosseum`): anfiteatro
+  elíptico con tres pisos de arcos, ático, pilastras, cornisas, ambulatorio,
+  graderío escalonado, pasillos radiales y arena; se genera en un mapa
+  192×192×128 en segundos.
+- **Editor**: `set`, `fill`, `place` (estructuras `.mcstruct`), `extract`,
+  `info` y `preview` (PNG de planta / alzado frontal / lateral).
+
+```bash
+cargo build --release --manifest-path mapforge/Cargo.toml
+BIN=mapforge/target/release/mapforge
+
+$BIN colosseum --out coliseo.mcworld --name "Coliseo Romano"
+$BIN preview coliseo.mcworld coliseo_front.png --view front --scale 3
+$BIN model edificio.obj --out edificio.mcworld --size 140 --solid
+$BIN photo foto.jpg --out foto.mcworld --width 120 --max-height 90 --depth 5
+$BIN place coliseo.mcworld estructura.mcstruct 10 5 30
+$BIN fill coliseo.mcworld 96 80 96 96 82 96 "Stone Brick"
+$BIN set coliseo.mcworld 96 90 96 Air
+$BIN info coliseo.mcworld
+```
+
+Los mapas generados se abren directamente con **Continuar** / **Mundos
+guardados** en MineRust (formato `MCBS v26`, altura 128; también lee y migra
+v25). La guía completa de opciones y formatos está en
+[`mapforge/README.md`](mapforge/README.md). El formato `.mcstruct` permite
+guardar y reutilizar construcciones; si una construcción no cabe en
+192×192×128, MapForge devuelve un error claro en vez de recortarla.
+
 ## Audio
 
 Todo el audio es **original y procedural** (no se incluye ningún sonido ni
@@ -508,9 +569,9 @@ src/
   player.rs        física, cámara, vida, armadura, inventario del jugador
   mobs.rs          IA, física, combate, spawn y jefes
   redstone.rs      redstone, puertas, trampillas, repetidores
-  save.rs          guardado/carga MCBS v25 (mundos con nombre, versión, chunks dinámicos y .bak)
+  save.rs          guardado/carga MCBS v26 (altura 128, migración v25→128, mundos con nombre, chunks dinámicos y .bak)
   menu.rs          menús, lista de mundos guardados, entrada de nombre y Multijugador
-  net.rs           protocolo TCP v5, identidades, chat, configuración, contenedores, drops, instantáneas, PvP, servidor dedicado y cliente
+  net.rs           protocolo TCP v6 (verificación de versión cliente/servidor), identidades, chat, configuración, contenedores, drops, instantáneas, PvP, servidor dedicado y cliente
   crypto.rs        SHA-256/HMAC/HKDF/PBKDF2, ChaCha20-Poly1305 y X25519 en Rust puro
   lib.rs           biblioteca compartida (crypto + net) con el servidor headless
   bin/servidor.rs  binario `minerust-servidor` (servidor dedicado sin ventana)
@@ -521,6 +582,7 @@ jugar.sh           lanzador release (con --server arranca minerust-servidor)
 ai_probe.py        sonda end-to-end con entrada real (Xvfb + xdotool)
 selftest_bugs.py   regresiones de bugs históricos y de mano/brazo
 docs/              capturas, informe de desarrollo con IA y documentación
+mapforge/          aplicación externa MapForge (modelos 3D, fotos, Coliseo, editor .mcworld/.mcstruct)
 ```
 
 Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
@@ -528,8 +590,10 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (752 en el último cierre)
-cargo build --release      # binario optimizado
+cargo test                 # tests unitarios (758 en el último cierre: 734 juego + 24 red)
+cargo test --manifest-path mapforge/Cargo.toml   # MapForge (10 tests)
+cargo build --release      # binario optimizado del juego
+cargo build --release --manifest-path mapforge/Cargo.toml   # binario MapForge
 ```
 
 Pruebas de integración opcionales (requieren `Xvfb`, `xdotool`, Python 3 con

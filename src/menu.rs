@@ -886,9 +886,9 @@ pub fn multiplayer_field_rects(sw: f32, _sh: f32) -> [Rect; 3] {
     let bw = (sw - 140.0).min(640.0).max(360.0);
     let bx = (sw - bw) / 2.0;
     [
-        Rect { x: bx, y: 104.0, w: bw, h: 40.0 },
-        Rect { x: bx, y: 162.0, w: bw, h: 40.0 },
-        Rect { x: bx, y: 220.0, w: bw, h: 40.0 },
+        Rect { x: bx, y: 118.0, w: bw, h: 40.0 },
+        Rect { x: bx, y: 176.0, w: bw, h: 40.0 },
+        Rect { x: bx, y: 234.0, w: bw, h: 40.0 },
     ]
 }
 
@@ -948,19 +948,19 @@ fn mp_entries(boot: &crate::Boot) -> Vec<MpEntry> {
 fn mp_row_limit(sw: f32, sh: f32) -> usize {
     let buttons = multiplayer_button_rects(sw, sh);
     let bottom = buttons[0].y - 92.0;
-    if bottom <= 316.0 {
+    if bottom <= 346.0 {
         0
     } else {
-        (((bottom - 316.0) / 24.0).floor() as usize).min(6)
+        (((bottom - 346.0) / 25.0).floor() as usize).min(5)
     }
 }
 
 fn mp_row_rects(sw: f32, sh: f32) -> Vec<Rect> {
     let n = mp_row_limit(sw, sh);
-    let bw = (sw - 100.0).min(780.0).max(360.0);
+    let bw = (sw - 100.0).min(820.0).max(360.0);
     let bx = (sw - bw) / 2.0;
     (0..n)
-        .map(|i| Rect { x: bx, y: 316.0 + i as f32 * 24.0, w: bw, h: 22.0 })
+        .map(|i| Rect { x: bx, y: 346.0 + i as f32 * 25.0, w: bw, h: 23.0 })
         .collect()
 }
 
@@ -1133,24 +1133,132 @@ pub fn handle_multiplayer_input(boot: &mut crate::Boot) -> MenuAction {
 }
 
 /// Dibuja la pantalla Multijugador: campos de dirección/nombre/contraseña,
-/// servidores guardados/LAN con ping, estado y botones.
+/// servidores guardados/LAN con ping y versión, estado y botones. Muestra
+/// siempre la versión del cliente y la del servidor para que un desajuste
+/// sea evidente antes y después de conectar.
 fn draw_multiplayer_screen(boot: &crate::Boot) {
     let sw = screen_width();
     let sh = screen_height();
     draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.04, 0.05, 0.08, 1.0));
     let title = "Multijugador";
     let tw = measure_text(title, None, 40, 1.0).width;
-    draw_text(title, (sw - tw) / 2.0, 42.0, 40.0, WHITE);
+    draw_text(title, (sw - tw) / 2.0, 40.0, 40.0, WHITE);
     let sub = "Conéctate por IP:puerto o pega una invitación minerust:// · también puedes crear un servidor local";
-    let swd = measure_text(sub, None, 15, 1.0).width;
-    draw_text(sub, (sw - swd) / 2.0, 66.0, 15.0, Color::new(0.8, 0.82, 0.86, 1.0));
+    let swd = measure_text(sub, None, 16, 1.0).width;
+    draw_text(sub, (sw - swd) / 2.0, 62.0, 16.0, Color::new(0.88, 0.91, 0.96, 1.0));
 
     let [addr_r, name_r, pass_r] = multiplayer_field_rects(sw, sh);
     let bx = addr_r.x;
     let bw = addr_r.w;
-    let label_col = Color::new(0.78, 0.84, 0.92, 1.0);
-    let hint_col = Color::new(0.56, 0.72, 0.82, 1.0);
+    let label_col = Color::new(0.88, 0.92, 0.98, 1.0);
+    let hint_col = Color::new(0.78, 0.86, 0.95, 1.0);
     let focus = boot.mp_focus.min(2);
+
+    // --- Comprobación visible de versión cliente/servidor ---
+    let client_ver = save::GAME_VERSION;
+    let client_proto = crate::net::PROTOCOL_VERSION;
+    let connected_ver = if boot.net.is_connected() && !boot.mp_server_version.is_empty() {
+        Some((boot.mp_server_version.clone(), boot.mp_server_protocol))
+    } else {
+        None
+    };
+    let raw = boot.mp_address.trim();
+    let invite_addr = crate::net::parse_invite(raw).unwrap_or_else(|| raw.to_string());
+    let norm_addr = crate::net::normalize_address(&invite_addr).unwrap_or(invite_addr);
+    let ping_now = boot.mp_ping.get(&norm_addr).or_else(|| boot.mp_ping.get(raw));
+    let server_info: Option<(String, u16)> = if let Some((v, p)) = connected_ver {
+        Some((v, p))
+    } else {
+        match &ping_now {
+            Some(Ok(st)) => Some((st.version.clone(), st.protocol)),
+            _ => None,
+        }
+    };
+    let ping_failed = ping_now.as_ref().map_or(false, |r| r.is_err());
+    let versions_ok = server_info.as_ref().map_or(false, |(sv, sp)| {
+        crate::net::versions_compatible(client_ver, sv) && *sp == client_proto
+    });
+    let version_mismatch = server_info
+        .as_ref()
+        .map_or(false, |(sv, sp)| {
+            !crate::net::versions_compatible(client_ver, sv) || *sp != client_proto
+        });
+    let banner = if let Some((sv, sp)) = &server_info {
+        if versions_ok {
+            format!(
+                "VERSIONES OK  ·  CLIENTE: MineRust v{} (protocolo v{})  =  SERVIDOR: MineRust v{} (protocolo v{})",
+                client_ver, client_proto, sv, sp
+            )
+        } else {
+            format!(
+                "ERROR DE VERSIÓN: CLIENTE MineRust v{} (protocolo v{}) != SERVIDOR MineRust v{} (protocolo v{}) — actualiza ambos lados",
+                client_ver, client_proto, sv, sp
+            )
+        }
+    } else if ping_failed {
+        format!(
+            "CLIENTE: MineRust v{} (protocolo v{})  ·  SERVIDOR: sin respuesta al comprobar la versión",
+            client_ver, client_proto
+        )
+    } else {
+        format!(
+            "CLIENTE: MineRust v{} (protocolo v{})  ·  SERVIDOR: escribe la dirección y pulsa Conectar para comprobar su versión",
+            client_ver, client_proto
+        )
+    };
+    let (banner_bg, banner_border, banner_col) = if version_mismatch {
+        (
+            Color::new(0.34, 0.06, 0.06, 1.0),
+            Color::new(1.0, 0.42, 0.36, 1.0),
+            Color::new(1.0, 0.86, 0.82, 1.0),
+        )
+    } else if versions_ok {
+        (
+            Color::new(0.06, 0.20, 0.10, 1.0),
+            Color::new(0.48, 0.92, 0.58, 1.0),
+            Color::new(0.84, 1.0, 0.88, 1.0),
+        )
+    } else {
+        (
+            Color::new(0.08, 0.12, 0.18, 1.0),
+            Color::new(0.48, 0.70, 0.92, 1.0),
+            Color::new(0.86, 0.93, 1.0, 1.0),
+        )
+    };
+    let banner_w = (sw - 40.0).min(1080.0);
+    let banner_x = (sw - banner_w) / 2.0;
+    let banner_y = 72.0;
+    let banner_h = 28.0;
+    draw_rectangle(banner_x, banner_y, banner_w, banner_h, banner_bg);
+    draw_rectangle_lines(
+        banner_x,
+        banner_y,
+        banner_w,
+        banner_h,
+        if version_mismatch { 2.5 } else { 1.5 },
+        banner_border,
+    );
+    let b_size = if banner_w < 900.0 { 14 } else { 16 };
+    let shown_banner = if measure_text(&banner, None, b_size, 1.0).width > banner_w - 16.0 {
+        // Recorta con puntos suspensivos si la ventana es muy estrecha.
+        let mut t = banner.clone();
+        while t.chars().count() > 8
+            && measure_text(&format!("{}...", t), None, b_size, 1.0).width > banner_w - 16.0
+        {
+            t.pop();
+        }
+        format!("{}...", t)
+    } else {
+        banner
+    };
+    let bbw = measure_text(&shown_banner, None, b_size, 1.0).width;
+    draw_text(
+        &shown_banner,
+        (sw - bbw) / 2.0,
+        banner_y + 19.0,
+        b_size as f32,
+        banner_col,
+    );
 
     let draw_field = |r: Rect,
                       focused: bool,
@@ -1158,27 +1266,27 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
                       placeholder: &str,
                       font_size: u16| {
         let bg = if focused {
-            Color::new(0.11, 0.13, 0.18, 1.0)
+            Color::new(0.13, 0.17, 0.24, 1.0)
         } else {
-            Color::new(0.08, 0.09, 0.12, 1.0)
+            Color::new(0.10, 0.12, 0.16, 1.0)
         };
         draw_rectangle(r.x, r.y, r.w, r.h, bg);
         let border = if focused {
-            Color::new(0.45, 0.85, 1.0, 1.0)
+            Color::new(0.55, 0.88, 1.0, 1.0)
         } else {
-            Color::new(0.42, 0.48, 0.57, 1.0)
+            Color::new(0.60, 0.66, 0.76, 1.0)
         };
-        draw_rectangle_lines(r.x, r.y, r.w, r.h, if focused { 2.0 } else { 1.5 }, border);
+        draw_rectangle_lines(r.x, r.y, r.w, r.h, if focused { 2.5 } else { 1.5 }, border);
         let (shown, col) = if text.is_empty() {
             if focused {
                 ("|".to_string(), WHITE)
             } else {
-                (placeholder.to_string(), Color::new(0.45, 0.49, 0.55, 1.0))
+                (placeholder.to_string(), Color::new(0.68, 0.73, 0.80, 1.0))
             }
         } else if focused {
             (format!("{}|", text), WHITE)
         } else {
-            (text.to_string(), Color::new(0.92, 0.94, 0.97, 1.0))
+            (text.to_string(), Color::new(0.96, 0.97, 1.0, 1.0))
         };
         draw_text(
             &shown,
@@ -1190,27 +1298,27 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
     };
 
     draw_text(
-        "Dirección del servidor (IP:puerto) o invitación minerust://",
+        "Servidor (IP:puerto) o invitación minerust://",
         bx,
-        addr_r.y - 6.0,
-        14.0,
+        addr_r.y - 7.0,
+        16.0,
         label_col,
     );
     let paste_hint = "Ctrl+V / Cmd+V / Shift+Insert: pegar";
-    let phw = measure_text(paste_hint, None, 12, 1.0).width;
+    let phw = measure_text(paste_hint, None, 14, 1.0).width;
     draw_text(
         paste_hint,
         bx + bw - phw,
-        addr_r.y - 6.0,
-        12.0,
-        Color::new(0.50, 0.62, 0.72, 1.0),
+        addr_r.y - 7.0,
+        14.0,
+        hint_col,
     );
-    draw_field(addr_r, focus == 0, &boot.mp_address, "127.0.0.1:25565", 21);
+    draw_field(addr_r, focus == 0, &boot.mp_address, "127.0.0.1:25565", 22);
     draw_text(
         "Tu nombre de jugador (cuenta e inventario persistentes por nombre)",
         name_r.x,
-        name_r.y - 6.0,
-        14.0,
+        name_r.y - 7.0,
+        16.0,
         label_col,
     );
     let count_txt = format!(
@@ -1218,20 +1326,20 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
         boot.player_name.chars().count(),
         crate::net::MAX_NAME_LEN
     );
-    let ctw = measure_text(&count_txt, None, 12, 1.0).width;
+    let ctw = measure_text(&count_txt, None, 14, 1.0).width;
     draw_text(
         &count_txt,
         name_r.x + name_r.w - ctw,
-        name_r.y - 6.0,
-        12.0,
+        name_r.y - 7.0,
+        14.0,
         hint_col,
     );
-    draw_field(name_r, focus == 1, &boot.player_name, "Jugador", 21);
+    draw_field(name_r, focus == 1, &boot.player_name, "Jugador", 22);
     draw_text(
         "Contraseña de la cuenta (opcional; se guarda un token de dispositivo)",
         pass_r.x,
-        pass_r.y - 6.0,
-        14.0,
+        pass_r.y - 7.0,
+        16.0,
         label_col,
     );
     let masked = "*".repeat(boot.mp_password.chars().count());
@@ -1240,76 +1348,154 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
         focus == 2,
         &masked,
         "Opcional · solo si tu nombre ya está registrado",
-        20,
+        21,
     );
     let info = "El servidor guarda tu posición, vida, inventario y armadura por cuenta; si mueres sueltas tus objetos.";
-    let iw = measure_text(info, None, 13, 1.0).width;
+    let iw = measure_text(info, None, 15, 1.0).width;
     draw_text(
         info,
         (sw - iw) / 2.0,
-        pass_r.y + pass_r.h + 18.0,
-        13.0,
-        Color::new(0.68, 0.74, 0.82, 1.0),
+        pass_r.y + pass_r.h + 19.0,
+        15.0,
+        Color::new(0.82, 0.87, 0.94, 1.0),
     );
 
     // Lista de servidores guardados y descubiertos por LAN.
     let entries = mp_entries(boot);
     let rows = mp_row_rects(sw, sh);
     draw_text(
-        "Servidores guardados / LAN (clic para usar)",
+        "Servidores guardados / LAN (clic para usar) · versión del servidor comprobada",
         bx,
-        306.0,
-        13.0,
-        Color::new(0.60, 0.68, 0.78, 1.0),
+        322.0,
+        15.0,
+        Color::new(0.78, 0.85, 0.94, 1.0),
     );
     let (mx, my) = mouse_position();
     if entries.is_empty() {
         draw_text(
             "Aún no hay servidores guardados; escribe una IP o crea uno local.",
             bx,
-            332.0,
-            14.0,
-            Color::new(0.50, 0.54, 0.62, 1.0),
+            346.0,
+            15.0,
+            Color::new(0.76, 0.80, 0.88, 1.0),
         );
     }
     for (i, r) in rows.iter().enumerate() {
         let Some(e) = entries.get(i) else { break };
         let hovered = mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
-        let bg = if hovered {
-            Color::new(0.17, 0.22, 0.30, 1.0)
+        let ping_res = boot.mp_ping.get(&e.address);
+        let row_mismatch = match &ping_res {
+            Some(Ok(st)) => {
+                !crate::net::versions_compatible(client_ver, &st.version)
+                    || st.protocol != client_proto
+            }
+            _ => false,
+        };
+        let bg = if row_mismatch {
+            if hovered {
+                Color::new(0.32, 0.10, 0.10, 1.0)
+            } else {
+                Color::new(0.20, 0.07, 0.07, 1.0)
+            }
+        } else if hovered {
+            Color::new(0.20, 0.27, 0.37, 1.0)
         } else {
-            Color::new(0.08, 0.10, 0.14, 1.0)
+            Color::new(0.10, 0.12, 0.17, 1.0)
         };
         draw_rectangle(r.x, r.y, r.w, r.h, bg);
+        if row_mismatch {
+            draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.5, Color::new(1.0, 0.45, 0.4, 1.0));
+        }
         let tag = if e.lan { "LAN" } else { "Guardado" };
         let nm = if e.name.is_empty() { "-" } else { e.name.as_str() };
-        let motd: String = e.motd.chars().take(26).collect();
+        let motd: String = e.motd.chars().take(18).collect();
         let left = format!("[{}] {}  ·  {}  ·  {}", tag, e.address, nm, motd);
-        draw_text(&left, r.x + 8.0, r.y + 16.0, 14.0, Color::new(0.88, 0.92, 0.97, 1.0));
-        let ping = match boot.mp_ping.get(&e.address) {
-            Some(Ok(st)) => format!("{} · {}/{} · {} ms", st.version, st.players, st.max_players, st.latency_ms),
-            Some(Err(_)) => "sin respuesta".to_string(),
-            None => "consultando…".to_string(),
+        draw_text(&left, r.x + 8.0, r.y + 17.0, 16.0, Color::new(0.95, 0.97, 1.0, 1.0));
+        let (ping, ping_col) = match &ping_res {
+            Some(Ok(st)) => {
+                let ok = crate::net::versions_compatible(client_ver, &st.version)
+                    && st.protocol == client_proto;
+                if ok {
+                    (
+                        format!(
+                            "v{} OK · {}/{} · {} ms",
+                            st.version, st.players, st.max_players, st.latency_ms
+                        ),
+                        Color::new(0.68, 0.98, 0.74, 1.0),
+                    )
+                } else {
+                    (
+                        format!(
+                            "ERROR: servidor v{} (protocolo v{}) != cliente v{}",
+                            st.version, st.protocol, client_ver
+                        ),
+                        Color::new(1.0, 0.72, 0.66, 1.0),
+                    )
+                }
+            }
+            Some(Err(_)) => (
+                "ERROR: sin respuesta".to_string(),
+                Color::new(1.0, 0.72, 0.66, 1.0),
+            ),
+            None => (
+                "comprobando…".to_string(),
+                Color::new(0.72, 0.80, 0.90, 1.0),
+            ),
         };
-        let pw = measure_text(&ping, None, 12, 1.0).width;
-        draw_text(&ping, r.x + r.w - pw - 8.0, r.y + 16.0, 12.0, hint_col);
+        let pw = measure_text(&ping, None, 14, 1.0).width;
+        draw_text(&ping, r.x + r.w - pw - 8.0, r.y + 17.0, 14.0, ping_col);
     }
 
     let rects = multiplayer_button_rects(sw, sh);
     if !boot.mp_status.is_empty() {
-        let lines = wrap_text(&boot.mp_status, (sw - 120.0).min(960.0), 15);
+        let lines = wrap_text(&boot.mp_status, (sw - 120.0).min(1040.0), 18);
         let err = boot.mp_status.starts_with("Error")
-            || boot.mp_status.starts_with("No se pudo");
+            || boot.mp_status.starts_with("No se pudo")
+            || boot.mp_status.contains("ERROR DE VERSIÓN")
+            || boot.mp_status.contains("versión incompatible");
         let col = if err {
-            Color::new(0.98, 0.58, 0.50, 1.0)
+            Color::new(1.0, 0.82, 0.78, 1.0)
         } else {
-            Color::new(0.55, 0.90, 0.62, 1.0)
+            Color::new(0.74, 1.0, 0.80, 1.0)
         };
-        let mut y = (rects[0].y - 76.0).max(340.0);
-        for line in lines.into_iter().take(3) {
-            let lw = measure_text(&line, None, 15, 1.0).width;
-            draw_text(&line, (sw - lw) / 2.0, y, 15.0, col);
-            y += 19.0;
+        let shown: Vec<String> = lines.into_iter().take(3).collect();
+        let box_w = shown
+            .iter()
+            .map(|l| measure_text(l, None, 18, 1.0).width)
+            .fold(0.0f32, f32::max)
+            .max(300.0)
+            + 28.0;
+        let box_h = shown.len() as f32 * 22.0 + 12.0;
+        let by = (rects[0].y - box_h - 10.0).max(456.0);
+        let bxx = (sw - box_w.min(sw - 24.0)) / 2.0;
+        draw_rectangle(
+            bxx,
+            by,
+            box_w.min(sw - 24.0),
+            box_h,
+            if err {
+                Color::new(0.22, 0.04, 0.04, 0.96)
+            } else {
+                Color::new(0.04, 0.13, 0.09, 0.96)
+            },
+        );
+        draw_rectangle_lines(
+            bxx,
+            by,
+            box_w.min(sw - 24.0),
+            box_h,
+            if err { 2.0 } else { 1.5 },
+            if err {
+                Color::new(1.0, 0.42, 0.36, 1.0)
+            } else {
+                Color::new(0.45, 0.88, 0.58, 1.0)
+            },
+        );
+        let mut y = by + 22.0;
+        for line in &shown {
+            let lw = measure_text(line, None, 18, 1.0).width;
+            draw_text(line, (sw - lw) / 2.0, y, 18.0, col);
+            y += 22.0;
         }
     }
     let labels = [
@@ -1323,9 +1509,9 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
         let r = rects[i];
         let hovered = mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
         let bg = if hovered {
-            Color::new(0.30, 0.38, 0.48, 1.0)
+            Color::new(0.32, 0.42, 0.54, 1.0)
         } else {
-            Color::new(0.14, 0.16, 0.21, 1.0)
+            Color::new(0.17, 0.20, 0.27, 1.0)
         };
         draw_rectangle(r.x, r.y, r.w, r.h, bg);
         draw_rectangle_lines(
@@ -1334,34 +1520,34 @@ fn draw_multiplayer_screen(boot: &crate::Boot) {
             r.w,
             r.h,
             2.0,
-            if hovered { WHITE } else { Color::new(0.5, 0.55, 0.62, 1.0) },
+            if hovered { WHITE } else { Color::new(0.65, 0.72, 0.82, 1.0) },
         );
-        let lw = measure_text(labels[i], None, 17, 1.0).width;
+        let lw = measure_text(labels[i], None, 18, 1.0).width;
         draw_text(
             labels[i],
             r.x + (r.w - lw) / 2.0,
             r.y + r.h / 2.0 + 6.0,
-            17.0,
-            if hovered { WHITE } else { Color::new(0.85, 0.87, 0.9, 1.0) },
+            18.0,
+            if hovered { WHITE } else { Color::new(0.94, 0.96, 0.99, 1.0) },
         );
     }
     let diag = "Si no conecta: revisa IP/puerto, firewall y reenvío TCP del router, o usa una VPN LAN (ZeroTier/Tailscale).";
-    let dw = measure_text(diag, None, 12, 1.0).width;
+    let dw = measure_text(diag, None, 14, 1.0).width;
     draw_text(
         diag,
         (sw - dw) / 2.0,
         sh - 44.0,
-        12.0,
-        Color::new(0.52, 0.58, 0.66, 1.0),
+        14.0,
+        Color::new(0.74, 0.81, 0.90, 1.0),
     );
     let hint = menu_hint(Screen::Multiplayer);
-    let hw = measure_text(hint, None, 14, 1.0).width;
+    let hw = measure_text(hint, None, 16, 1.0).width;
     draw_text(
         hint,
         (sw - hw) / 2.0,
-        sh - 22.0,
-        14.0,
-        Color::new(1.0, 1.0, 1.0, 0.5),
+        sh - 20.0,
+        16.0,
+        Color::new(0.92, 0.95, 1.0, 0.95),
     );
 }
 
@@ -1379,16 +1565,16 @@ fn draw_worlds_screen(boot: &crate::Boot) {
         save::GAME_VERSION,
         boot.worlds.len()
     );
-    let swd = measure_text(&sub, None, 18, 1.0).width;
-    draw_text(&sub, (sw - swd) / 2.0, 92.0, 18.0, Color::new(0.8, 0.82, 0.86, 1.0));
+    let swd = measure_text(&sub, None, 20, 1.0).width;
+    draw_text(&sub, (sw - swd) / 2.0, 94.0, 20.0, Color::new(0.92, 0.94, 0.98, 1.0));
 
     if boot.worlds.is_empty() {
         let l1 = "No hay mundos guardados todavía.";
         let l2 = "Crea uno con «Jugar» y guárdalo desde la pausa con «Guardar como...».";
         let w1 = measure_text(l1, None, 24, 1.0).width;
-        let w2 = measure_text(l2, None, 18, 1.0).width;
-        draw_text(l1, (sw - w1) / 2.0, sh * 0.40, 24.0, Color::new(0.9, 0.9, 0.9, 1.0));
-        draw_text(l2, (sw - w2) / 2.0, sh * 0.40 + 34.0, 18.0, Color::new(0.72, 0.74, 0.78, 1.0));
+        let w2 = measure_text(l2, None, 20, 1.0).width;
+        draw_text(l1, (sw - w1) / 2.0, sh * 0.40, 26.0, Color::new(0.96, 0.97, 1.0, 1.0));
+        draw_text(l2, (sw - w2) / 2.0, sh * 0.40 + 38.0, 20.0, Color::new(0.84, 0.88, 0.95, 1.0));
     } else {
         let n = boot.worlds.len();
         let max_rows = worlds_max_rows(sh);
@@ -1421,21 +1607,21 @@ fn draw_worlds_screen(boot: &crate::Boot) {
             };
             draw_text(&info.name, r.x + 16.0, r.y + 23.0, 22.0, name_col);
             let detail_col = if info.error.is_some() {
-                Color::new(0.98, 0.45, 0.4, 1.0)
+                Color::new(1.0, 0.58, 0.52, 1.0)
             } else {
-                Color::new(0.78, 0.82, 0.88, 1.0)
+                Color::new(0.88, 0.91, 0.97, 1.0)
             };
-            draw_text(&info.details_label(), r.x + 16.0, r.y + 45.0, 15.0, detail_col);
-            // Ruta del archivo a la derecha (tenue).
+            draw_text(&info.details_label(), r.x + 16.0, r.y + 45.0, 17.0, detail_col);
+            // Ruta del archivo a la derecha.
             let path_short = info.path.rsplit('/').next().unwrap_or(&info.path);
-            let pw = measure_text(path_short, None, 12, 1.0).width;
+            let pw = measure_text(path_short, None, 14, 1.0).width;
             if pw < r.w * 0.32 {
                 draw_text(
                     path_short,
                     r.x + r.w - pw - 12.0,
-                    r.y + 16.0,
-                    12.0,
-                    Color::new(0.55, 0.58, 0.64, 1.0),
+                    r.y + 18.0,
+                    14.0,
+                    Color::new(0.74, 0.78, 0.86, 1.0),
                 );
             }
         }
@@ -1446,25 +1632,29 @@ fn draw_worlds_screen(boot: &crate::Boot) {
                 start + visible,
                 n
             );
-            let iw = measure_text(&info, None, 14, 1.0).width;
-            draw_text(&info, (sw - iw) / 2.0, 128.0 + max_rows as f32 * 60.0 + 2.0, 14.0,
-                Color::new(0.65, 0.68, 0.74, 1.0));
+            let iw = measure_text(&info, None, 16, 1.0).width;
+            draw_text(&info, (sw - iw) / 2.0, 130.0 + max_rows as f32 * 60.0 + 2.0, 16.0,
+                Color::new(0.82, 0.86, 0.94, 1.0));
         }
     }
 
     if let Some(msg) = &boot.menu_error {
-        let lines = wrap_text(msg, 860.0, 17);
-        let col = Color::new(0.98, 0.45, 0.4, 1.0);
-        let mut y = sh - 86.0 - (lines.len().saturating_sub(1) as f32) * 22.0;
+        let lines = wrap_text(msg, 900.0, 18);
+        let col = Color::new(1.0, 0.84, 0.80, 1.0);
+        let box_h = lines.len() as f32 * 23.0 + 14.0;
+        let y0 = sh - 112.0 - (lines.len().saturating_sub(1) as f32) * 23.0;
+        draw_rectangle(sw * 0.5 - 470.0, y0 - 20.0, 940.0, box_h, Color::new(0.24, 0.04, 0.04, 0.95));
+        draw_rectangle_lines(sw * 0.5 - 470.0, y0 - 20.0, 940.0, box_h, 2.0, Color::new(1.0, 0.42, 0.36, 1.0));
+        let mut y = y0;
         for line in lines {
-            let lw = measure_text(&line, None, 17, 1.0).width;
-            draw_text(&line, (sw - lw) / 2.0, y, 17.0, col);
-            y += 22.0;
+            let lw = measure_text(&line, None, 18, 1.0).width;
+            draw_text(&line, (sw - lw) / 2.0, y, 18.0, col);
+            y += 23.0;
         }
     }
     let hint = menu_hint(Screen::Worlds);
-    let hw = measure_text(hint, None, 15, 1.0).width;
-    draw_text(hint, (sw - hw) / 2.0, sh - 24.0, 15.0, Color::new(1.0, 1.0, 1.0, 0.5));
+    let hw = measure_text(hint, None, 16, 1.0).width;
+    draw_text(hint, (sw - hw) / 2.0, sh - 22.0, 16.0, Color::new(0.94, 0.96, 1.0, 0.95));
 }
 
 /// Dibuja la pantalla de entrada de nombre de mundo (nuevo mundo o
@@ -1487,8 +1677,8 @@ fn draw_world_name_screen(boot: &crate::Boot) {
         NamePurpose::SaveAs => "Escribe el nombre con el que quieres guardar este mundo",
         _ => "Escribe un nombre para el mundo (máx. 32 caracteres)",
     };
-    let swd = measure_text(sub, None, 18, 1.0).width;
-    draw_text(sub, (sw - swd) / 2.0, 108.0, 18.0, Color::new(0.8, 0.82, 0.86, 1.0));
+    let swd = measure_text(sub, None, 20, 1.0).width;
+    draw_text(sub, (sw - swd) / 2.0, 110.0, 20.0, Color::new(0.92, 0.94, 0.98, 1.0));
 
     let bw = (sw - 140.0).min(620.0).max(360.0);
     let bx = (sw - bw) / 2.0;
@@ -1497,14 +1687,14 @@ fn draw_world_name_screen(boot: &crate::Boot) {
     draw_rectangle(bx, by, bw, bh, Color::new(0.09, 0.10, 0.13, 1.0));
     draw_rectangle_lines(bx, by, bw, bh, 2.0, Color::new(0.75, 0.82, 0.95, 1.0));
     let (shown, col) = if boot.name_input.is_empty() {
-        ("Escribe un nombre...".to_string(), Color::new(0.5, 0.53, 0.58, 1.0))
+        ("Escribe un nombre...".to_string(), Color::new(0.74, 0.78, 0.86, 1.0))
     } else {
         (format!("{}|", boot.name_input), WHITE)
     };
     draw_text(&shown, bx + 16.0, by + 37.0, 25.0, col);
     let count = format!("{}/{}", boot.name_input.chars().count(), save::MAX_WORLD_NAME_CHARS);
-    let cw = measure_text(&count, None, 14, 1.0).width;
-    draw_text(&count, bx + bw - cw - 10.0, by + bh + 20.0, 14.0, Color::new(0.6, 0.63, 0.7, 1.0));
+    let cw = measure_text(&count, None, 16, 1.0).width;
+    draw_text(&count, bx + bw - cw - 10.0, by + bh + 22.0, 16.0, Color::new(0.82, 0.86, 0.93, 1.0));
 
     // Vista previa del archivo y versión que se marcará.
     let preview_name = save::sanitize_world_name(&boot.name_input);
@@ -1514,18 +1704,18 @@ fn draw_world_name_screen(boot: &crate::Boot) {
         preview_path,
         save::GAME_VERSION
     );
-    let pw = measure_text(&preview, None, 15, 1.0).width;
-    draw_text(&preview, (sw - pw) / 2.0, by + bh + 48.0, 15.0,
-        Color::new(0.68, 0.74, 0.82, 1.0));
+    let pw = measure_text(&preview, None, 17, 1.0).width;
+    draw_text(&preview, (sw - pw) / 2.0, by + bh + 52.0, 17.0,
+        Color::new(0.88, 0.92, 0.98, 1.0));
 
     if let Some(msg) = &boot.menu_error {
-        let lines = wrap_text(msg, bw.max(420.0), 17);
-        let col = Color::new(0.98, 0.45, 0.4, 1.0);
-        let mut y = by + bh + 82.0;
+        let lines = wrap_text(msg, bw.max(420.0), 18);
+        let col = Color::new(1.0, 0.84, 0.80, 1.0);
+        let mut y = by + bh + 86.0;
         for line in lines {
-            let lw = measure_text(&line, None, 17, 1.0).width;
-            draw_text(&line, (sw - lw) / 2.0, y, 17.0, col);
-            y += 22.0;
+            let lw = measure_text(&line, None, 18, 1.0).width;
+            draw_text(&line, (sw - lw) / 2.0, y, 18.0, col);
+            y += 23.0;
         }
     }
 
@@ -1543,13 +1733,13 @@ fn draw_world_name_screen(boot: &crate::Boot) {
         };
         draw_rectangle(r.x, r.y, r.w, r.h, bg);
         draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, if hovered { WHITE } else { Color::new(0.5, 0.55, 0.62, 1.0) });
-        let lw = measure_text(label, None, 20, 1.0).width;
-        draw_text(label, r.x + (r.w - lw) / 2.0, r.y + r.h / 2.0 + 7.0, 20.0,
-            if hovered { WHITE } else { Color::new(0.85, 0.87, 0.9, 1.0) });
+        let lw = measure_text(label, None, 22, 1.0).width;
+        draw_text(label, r.x + (r.w - lw) / 2.0, r.y + r.h / 2.0 + 7.0, 22.0,
+            if hovered { WHITE } else { Color::new(0.95, 0.97, 1.0, 1.0) });
     }
     let hint = menu_hint(Screen::WorldName);
-    let hw = measure_text(hint, None, 15, 1.0).width;
-    draw_text(hint, (sw - hw) / 2.0, sh - 24.0, 15.0, Color::new(1.0, 1.0, 1.0, 0.5));
+    let hw = measure_text(hint, None, 16, 1.0).width;
+    draw_text(hint, (sw - hw) / 2.0, sh - 22.0, 16.0, Color::new(0.94, 0.96, 1.0, 0.95));
 }
 
 /// Dibuja la pantalla de menú correspondiente (encima del mundo ya dibujado).
@@ -1660,8 +1850,8 @@ pub fn draw_menu(boot: &crate::Boot) {
                 boot.world_name,
                 save::GAME_VERSION
             )),
-            18,
-            Color::new(0.82, 0.82, 0.82, 1.0),
+            20,
+            Color::new(0.94, 0.96, 1.0, 1.0),
         ),
         Screen::Options => (
             Some(format!(
@@ -1673,8 +1863,8 @@ pub fn draw_menu(boot: &crate::Boot) {
                 boot.graphics_quality.label(),
                 boot.player.difficulty.label()
             )),
-            18,
-            Color::new(0.82, 0.82, 0.82, 1.0),
+            20,
+            Color::new(0.94, 0.96, 1.0, 1.0),
         ),
         Screen::ConfirmOverwrite => (
             Some(if boot.pending_world_name.is_empty() {
@@ -1685,15 +1875,15 @@ pub fn draw_menu(boot: &crate::Boot) {
                     boot.pending_world_name
                 )
             }),
-            18,
-            Color::new(0.85, 0.85, 0.85, 1.0),
+            20,
+            Color::new(0.94, 0.96, 1.0, 1.0),
         ),
         Screen::GameOver => (
             Some("Este mundo es hardcore: no hay respawn".to_string()),
             20,
             Color::new(0.9, 0.3, 0.3, 1.0),
         ),
-        _ => (None, 20, Color::new(0.8, 0.8, 0.8, 1.0)),
+        _ => (None, 20, Color::new(0.92, 0.94, 0.98, 1.0)),
     };
     if let Some(sub) = sub {
         let stw = measure_text(&sub, None, sub_size, 1.0).width;
@@ -1728,18 +1918,18 @@ pub fn draw_menu(boot: &crate::Boot) {
             }
             _ => b.label.to_string(),
         };
-        let tw = measure_text(&dyn_label, None, 20, 1.0).width;
+        let tw = measure_text(&dyn_label, None, 22, 1.0).width;
         // Fase 17A (wiki Hardcore trivia): los labels hardcore van en
         // ROJO (fiel a «Hardcore mode is written in red»).
         let label_color = match b.action {
             MenuAction::PlayHardcore | MenuAction::DeleteWorld => {
-                Color::new(0.9, 0.25, 0.25, 1.0)
+                Color::new(1.0, 0.42, 0.38, 1.0)
             }
             _ => {
                 if selected {
                     WHITE
                 } else {
-                    Color::new(0.85, 0.85, 0.85, 1.0)
+                    Color::new(0.95, 0.96, 1.0, 1.0)
                 }
             }
         };
@@ -1747,7 +1937,7 @@ pub fn draw_menu(boot: &crate::Boot) {
             &dyn_label,
             r.x + (r.w - tw) / 2.0,
             r.y + r.h / 2.0 + 7.0,
-            20.0,
+            22.0,
             label_color,
         );
     }
@@ -1761,54 +1951,63 @@ pub fn draw_menu(boot: &crate::Boot) {
             let mut y = last.y + last.h + 28.0;
             if boot.screen == Screen::Paused {
                 if let Some(msg) = &boot.menu_notice {
-                    let lw = measure_text(msg, None, 17, 1.0).width;
+                    let lw = measure_text(msg, None, 18, 1.0).width;
                     draw_text(
                         msg,
                         (sw - lw) / 2.0,
                         y,
-                        17.0,
-                        Color::new(0.55, 0.9, 0.6, 1.0),
+                        18.0,
+                        Color::new(0.72, 1.0, 0.78, 1.0),
                     );
-                    y += 24.0;
+                    y += 26.0;
                 }
             }
             if let Some(msg) = &boot.menu_error {
-                let lines = wrap_text(msg, 880.0, 17);
-                let col = Color::new(0.98, 0.45, 0.4, 1.0);
+                let lines = wrap_text(msg, 920.0, 18);
+                let col = Color::new(1.0, 0.84, 0.80, 1.0);
                 for line in lines {
-                    let lw = measure_text(&line, None, 17, 1.0).width;
-                    draw_text(&line, (sw - lw) / 2.0, y, 17.0, col);
-                    y += 22.0;
+                    let lw = measure_text(&line, None, 18, 1.0).width;
+                    draw_text(&line, (sw - lw) / 2.0, y, 18.0, col);
+                    y += 23.0;
                 }
             }
         }
     }
 
-    // Versión de la aplicación y del formato, visible en el menú principal.
+    // Versión de la aplicación, protocolo, altura del mundo y formato,
+    // bien visible en el menú principal.
     if boot.screen == Screen::MainMenu {
         let ver = format!(
-            "MineRust v{}  ·  formato de guardado v{}",
+            "CLIENTE: MineRust v{}  ·  Protocolo v{}  ·  Mundo {}×{}×{} (Y 0..{})  ·  Formato v{}",
             save::GAME_VERSION,
+            crate::net::PROTOCOL_VERSION,
+            crate::world::WORLD_SIZE_X,
+            crate::world::WORLD_SIZE_Z,
+            crate::world::WORLD_HEIGHT,
+            crate::world::WORLD_HEIGHT - 1,
             save::FORMAT_VERSION
         );
+        let vw = measure_text(&ver, None, 16, 1.0).width;
+        draw_rectangle(12.0, 8.0, vw + 20.0, 28.0, Color::new(0.08, 0.11, 0.16, 0.95));
+        draw_rectangle_lines(12.0, 8.0, vw + 20.0, 28.0, 1.5, Color::new(0.45, 0.68, 0.90, 0.9));
         draw_text(
             &ver,
+            22.0,
+            28.0,
             16.0,
-            24.0,
-            14.0,
-            Color::new(0.62, 0.66, 0.72, 1.0),
+            Color::new(0.90, 0.95, 1.0, 1.0),
         );
     }
 
     // Ayuda de navegación (específica de Game Over / confirmación).
     let hint = menu_hint(boot.screen);
-    let hw = measure_text(hint, None, 15, 1.0).width;
+    let hw = measure_text(hint, None, 16, 1.0).width;
     draw_text(
         hint,
         (sw - hw) / 2.0,
-        sh - 24.0,
-        15.0,
-        Color::new(1.0, 1.0, 1.0, 0.5),
+        sh - 22.0,
+        16.0,
+        Color::new(0.94, 0.96, 1.0, 0.95),
     );
 }
 
@@ -1934,8 +2133,31 @@ fn connect_server_now(boot: &mut crate::Boot) {
         }
     };
     boot.mp_address = addr.clone();
+    // Comprobación temprana de la versión con el último ping conocido; el
+    // handshake vuelve a validarla de forma autoritativa.
+    if let Some(Ok(st)) = boot.mp_ping.get(&addr) {
+        if !crate::net::versions_compatible(save::GAME_VERSION, &st.version) {
+            boot.mp_status = format!(
+                "Error: {}",
+                crate::net::version_mismatch_message(save::GAME_VERSION, &st.version)
+            );
+            return;
+        }
+        if st.protocol != crate::net::PROTOCOL_VERSION {
+            boot.mp_status = format!(
+                "Error: ERROR DE VERSIÓN: protocolo incompatible — cliente v{} (protocolo v{}), servidor v{} (protocolo v{})",
+                save::GAME_VERSION,
+                crate::net::PROTOCOL_VERSION,
+                st.version,
+                st.protocol
+            );
+            return;
+        }
+    }
     match boot.net.connect_with_password(&addr, &name, &boot.mp_password) {
         Ok(()) => {
+            boot.mp_server_version.clear();
+            boot.mp_server_protocol = 0;
             boot.mp_status = format!(
                 "Conectando a {} como {}…",
                 boot.net.address(),
@@ -2096,6 +2318,8 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
             boot.screen = Screen::MainMenu;
             boot.menu_sel = 0;
             boot.mp_status.clear();
+            boot.mp_server_version.clear();
+            boot.mp_server_protocol = 0;
             boot.mp_password.clear();
         }
         MenuAction::ConnectServer => {
@@ -2118,6 +2342,8 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
             let _ = boot.world.drain_net_outbox();
             boot.net_pending_edits.clear();
             boot.mp_lan = None;
+            boot.mp_server_version.clear();
+            boot.mp_server_protocol = 0;
             boot.mp_status = "Desconectado del servidor.".to_string();
             boot.chat_open = false;
             boot.chat_input.clear();

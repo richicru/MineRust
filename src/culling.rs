@@ -13,10 +13,12 @@
 use macroquad::math::{Mat4, Vec3, vec3};
 
 /// Radio de la esfera envolvente de un chunk: medio-diagonal de la
-/// caja 16×64×16 = √(8² + 32² + 8²) = √1152 ≈ 33.9411. (Literal
+/// caja 16×128×16 = √(8² + 64² + 8²) = √4224 ≈ 64.9923. (Literal
 /// precomputado — `f32::sqrt`/`powi` no son const en este toolchain;
-/// el test lo verifica contra el sqrt en runtime.)
-pub const CHUNK_SPHERE_RADIUS: f32 = 33.941_125;
+/// el test lo verifica contra el sqrt en runtime. Actualizado al subir
+/// WORLD_HEIGHT de 64 a 128: el radio antiguo de 64 capas dejaba fuera
+/// de la esfera las capas bajas y podía ocultar el terreno.)
+pub const CHUNK_SPHERE_RADIUS: f32 = 64.99231;
 
 /// Frustum de visión: 6 planos `[nx, ny, nz, d]` NORMALIZADOS; un
 /// punto p está dentro si `n·p + d ≥ 0` para los 6.
@@ -214,10 +216,12 @@ mod tests {
         // ci = cz * CHUNKS_X + cx (world.rs).
         let c = chunk_center(54); // 54 = 4*12 + 6 → (cx=6, cz=4)
         assert!((c.x - 104.0).abs() < 1e-4); // 6*16 + 8
-        assert!((c.y - 32.0).abs() < 1e-4); // 64/2
+        assert!((c.y - 64.0).abs() < 1e-4); // 128/2
         assert!((c.z - 72.0).abs() < 1e-4); // 4*16 + 8
-        // El literal del radio coincide con √1152 calculado en runtime.
-        let expect = (8.0f32 * 8.0 + 32.0 * 32.0 + 8.0 * 8.0).sqrt();
+        // El literal del radio coincide con la media diagonal calculada
+        // en runtime para la caja 16×WORLD_HEIGHT×16.
+        let half_h = crate::world::WORLD_HEIGHT as f32 / 2.0;
+        let expect = (8.0f32 * 8.0 + half_h * half_h + 8.0 * 8.0).sqrt();
         assert!((CHUNK_SPHERE_RADIUS - expect).abs() < 1e-3);
     }
 
@@ -225,13 +229,13 @@ mod tests {
     fn chunk_visible_spawn_mirando_minus_z() {
         // equivalents de juego: ojo en (96.5, 24.6, 96.5) mirando −Z
         // (yaw 0). El chunk de DELANTE (cz=4: z 64..80, ci=54) es
-        // visible; los de DETRÁS profundos (cz≥8: z ≥ 128) pulidos —
-        // la esfera grande (33.94) sólo pula los claramente tras el
-        // ojo (conservadurismo documentado ROADMAP 17E §2).
+        // visible; con la esfera de 128 capas (radio ~65) los chunks
+        // inmediatamente detrás siguen siendo conservadores (visibles),
+        // pero los claramente alejados (cz=10, z 160..176) se pulen.
         let eye = vec3(96.5, 24.6, 96.5);
         let f = Frustum::from_matrix(vp(eye, eye + vec3(0.0, 0.0, -10.0), FOVY, ASPECT));
         assert!(chunk_visible(&f, 54)); // (cx=6, cz=4) delante
-        assert!(!chunk_visible(&f, 8 * 12 + 6)); // (cx=6, cz=8) detrás
+        assert!(!chunk_visible(&f, 10 * 12 + 6)); // (cx=6, cz=10) detrás lejano
         assert!(!chunk_visible(&f, 11 * 12 + 0)); // esquina trasera lejana
     }
 
@@ -246,4 +250,14 @@ mod tests {
             .count();
         assert!(vis > 0 && vis < crate::world::CHUNKS_X * crate::world::CHUNKS_Z);
     }
+    #[test]
+    fn esfera_cubre_las_128_capas() {
+        // Regresión: al subir WORLD_HEIGHT a 128 el radio debe cubrir
+        // desde y=0 hasta y=127; con el radio viejo (64 capas) el terreno
+        // de y=4 podía quedar fuera y el culling ocultaba el suelo.
+        let c = chunk_center(0);
+        assert!(c.y - CHUNK_SPHERE_RADIUS <= 0.0);
+        assert!(c.y + CHUNK_SPHERE_RADIUS >= crate::world::WORLD_HEIGHT as f32);
+    }
+
 }

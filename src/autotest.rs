@@ -89,10 +89,13 @@ async fn shot(b: &mut Boot, path: &str) {
     next_frame().await;
 }
 
-/// dt del frame con el mismo clamp que el bucle principal.
+/// dt del frame con el mismo clamp que el bucle principal. En el guion
+/// bajo Xvfb los frames pueden ir a miles de FPS (dt ~0.0005 s): se pone un
+/// suelo de 1/120 s para que los bucles de física converjan en tiempo
+/// simulado razonable sin depender de la velocidad de la máquina.
 #[inline]
 fn dt() -> f32 {
-    get_frame_time().clamp(0.0, 0.05)
+    get_frame_time().clamp(1.0 / 120.0, 0.05)
 }
 
 /// Ejecuta un comando de IA (`ai::dispatch`) contra el Boot y devuelve las
@@ -351,7 +354,9 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     shot(b, "test_5_vuelo.png").await;
     b.player.flying = false;
     let mut landed2 = false;
-    for _ in 0..900 {
+    // Tope amplio: bajo Xvfb los frames pueden ser muy rápidos (dt pequeño)
+    // y 900 frames pueden quedarse a pocos centímetros de aterrizar.
+    for _ in 0..3000 {
         b.player.update(&b.world, dt(), Vec3::ZERO, false, false, false);
         b.render();
         next_frame().await;
@@ -10509,8 +10514,8 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     // (registro de jukeboxes al FINAL de la cola, tras hardcore);
     // 17D sube a 22 (máscara de logros al FINAL, tras jukeboxes).
     check!(
-        "16E: save actual (FORMAT_VERSION 25: bloque v23 + metadatos + chunks dinámicos)",
-        crate::save::FORMAT_VERSION == 25
+        "16E: save actual (FORMAT_VERSION 26: bloque v23 + metadatos + chunks dinámicos + altura 128)",
+        crate::save::FORMAT_VERSION == 26 && crate::world::WORLD_HEIGHT == 128
     );
     check!(
         "16E: items::parse reconoce los 12 bloques por nombre y por ID (give/place/get automáticos)",
@@ -11144,8 +11149,8 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     // (roundtrip_v19_weather / migrate_v18_weather_none /
     // legacy_v17_chain_weather_none — el checksum es privado).
     check!(
-        "16F: save v19 — el clima sigue persistiendo (FORMAT_VERSION 25)",
-        crate::save::FORMAT_VERSION == 25
+        "16F: save v19 — el clima sigue persistiendo (FORMAT_VERSION 26)",
+        crate::save::FORMAT_VERSION == 26
     );
     b.weather.force(crate::weather::Kind::Storm);
     b.weather.remain = 1234;
@@ -16145,7 +16150,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         let mut out41b = Vec::new();
         handle_boot_command(b, &mut out41b, &format!("load {}", path41), &mut q41);
         check!(
-            "41: guardar/cargar v25 conserva los chunks dinámicos y sus ediciones",
+            "41: guardar/cargar v26 conserva los chunks dinámicos y sus ediciones",
             out41.last().map_or(false, |l| l.starts_with("AI> OK save"))
                 && out41b.last().map_or(false, |l| l.starts_with("AI> OK load"))
                 && b.screen == Screen::Playing

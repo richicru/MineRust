@@ -1,4 +1,4 @@
-//! Multijugador de MineRust (protocolo TCP binario v5).
+//! Multijugador de MineRust (protocolo TCP binario v6).
 //!
 //! - **Servidor dedicado headless** (`minerust-servidor`): sin ventana ni
 //!   OpenGL. Mantiene la semilla, ediciones por dimensión con variante,
@@ -27,7 +27,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::crypto;
 
 pub const DEFAULT_PORT: u16 = 25565;
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
+/// Versión de esta build (Cargo.toml). Cliente y servidor deben coincidir
+/// exactamente; el handshake la intercambia y la rechaza si difiere.
+pub const GAME_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_PLAYERS: usize = 16;
 pub const MAX_NAME_LEN: usize = 16;
 pub const MAX_MOTD_LEN: usize = 64;
@@ -35,6 +38,9 @@ pub const MAX_CHAT_LEN: usize = 200;
 pub const MAX_PASSWORD_LEN: usize = 64;
 /// Último ID de bloque válido del juego (BLOCK_COUNT = 197 -> 0..=196).
 pub const MAX_BLOCK_ID: u8 = 196;
+/// Altura del mundo (coincide con `crate::world::WORLD_HEIGHT`; net.rs es
+/// biblioteca compartida con el servidor y no importa el módulo de mundo).
+pub const NET_WORLD_HEIGHT: i32 = 128;
 /// Periodo del tick del servidor y de los snapshots (20 Hz).
 pub const TICK_MS: u64 = 50;
 /// Periodo con el que el cliente envía su estado (20 Hz).
@@ -121,6 +127,22 @@ const MAX_LEVEL_EDITS: u32 = 8_000_000;
 // ---------------------------------------------------------------------------
 // Tipos públicos de estado
 // ---------------------------------------------------------------------------
+
+/// ¿La versión del servidor coincide exactamente con la del cliente?
+pub fn versions_compatible(client: &str, server: &str) -> bool {
+    let c = client.trim();
+    let s = server.trim();
+    !c.is_empty() && c == s
+}
+
+/// Mensaje legible y accionable para un desajuste de versión.
+pub fn version_mismatch_message(client: &str, server: &str) -> String {
+    format!(
+        "ERROR DE VERSIÓN: cliente MineRust v{} y servidor MineRust v{} no coinciden. Instala la misma versión en ambos lados para conectar.",
+        client.trim(),
+        server.trim()
+    )
+}
 
 /// Cambio de bloque replicado por el servidor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -904,6 +926,10 @@ pub fn advance_walk_cycle(r: &mut RemotePlayer, dt: f32) {
 /// Datos que el servidor envía al entrar a jugar.
 #[derive(Clone, Debug)]
 pub struct WelcomeInfo {
+    /// Versión del servidor (debe coincidir con la del cliente).
+    pub server_version: String,
+    /// Protocolo aceptado por el servidor.
+    pub protocol: u16,
     pub player_id: u32,
     pub account_id: String,
     pub seed: u32,
@@ -2909,7 +2935,7 @@ fn load_server_save(path: &Path) -> Result<Option<ServerSave>, String> {
             let block = cur.u8().ok_or("guardado de servidor truncado (edits)")?;
             (0u8, block, 0u8)
         };
-        if y < 64 && block <= MAX_BLOCK_ID {
+        if y < NET_WORLD_HEIGHT && block <= MAX_BLOCK_ID {
             edits.insert((dim, x, y, z), StoredEdit { block, variant: variant.min(15) });
         }
     }
@@ -3413,6 +3439,7 @@ fn chat_payload(id: u32, text: &str) -> Vec<u8> {
 fn welcome_payload(info: &WelcomeInfo) -> Vec<u8> {
     let mut wp = Vec::new();
     wp.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+    push_str(&mut wp, &info.server_version);
     wp.extend_from_slice(&info.player_id.to_le_bytes());
     push_str(&mut wp, &info.account_id);
     wp.extend_from_slice(&info.seed.to_le_bytes());
@@ -3785,10 +3812,24 @@ impl ServerState {
                             self.reject_client(ci, "saludo inválido");
                             return;
                         };
+                        let Some(client_version) = cur.string() else {
+                            self.reject_client(ci, "saludo inválido (versión del cliente)");
+                            return;
+                        };
                         if proto != PROTOCOL_VERSION {
                             self.reject_client(
                                 ci,
-                                &format!("protocolo incompatible (servidor v{})", PROTOCOL_VERSION),
+                                &format!(
+                                    "protocolo incompatible: servidor MineRust v{} (protocolo v{}), cliente MineRust v{} (protocolo v{})",
+                                    GAME_VERSION, PROTOCOL_VERSION, client_version, proto
+                                ),
+                            );
+                            return;
+                        }
+                        if !versions_compatible(&client_version, GAME_VERSION) {
+                            self.reject_client(
+                                ci,
+                                &version_mismatch_message(&client_version, GAME_VERSION),
                             );
                             return;
                         }
@@ -3822,6 +3863,7 @@ impl ServerState {
                         );
                         let mut kp = Vec::new();
                         kp.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+                        push_str(&mut kp, GAME_VERSION);
                         kp.extend_from_slice(&self.server_pub);
                         kp.extend_from_slice(&nonce);
                         let c = &mut self.clients[ci];
@@ -3899,7 +3941,7 @@ impl ServerState {
                 if !cur.done() {
                     return;
                 }
-                if e.y < 0 || e.y >= 64 || e.block > MAX_BLOCK_ID || e.variant > 15 || e.dim > 2 {
+                if e.y < 0 || e.y >= NET_WORLD_HEIGHT || e.block > MAX_BLOCK_ID || e.variant > 15 || e.dim > 2 {
                     self.send_edit_result_to(ci, S_BLOCK_REJECT, &e);
                     return;
                 }
@@ -4123,7 +4165,7 @@ impl ServerState {
                     return;
                 }
                 let c = c.sanitized();
-                if !c.valid() || c.pos().1 < 0 || c.pos().1 >= 64 {
+                if !c.valid() || c.pos().1 < 0 || c.pos().1 >= NET_WORLD_HEIGHT {
                     return;
                 }
                 let pos = c.pos();
@@ -4496,6 +4538,8 @@ impl ServerState {
         }
         let world = self.world_state();
         let info = WelcomeInfo {
+            server_version: GAME_VERSION.to_string(),
+            protocol: PROTOCOL_VERSION,
             player_id: session_id,
             account_id: crypto::hex_encode(&account_raw_id),
             seed: self.seed,
@@ -5992,6 +6036,7 @@ fn client_thread(
     let eph_pub = crypto::x25519_base(&eph_sk);
     let mut hp = Vec::new();
     hp.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+    push_str(&mut hp, GAME_VERSION);
     hp.extend_from_slice(&eph_pub);
     push_str(&mut hp, &name);
     if stream.write_all(&frame(C_HELLO, &hp)).is_err() {
@@ -6026,11 +6071,19 @@ fn client_thread(
         return;
     }
     let proto = kcur.u16().unwrap_or(0);
+    let Some(server_version) = kcur.string() else {
+        fail("handshake inválido (el servidor no envió su versión; actualiza ambos lados)".into());
+        return;
+    };
     if proto != PROTOCOL_VERSION {
         fail(format!(
-            "servidor incompatible (v{}); este cliente usa protocolo v{}",
-            proto, PROTOCOL_VERSION
+            "ERROR DE VERSIÓN: protocolo incompatible — cliente MineRust v{} (protocolo v{}), servidor MineRust v{} (protocolo v{}). Actualiza ambos lados a la misma versión.",
+            GAME_VERSION, PROTOCOL_VERSION, server_version, proto
         ));
+        return;
+    }
+    if !versions_compatible(GAME_VERSION, &server_version) {
+        fail(version_mismatch_message(GAME_VERSION, &server_version));
         return;
     }
     let Some(server_pub) = kcur.array::<32>() else {
@@ -6106,9 +6159,19 @@ fn client_thread(
         let mut cur = Cursor::new(&payload[1..]);
         match ty {
             S_WELCOME => {
+                let mut version_error: Option<String> = None;
                 let parse = (|| -> Option<WelcomeInfo> {
                     let proto = cur.u16()?;
+                    let server_version = cur.string()?;
                     if proto != PROTOCOL_VERSION {
+                        version_error = Some(format!(
+                            "ERROR DE VERSIÓN: protocolo incompatible — cliente MineRust v{} (protocolo v{}), servidor MineRust v{} (protocolo v{})",
+                            GAME_VERSION, PROTOCOL_VERSION, server_version, proto
+                        ));
+                        return None;
+                    }
+                    if !versions_compatible(GAME_VERSION, &server_version) {
+                        version_error = Some(version_mismatch_message(GAME_VERSION, &server_version));
                         return None;
                     }
                     let player_id = cur.u32()?;
@@ -6130,6 +6193,8 @@ fn client_thread(
                         return None;
                     }
                     Some(WelcomeInfo {
+                        server_version,
+                        protocol: proto,
                         player_id,
                         account_id,
                         seed,
@@ -6148,7 +6213,7 @@ fn client_thread(
                     })
                 })();
                 let Some(wi) = parse else {
-                    fail("bienvenida inválida".into());
+                    fail(version_error.unwrap_or_else(|| "bienvenida inválida".into()));
                     return;
                 };
                 pending_token = wi.token.clone();
@@ -6237,7 +6302,7 @@ fn client_thread(
                             write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_STATE, &p)
                         }
                         ClientCmd::Block(e) => {
-                            let e = BlockEdit { y: e.y.clamp(0, 63), dim: e.dim.min(2), ..e };
+                            let e = BlockEdit { y: e.y.clamp(0, NET_WORLD_HEIGHT - 1), dim: e.dim.min(2), ..e };
                             let mut p = Vec::with_capacity(12);
                             push_edit(&mut p, &e);
                             write_secure_frame(&mut stream, &send_key, &mut send_ctr, C_BLOCK, &p)
@@ -6938,12 +7003,21 @@ impl NetClient {
         let mut out = Vec::new();
         let mut events: Vec<RawEvent> = Vec::new();
         if let Some(rx) = &self.rx_ev {
+            let mut had_terminal = false;
             loop {
                 match rx.try_recv() {
-                    Ok(ev) => events.push(ev),
+                    Ok(ev) => {
+                        if matches!(ev, RawEvent::Error(_) | RawEvent::Disconnected(_)) {
+                            had_terminal = true;
+                        }
+                        events.push(ev);
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        if self.connecting || self.connected {
+                        // Si el hilo ya envió un error/desconexión explícito
+                        // (p. ej. ERROR DE VERSIÓN en el handshake), no lo
+                        // tapamos con un genérico al cerrarse el canal.
+                        if !had_terminal && (self.connecting || self.connected) {
                             events.push(RawEvent::Error(
                                 "el hilo de red terminó inesperadamente".to_string(),
                             ));
@@ -9206,4 +9280,81 @@ mod tests {
         let st3 = PlayerNetState { flags: FLAG_SNEAKING | FLAG_SPRINTING, ..st0 }.sanitized();
         assert!(st3.is_sneaking() && st3.is_sprinting());
     }
+    #[test]
+    fn version_compatibility_requires_exact_same_version_and_clear_error() {
+        assert!(versions_compatible(GAME_VERSION, GAME_VERSION));
+        assert!(versions_compatible(" 0.7.0 ", "0.7.0"));
+        assert!(!versions_compatible("0.7.0", "0.6.0"));
+        assert!(!versions_compatible("", ""));
+        let msg = version_mismatch_message("0.7.0", "0.6.0");
+        assert!(msg.contains("ERROR DE VERSIÓN"));
+        assert!(msg.contains("cliente MineRust v0.7.0"));
+        assert!(msg.contains("servidor MineRust v0.6.0"));
+        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(NET_WORLD_HEIGHT, 128);
+    }
+
+    #[test]
+    fn servidor_rechaza_hello_con_otra_version_con_mensaje_claro() {
+        let srv = LocalServer::start("127.0.0.1", 0, Some(7), 4, None, "prueba").unwrap();
+        let mut s = TcpStream::connect(srv.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        push_str(&mut payload, "0.0.0-vieja");
+        payload.extend_from_slice(&[0u8; 32]); // clave pública dummy (se rechaza antes)
+        push_str(&mut payload, "Tester");
+        s.write_all(&frame(C_HELLO, &payload)).unwrap();
+        let mut hdr = [0u8; 2];
+        s.read_exact(&mut hdr).unwrap();
+        let len = u16::from_le_bytes(hdr) as usize;
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).unwrap();
+        assert_eq!(body[0], S_ERROR, "debe responder S_ERROR");
+        let mut cur = Cursor::new(&body[1..]);
+        let msg = cur.string().expect("mensaje de error");
+        assert!(msg.contains("ERROR DE VERSIÓN"), "mensaje: {}", msg);
+        assert!(msg.contains("cliente MineRust v0.0.0-vieja"), "mensaje: {}", msg);
+        assert!(msg.contains(&format!("servidor MineRust v{}", GAME_VERSION)), "mensaje: {}", msg);
+    }
+
+    #[test]
+    fn cliente_rechaza_servidor_con_otra_version_en_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut hdr = [0u8; 2];
+            sock.read_exact(&mut hdr).unwrap();
+            let len = u16::from_le_bytes(hdr) as usize;
+            let mut body = vec![0u8; len];
+            sock.read_exact(&mut body).unwrap();
+            assert_eq!(body[0], C_HELLO);
+            let mut p = Vec::new();
+            p.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+            push_str(&mut p, "0.0.0-vieja");
+            p.extend_from_slice(&[9u8; 32]);
+            p.extend_from_slice(&[7u8; 16]);
+            sock.write_all(&frame(S_KEY, &p)).unwrap();
+            thread::sleep(Duration::from_millis(250));
+        });
+        let mut c = NetClient::new();
+        c.connect(&addr.to_string(), "Tester").unwrap();
+        let mut err = None;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) && err.is_none() {
+            for e in c.poll() {
+                if let NetEvent::Error(m) | NetEvent::Disconnected(m) = e {
+                    err = Some(m);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let msg = err.expect("el cliente debe rechazar la versión distinta");
+        assert!(msg.contains("ERROR DE VERSIÓN"), "mensaje: {}", msg);
+        assert!(msg.contains("cliente MineRust v0.7.0"), "mensaje: {}", msg);
+        assert!(msg.contains("servidor MineRust v0.0.0-vieja"), "mensaje: {}", msg);
+        let _ = handle.join();
+    }
+
 }

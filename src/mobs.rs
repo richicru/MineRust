@@ -3711,8 +3711,15 @@ impl MobManager {
                         };
                     }
                 }
-                // Movemento horizontal con colisión por ejes + auto-salto.
-                if move_dir.length_squared() > 1e-6 {
+                // Movimiento horizontal con colisión por ejes + auto-salto.
+                // El retroceso activo (vel.x/z > umbral) tiene PRIORIDAD:
+                // mientras dura el empujón el mob no avanza con su IA. Sin
+                // esto, un zombi persiguiendo cancelaba el empujón en el
+                // mismo tick (avanzaba ~0.17 hacia el jugador frente a
+                // ~0.20 de knockback) y apenas se veía 0.03 bloques de
+                // retroceso total.
+                let knockback_active = m.vel.x.abs() >= 0.05 || m.vel.z.abs() >= 0.05;
+                if move_dir.length_squared() > 1e-6 && !knockback_active {
                     let dir = move_dir.normalize();
                     // Fase 13C (wiki Soul Sand): "It slows the movement
                     // of any player or mob" — los mobs sobre arena de
@@ -8865,6 +8872,47 @@ mod tests {
             "zombi lento: avanzó {:.4} (máx {:.4})",
             zx0 - zx1,
             max_step
+        );
+    }
+
+    #[test]
+    fn retroceso_visible_aunque_el_mob_persiga_al_jugador() {
+        // Regresión 20-dic-2026: los mobs que persiguen (zombi) cancelaban
+        // el knockback con su paso de IA en el mismo tick. Ahora el empujón
+        // tiene prioridad mientras dura y se ven ~0.6 bloques de retroceso.
+        let mut w = test_world();
+        let h = platform(&mut w, 92, 104, 92, 100);
+        let mut p = Player::new(vec3(96.5, h as f32 + 1.0, 96.5));
+        let mut mgr = MobManager::new(781);
+        let mut drops = DropManager::new();
+        let y = h as f32 + 1.0;
+        let id = mgr.spawn_at(MobKind::Zombie, vec3(98.5, y, 96.5));
+        // Un tick persiguiendo (acerca al jugador) y luego el golpe.
+        mgr.tick(&mut w, &mut p, &noon(), &mut drops, &crate::weather::Fx::default());
+        let before = mgr.get(id).unwrap().pos.x;
+        assert!(before < 98.5, "el zombi persigue al jugador");
+        let died = mgr.hit_mob(id, 1, vec3(4.0, 0.0, 0.0), &mut drops, 0);
+        assert!(!died);
+        for _ in 0..6 {
+            mgr.tick(&mut w, &mut p, &noon(), &mut drops, &crate::weather::Fx::default());
+        }
+        let after = mgr.get(id).unwrap().pos.x;
+        assert!(
+            after > before + 0.35,
+            "retroceso visible contra IA de persecución: {:.3} -> {:.3}",
+            before,
+            after
+        );
+        // Al agotarse el knockback el zombi vuelve a perseguir.
+        for _ in 0..30 {
+            mgr.tick(&mut w, &mut p, &noon(), &mut drops, &crate::weather::Fx::default());
+        }
+        let later = mgr.get(id).unwrap().pos.x;
+        assert!(
+            later < after,
+            "tras el retroceso la IA reanuda la persecución: {:.3} -> {:.3}",
+            after,
+            later
         );
     }
 

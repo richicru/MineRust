@@ -1,4 +1,4 @@
-//! Mundo de voxels: almacenamiento por chunks (144 iniciales en 192×192×64
+//! Mundo de voxels: almacenamiento por chunks (144 iniciales en 192×192×128
 //! + chunks dinámicos generados automáticamente al acercarse al borde del
 //! Overworld), generación de terreno determinista (colinas, playas de
 //! arena, estratos, minerales y robles) y acceso/edición de bloques con
@@ -13,7 +13,13 @@ use std::collections::{BTreeSet, HashMap};
 /// Tamaño horizontal de un chunk (X y Z).
 pub const CHUNK_SIZE: usize = 16;
 /// Altura del mundo en bloques (Y).
-pub const WORLD_HEIGHT: usize = 64;
+///
+/// 20-dic-2026: ampliada de 64 a 128 capas (altura clásica de Minecraft
+/// 1.0) para construcciones grandes. Los guardados legacy de 64 capas se
+/// migran automáticamente al cargar (`save.rs` v26).
+pub const WORLD_HEIGHT: usize = 128;
+/// Altura de los guardados legacy (<= v25) y del formato de mapa previo.
+pub const LEGACY_WORLD_HEIGHT: usize = 64;
 /// Número de chunks en X.
 pub const CHUNKS_X: usize = 12;
 /// Número de chunks en Z.
@@ -22,8 +28,10 @@ pub const CHUNKS_Z: usize = 12;
 pub const WORLD_SIZE_X: usize = CHUNKS_X * CHUNK_SIZE; // 192
 pub const WORLD_SIZE_Z: usize = CHUNKS_Z * CHUNK_SIZE; // 192
 
-/// Nº de voxels por chunk: 16*16*64.
+/// Nº de voxels por chunk: 16*16*128.
 pub const CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * WORLD_HEIGHT;
+/// Nº de voxels por chunk en los guardados legacy (16*16*64).
+pub const LEGACY_CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * LEGACY_WORLD_HEIGHT;
 
 /// Semilla del mundo (fija para reproducibilidad; cámbiala para otro mundo).
 pub const WORLD_SEED: u32 = 1337;
@@ -174,8 +182,8 @@ fn chunk_lookup_from_positions(pos: &[(i32, i32)]) -> HashMap<(i32, i32), usize>
 
 pub struct World {
     /// Voxels por chunk. Los primeros CHUNKS_X*CHUNKS_Z (144) son la
-    /// región inicial 192×192×64 (compatibilidad total con guardados y
-    /// tests); los chunks dinámicos generados al acercarse al borde se
+    /// región inicial 192×192×128 (128 capas; los guardados legacy de 64
+    /// se expanden al cargar); los chunks dinámicos generados al acercarse al borde se
     /// añaden al final.
     chunks: Vec<[u8; CHUNK_AREA]>,
     /// Coordenadas (cx, cz) de cada chunk en `chunks` (mismo índice).
@@ -6031,9 +6039,10 @@ mod tests {
         w.set(gx + 5, 48, gz, crate::blocks::STONE);
         w.set(gx + 5, 47, gz, crate::blocks::MUSHROOM_BROWN);
         assert!(w.grow_huge_mushroom((gx + 5, 47, gz), true).is_none());
-        // Tope de altura: y+5 ≥ 64 → NO crece.
-        w.set(160, 59, 160, crate::blocks::MUSHROOM_BROWN);
-        assert!(w.grow_huge_mushroom((160, 59, 160), true).is_none());
+        // Tope de altura: y+5 ≥ WORLD_HEIGHT → NO crece.
+        let near_top = WORLD_HEIGHT as i32 - 5;
+        w.set(160, near_top, 160, crate::blocks::MUSHROOM_BROWN);
+        assert!(w.grow_huge_mushroom((160, near_top, 160), true).is_none());
     }
 
     // ---- Fase 16E: variantes de bloque (ROADMAP 16E §3) ----

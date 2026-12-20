@@ -835,9 +835,9 @@ pub fn draw_tree(boot: &crate::Boot) {
         let name = NAMES[id];
         let desc = DESCRIPTIONS[id];
         let nw = measure_text(name, None, 18, 1.0).width;
-        let dw = measure_text(desc, None, 14, 1.0).width;
+        let dw = measure_text(desc, None, 16, 1.0).width;
         let bw = nw.max(dw) + 24.0;
-        let bh = 54.0;
+        let bh = 60.0;
         let r = tooltip_rect(mx, my, bw, bh, sw, sh);
         // Marco púrpura + fondo oscuro (estilo de tooltip de Java 1.0).
         draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.08, 0.02, 0.14, 0.94));
@@ -847,19 +847,20 @@ pub fn draw_tree(boot: &crate::Boot) {
         } else {
             Color::new(0.82, 0.82, 0.82, 1.0)
         };
-        draw_text(name, r.x + 12.0, r.y + 22.0, 18.0, name_col);
-        draw_text(desc, r.x + 12.0, r.y + 43.0, 14.0, Color::new(0.88, 0.88, 0.92, 1.0));
+        draw_text(name, r.x + 12.0, r.y + 24.0, 20.0, name_col);
+        draw_text(desc, r.x + 12.0, r.y + 47.0, 16.0, Color::new(0.96, 0.96, 1.0, 1.0));
     }
 
     // --- Hint (sin glifos ausentes) ---
     let hint = TREE_HINT;
-    let hw = measure_text(hint, None, 14, 1.0).width;
+    let hw = measure_text(hint, None, 17, 1.0).width;
+    draw_rectangle(0.0, sh - 40.0, sw, 40.0, Color::new(0.0, 0.0, 0.0, 0.86));
     draw_text(
         hint,
         (sw - hw) / 2.0,
-        sh - 18.0,
-        14.0,
-        Color::new(0.8, 0.8, 0.8, 1.0),
+        sh - 15.0,
+        17.0,
+        Color::new(0.96, 0.97, 1.0, 1.0),
     );
 }
 

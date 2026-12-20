@@ -22,10 +22,12 @@
 !/docs/
 !/ai_probe.py
 !/selftest_bugs.py
+!/mapforge/
 
 # Aunque se designore una carpeta, dentro de ella nunca se cuelan
 # artefactos locales:
 # (las reglas de abajo se aplican a cualquier profundidad)
+**/target/
 **/__pycache__/
 **/*.pyc
 **/*.log

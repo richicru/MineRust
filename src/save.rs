@@ -78,6 +78,10 @@
 //!           Nether, End], contador u32 + entradas (cx i32, cz i32,
 //!           CHUNK_AREA bytes). Si no hay ninguno se omite por completo
 //!           (cuerpo v24 idéntico). Los <= v24 cargan sin chunks extra.
+//! [v26]     Altura del mundo 64 -> 128 capas (CHUNK_AREA = 16*16*128).
+//!           Los guardados <= v25 traen chunks de 64 capas y se migran
+//!           al cargar expandiendo cada columna con 64 capas de AIR
+//!           encima (las posiciones y ediciones existentes no cambian).
 //! [final]   checksum u32: suma envoltoria de todos los bytes anteriores
 //! ```
 //!
@@ -171,8 +175,10 @@ pub const SAVES_DIR: &str = "mundos";
 pub const GAME_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Longitud máxima (en caracteres) del nombre de un mundo.
 pub const MAX_WORLD_NAME_CHARS: usize = 32;
-/// Versión del formato actual (v25: chunks dinámicos opcionales de la
-/// generación automática más allá de 192×192, tras los metadatos v24;
+/// Versión del formato actual (v26: altura ampliada a 128 capas — los
+/// guardados <= v25 de 64 capas se expanden al cargar; v25: chunks
+/// dinámicos opcionales de la generación automática más allá de 192×192,
+/// tras los metadatos v24;
 /// v24: metadatos de mundo con nombre + versión del juego; el bloque v23
 /// de dificultad/encantamientos se escribe siempre antes de los
 /// metadatos. v23: mejora 2 — bloque
@@ -184,7 +190,7 @@ pub const MAX_WORLD_NAME_CHARS: usize = 32;
 /// bloques; v17: armadura equipada; v16: mesas de brewing + efectos de
 /// poción; v15: paquete de encantamientos por ranura/drop + experiencia
 /// del jugador, Fase 15A).
-pub const FORMAT_VERSION: u32 = 25;
+pub const FORMAT_VERSION: u32 = 26;
 /// Magic del bloque de metadatos v24 (nombre del mundo + versión del juego).
 const META_MAGIC: &[u8; 4] = b"MRM1";
 /// Versiones legacy aceptadas al cargar (se migran a la actual).
@@ -241,6 +247,9 @@ const LEGACY_V23: u32 = 23;
 /// Varios mundos con nombre (v24): metadatos de nombre + versión del
 /// juego. Aceptada como legacy (sin chunks dinámicos v25).
 const LEGACY_V24: u32 = 24;
+/// Chunks dinámicos (v25): metadatos + extensión opcional. Aceptada como
+/// legacy: sus chunks tienen 64 capas y se expanden a 128 al cargar.
+const LEGACY_V25: u32 = 25;
 /// Espacio de ítems legacy (pre-v11): FIRST_NON_BLOCK=100, 53 ítems
 /// (100..=152). Al cargar un guardado <= v10 los IDs se desplazan +12.
 const LEGACY_ITEM_BASE: u16 = 100;
@@ -1197,6 +1206,32 @@ pub fn list_saves() -> Vec<SaveInfo> {
 
 /// Carga y valida un archivo de guardado. Errores de `InvalidData` si el
 /// magic, la versión, el tamaño o el checksum no cuadran.
+/// Lee un chunk del buffer en el layout de `version`: los guardados v26+
+/// traen 128 capas (CHUNK_AREA); los legacy (<= v25) traen 64 capas
+/// (LEGACY_CHUNK_AREA) y se expanden dejando las 64 capas superiores AIR.
+fn read_chunk_current(
+    buf: &[u8],
+    off: &mut usize,
+    version: u32,
+    chunk_area: usize,
+) -> [u8; crate::world::CHUNK_AREA] {
+    let mut out = [0u8; crate::world::CHUNK_AREA];
+    if version >= FORMAT_VERSION {
+        out.copy_from_slice(&buf[*off..*off + chunk_area]);
+        *off += chunk_area;
+    } else {
+        let old_area = crate::world::LEGACY_CHUNK_AREA;
+        let old = &buf[*off..*off + old_area];
+        let layer = crate::world::CHUNK_SIZE * crate::world::CHUNK_SIZE;
+        for y in 0..crate::world::LEGACY_WORLD_HEIGHT {
+            out[y * layer..(y + 1) * layer]
+                .copy_from_slice(&old[y * layer..(y + 1) * layer]);
+        }
+        *off += old_area;
+    }
+    out
+}
+
 pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
     let mut buf = Vec::new();
     File::open(path)?.read_to_end(&mut buf)?;
@@ -1237,10 +1272,11 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
         && version != LEGACY_V22
         && version != LEGACY_V23
         && version != LEGACY_V24
+        && version != LEGACY_V25
     {
         return Err(io_err(&format!(
             "versión de formato {} no soportada (actual: {}, legacy: 2..={})",
-            version, FORMAT_VERSION, LEGACY_V24
+            version, FORMAT_VERSION, LEGACY_V25
         )));
     }
     let n_chunks = CHUNKS_X * CHUNKS_Z;
@@ -1263,7 +1299,7 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
         // (máscara de logros incluida) antes de los bloques variables de
         // v23 (dificultad/encantamientos) y v24 (metadatos del mundo),
         // que se validan más abajo.
-        FORMAT_VERSION | LEGACY_V24 | LEGACY_V23 | LEGACY_V22 => {
+        FORMAT_VERSION | LEGACY_V25 | LEGACY_V24 | LEGACY_V23 | LEGACY_V22 => {
             60 + SLOTS * 9 + 4 + 4 + 4 + 9 + 3 + 4 + 4 + 4 + 1 + 2 + 4 + 4 + 20 + 4 * 9 + 4 + 9 + 4 + 4
         }
         // v21 (Fase 17B): el contador de jukeboxes (4 B) al FINAL de la
@@ -1317,16 +1353,21 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
         LEGACY_V3 => 60 + SLOTS * 3 + 4,
         _ => 60,
     };
-    let mut min_len = 16 + n_chunks * crate::world::CHUNK_AREA + tail_min;
+    let chunk_area = if version >= FORMAT_VERSION {
+        crate::world::CHUNK_AREA
+    } else {
+        crate::world::LEGACY_CHUNK_AREA
+    };
+    let mut min_len = 16 + n_chunks * chunk_area + tail_min;
     if version >= LEGACY_V12 {
         // Fase 13C (v12): los chunks del Nether ocupan lo mismo que los
         // del Overworld y van JUSTO después.
-        min_len += n_chunks * crate::world::CHUNK_AREA;
+        min_len += n_chunks * chunk_area;
     }
     if version >= LEGACY_V13 {
         // Fase 14A (v13): los chunks del END ("a third map") van tras
         // los del Nether.
-        min_len += n_chunks * crate::world::CHUNK_AREA;
+        min_len += n_chunks * chunk_area;
     }
     if buf.len() < min_len {
         return Err(io_err(&format!(
@@ -1358,10 +1399,7 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
     let mut chunks: Vec<[u8; crate::world::CHUNK_AREA]> =
         Vec::with_capacity(n_chunks);
     for _ in 0..n_chunks {
-        let mut c = [0u8; crate::world::CHUNK_AREA];
-        c.copy_from_slice(&buf[off..off + crate::world::CHUNK_AREA]);
-        chunks.push(c);
-        off += crate::world::CHUNK_AREA;
+        chunks.push(read_chunk_current(&buf, &mut off, version, chunk_area));
     }
     // Fase 13C/14A (v12/v13, wiki The Nether / The End — "a second
     // map" / "a third map"): los chunks del NETHER van JUSTO después
@@ -1376,19 +1414,13 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
     if version >= LEGACY_V12 {
         let mut ne = Vec::with_capacity(n_chunks);
         for _ in 0..n_chunks {
-            let mut c = [0u8; crate::world::CHUNK_AREA];
-            c.copy_from_slice(&buf[off..off + crate::world::CHUNK_AREA]);
-            ne.push(c);
-            off += crate::world::CHUNK_AREA;
+            ne.push(read_chunk_current(&buf, &mut off, version, chunk_area));
         }
         nether_chunks = Some(ne);
         if version >= LEGACY_V13 {
             let mut en = Vec::with_capacity(n_chunks);
             for _ in 0..n_chunks {
-                let mut c = [0u8; crate::world::CHUNK_AREA];
-                c.copy_from_slice(&buf[off..off + crate::world::CHUNK_AREA]);
-                en.push(c);
-                off += crate::world::CHUNK_AREA;
+                en.push(read_chunk_current(&buf, &mut off, version, chunk_area));
             }
             end_chunks = Some(en);
         }
@@ -1985,11 +2017,11 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
     // bytes extra, el mundo no tiene chunks fuera de la región inicial.
     let mut extra_chunks: [Vec<((i32, i32), [u8; CHUNK_AREA])>; 3] =
         [Vec::new(), Vec::new(), Vec::new()];
-    if version >= FORMAT_VERSION && off < end {
+    if version >= LEGACY_V25 && off < end {
         for (d, slot) in extra_chunks.iter_mut().enumerate() {
             if off + 4 > end {
                 return Err(io_err(&format!(
-                    "extensión v25 truncada: contador de chunks dinámicos (dim {})",
+                    "extensión de chunks dinámicos truncada: contador (dim {})",
                     d
                 )));
             }
@@ -2003,8 +2035,8 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
             }
             let mut seen = std::collections::HashSet::new();
             for _ in 0..n {
-                if off + 8 + CHUNK_AREA > end {
-                    return Err(io_err("extensión v25 truncada: chunk dinámico"));
+                if off + 8 + chunk_area > end {
+                    return Err(io_err("extensión de chunks dinámicos truncada: chunk"));
                 }
                 let cx = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
                 let cz = i32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap());
@@ -2013,19 +2045,17 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
                     && (0..CHUNKS_Z as i32).contains(&cz)
                 {
                     return Err(io_err(&format!(
-                        "chunk dinámico v25 con coords iniciales ({}, {})",
+                        "chunk dinámico con coords iniciales ({}, {})",
                         cx, cz
                     )));
                 }
                 if !seen.insert((cx, cz)) {
                     return Err(io_err(&format!(
-                        "chunk dinámico v25 duplicado ({}, {})",
+                        "chunk dinámico duplicado ({}, {})",
                         cx, cz
                     )));
                 }
-                let mut data = [0u8; CHUNK_AREA];
-                data.copy_from_slice(&buf[off..off + CHUNK_AREA]);
-                off += CHUNK_AREA;
+                let data = read_chunk_current(&buf, &mut off, version, chunk_area);
                 slot.push(((cx, cz), data));
             }
         }
@@ -2154,6 +2184,39 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string()
+    }
+
+    /// Convierte un guardado actual (v26, chunks de 128 capas) al layout
+    /// legacy de `version` (chunks de 64 capas en las dimensiones que esa
+    /// versión incluía) y recalcula versión + checksum. Los tests legacy
+    /// construyen desde el formato actual y degradan; este paso final
+    /// recorta las capas superiores AIR de cada chunk.
+    fn finalize_legacy_version(buf: &mut Vec<u8>, version: u32) {
+        assert!(version < FORMAT_VERSION, "finalize sólo para versiones legacy");
+        let dims = if version < LEGACY_V12 {
+            1usize
+        } else if version == LEGACY_V12 {
+            2usize
+        } else {
+            3usize
+        };
+        let n = CHUNKS_X * CHUNKS_Z;
+        let new_area = crate::world::CHUNK_AREA;
+        let old_area = crate::world::LEGACY_CHUNK_AREA;
+        let mut out = Vec::with_capacity(buf.len() - dims * n * (new_area - old_area));
+        out.extend_from_slice(&buf[..16]);
+        let mut off = 16usize;
+        for _ in 0..dims * n {
+            let ch = &buf[off..off + new_area];
+            out.extend_from_slice(&ch[..old_area]);
+            off += new_area;
+        }
+        out.extend_from_slice(&buf[off..]);
+        out[4..8].copy_from_slice(&version.to_le_bytes());
+        let len = out.len();
+        let sum = checksum(&out[..len - 4]);
+        out[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        *buf = out;
     }
 
     /// Mundo de prueba con la tabla de variantes VACÍA. Fase 19: el
@@ -2892,10 +2955,7 @@ mod tests {
         strip_v19_extras(&mut buf);
         strip_v18_extras(&mut buf);
         strip_v17_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V16.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V16);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         for (i, s) in g.armor.iter().enumerate() {
@@ -2995,10 +3055,7 @@ mod tests {
         strip_v21_extras(&mut buf);
         strip_v20_extras(&mut buf);
         strip_v19_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V18.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V18);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert!(g.weather.is_none(), "v18 migra sin clima (None)");
@@ -3050,10 +3107,7 @@ mod tests {
         strip_v20_extras(&mut buf);
         strip_v19_extras(&mut buf);
         strip_v18_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V17.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V17);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert!(g.weather.is_none(), "v17 migra sin clima (None)");
@@ -3202,10 +3256,7 @@ mod tests {
         strip_v22_extras(&mut buf);
         strip_v21_extras(&mut buf);
         strip_v20_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V19.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V19);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert!(!g.hardcore, "v19 migra sin byte hardcore (false)");
@@ -3447,10 +3498,7 @@ mod tests {
         ).unwrap();
         let mut buf = std::fs::read(&path2).unwrap();
         strip_v23_v24_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V22.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V22);
         std::fs::write(&path2, &buf).unwrap();
         let g2 = load_world(&path2).unwrap();
         assert_eq!(g2.difficulty, Difficulty::Normal);
@@ -3509,10 +3557,7 @@ mod tests {
         // (existía en v21).
         let mut buf = std::fs::read(&path).unwrap();
         strip_v22_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V21.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V21);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert_eq!(g.achv_mask, 0, "v21 migra SIN logros");
@@ -3566,10 +3611,7 @@ mod tests {
         // (la máscara de logros, 4 B antes del checksum).
         strip_v22_extras(&mut buf);
         strip_v21_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V20.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V20);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert!(g.jukeboxes.is_empty(), "v20 migra sin jukeboxes");
@@ -3730,10 +3772,7 @@ mod tests {
         strip_v17_extras(&mut buf);
         strip_v16_extras(&mut buf);
         strip_v15_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V14.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V14);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert_eq!(g.xp, 0, "v14 migra con xp = 0");
@@ -3796,10 +3835,7 @@ mod tests {
         strip_v16_extras(&mut buf);
         strip_v15_extras(&mut buf);
         strip_v14_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V13.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V13);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert_eq!(g.end_decor, 0, "v13 migra end_decor=0");
@@ -3919,7 +3955,7 @@ mod tests {
         buf.extend_from_slice(&WORLD_SEED.to_le_bytes());
         buf.extend_from_slice(&(n_chunks as u32).to_le_bytes());
         for _ in 0..n_chunks {
-            buf.extend_from_slice(&[0u8; crate::world::CHUNK_AREA]);
+            buf.extend_from_slice(&[0u8; crate::world::LEGACY_CHUNK_AREA]);
         }
         // Cola v2: spawn+pos (24) + yaw/pitch (8) + health/fall (8) + flags
         // (3) + slot/sens/fov (12) + modo (1) = 56... más los 4 del checksum.
@@ -3964,7 +4000,7 @@ mod tests {
         buf.extend_from_slice(&WORLD_SEED.to_le_bytes());
         buf.extend_from_slice(&(n_chunks as u32).to_le_bytes());
         for _ in 0..n_chunks {
-            buf.extend_from_slice(&[0u8; crate::world::CHUNK_AREA]);
+            buf.extend_from_slice(&[0u8; crate::world::LEGACY_CHUNK_AREA]);
         }
         // Cola v3: la misma base que v2 (56 bytes) + modo.
         buf.extend_from_slice(&96.5f32.to_le_bytes()); // spawn x
@@ -4412,10 +4448,7 @@ mod tests {
         // + contador de cofres (4) + contador de conjuntos de ranuras
         // de vagoneta (4) = 32.
         buf.drain(len0 - 36..len0 - 4);
-        buf[4..8].copy_from_slice(&4u32.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, 4);
         std::fs::write(&path, &buf).unwrap();
 
         let g = load_world(&path).unwrap();
@@ -4494,10 +4527,7 @@ mod tests {
         // de vagoneta (4) = 28 antes del checksum (se elimina hora +
         // comida + aire/fuego + vagonetas + cofres para obtener v5).
         buf.drain(len0 - 32..len0 - 4);
-        buf[4..8].copy_from_slice(&5u32.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, 5);
         std::fs::write(&path, &buf).unwrap();
 
         let g = load_world(&path).unwrap();
@@ -4572,10 +4602,7 @@ mod tests {
         // de vagoneta (4) = 24 antes del checksum (se elimina comida +
         // aire/fuego + vagonetas + cofres para obtener v6).
         buf.drain(len0 - 28..len0 - 4);
-        buf[4..8].copy_from_slice(&6u32.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, 6);
         std::fs::write(&path, &buf).unwrap();
 
         let g = load_world(&path).unwrap();
@@ -4650,10 +4677,7 @@ mod tests {
         // de vagoneta (4) = 15 antes del checksum (se elimina aire/fuego
         // + vagonetas + cofres para obtener v7).
         buf.drain(len0 - 19..len0 - 4);
-        buf[4..8].copy_from_slice(&LEGACY_V7.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V7);
         std::fs::write(&path, &buf).unwrap();
 
         let g = load_world(&path).unwrap();
@@ -4876,10 +4900,7 @@ mod tests {
         let n_carts = 1usize;
         let v10_section = 4 + 4 + crate::chest::CHEST_SLOTS * 5 * n_carts;
         buf.drain(len0 - 4 - v10_section..len0 - 4);
-        buf[4..8].copy_from_slice(&LEGACY_V9.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V9);
         std::fs::write(&path, &buf).unwrap();
 
         let g = load_world(&path).unwrap();
@@ -4963,10 +4984,7 @@ mod tests {
         strip_v13_extras(&mut buf);
         strip_v12_extras(&mut buf);
         strip_v14_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V10.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V10);
         std::fs::write(&path, &buf).unwrap();
 
         let g = load_world(&path).unwrap();
@@ -5130,10 +5148,7 @@ mod tests {
         strip_v13_extras(&mut buf);
         strip_v12_extras(&mut buf);
         strip_v14_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V11.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V11);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert!(g.nether_chunks.is_none(), "v11 no trae Nether");
@@ -5388,10 +5403,7 @@ mod tests {
         strip_v20_extras(&mut buf);
         strip_v19_extras(&mut buf);
         strip_v18_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V17.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V17);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert!(g.variants.is_empty(), "v17 migra sin variantes");
@@ -5521,7 +5533,7 @@ mod tests {
         assert_eq!(info.format_version, FORMAT_VERSION);
         assert!(info.error.is_none());
         assert!(info.details_label().contains(&format!("v{}", GAME_VERSION)));
-        assert!(info.details_label().contains("Formato v25"));
+        assert!(info.details_label().contains("Formato v26"));
         std::fs::remove_file(&path).ok();
     }
 
@@ -5547,10 +5559,7 @@ mod tests {
         ).unwrap();
         let mut buf = std::fs::read(&path).unwrap();
         strip_v24_metadata(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V23.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V23);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert_eq!(g.format_version, LEGACY_V23);
@@ -5582,10 +5591,7 @@ mod tests {
         ).unwrap();
         let mut buf = std::fs::read(&path).unwrap();
         strip_v23_v24_extras(&mut buf);
-        buf[4..8].copy_from_slice(&LEGACY_V23.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V23);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert_eq!(g.format_version, LEGACY_V23);
@@ -5754,16 +5760,54 @@ mod tests {
             &crate::jukebox::JukeboxRegistry::new(), 0,
         ).unwrap();
         let mut buf = std::fs::read(&path).unwrap();
-        buf[4..8].copy_from_slice(&LEGACY_V24.to_le_bytes());
-        let len = buf.len();
-        let sum = checksum(&buf[..len - 4]);
-        buf[len - 4..].copy_from_slice(&sum.to_le_bytes());
+        finalize_legacy_version(&mut buf, LEGACY_V24);
         std::fs::write(&path, &buf).unwrap();
         let g = load_world(&path).unwrap();
         assert_eq!(g.format_version, LEGACY_V24);
         assert!(g.extra_chunks.iter().all(|e| e.is_empty()));
         assert_eq!(g.world_name.as_deref(), Some("Mundo"));
         assert_eq!(g.game_version.as_deref(), Some(GAME_VERSION));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 26-dic-2026: la altura del mundo sube de 64 a 128. Un guardado v25
+    /// (64 capas) carga expandiendo cada chunk con 64 capas AIR arriba y
+    /// conserva las ediciones; un guardado nuevo persiste ediciones por
+    /// encima de y=63.
+    #[test]
+    fn v26_altura_128_y_migracion_v25() {
+        assert_eq!(crate::world::WORLD_HEIGHT, 128);
+        let path = tmp_path("v26height");
+        let mut world = legacy_world();
+        world.set(10, 40, 10, blocks::STONE);
+        world.set(11, 100, 10, blocks::LAPIS_BLOCK);
+        save_world(
+            &path, &world, &world, &world, 0, &sample_player(),
+            vec3(0.0, 0.0, 0.0), 0, 1.0, 70.0, &sample_inventory(),
+            &DropManager::new(), &crate::furnace::FurnaceRegistry::new(),
+            0, &FoodState::new(), &crate::minecarts::CartManager::new(),
+            &crate::chest::ChestRegistry::new(), 0, 0,
+            &std::collections::BTreeMap::new(),
+            &crate::weather::WeatherState::new(WORLD_SEED), false,
+            &crate::jukebox::JukeboxRegistry::new(), 0,
+        ).unwrap();
+        let g = load_world(&path).unwrap();
+        let w2 = World::from_chunks(g.seed, g.chunks);
+        assert_eq!(w2.get(10, 40, 10), blocks::STONE);
+        assert_eq!(w2.get(11, 100, 10), blocks::LAPIS_BLOCK, "edición y=100 persiste en v26");
+
+        // Simular el guardado v25 previo (64 capas) a partir del actual.
+        let mut buf = std::fs::read(&path).unwrap();
+        finalize_legacy_version(&mut buf, LEGACY_V25);
+        std::fs::write(&path, &buf).unwrap();
+        let g25 = load_world(&path).unwrap();
+        assert_eq!(g25.format_version, LEGACY_V25);
+        assert_eq!(g25.chunks[0].len(), crate::world::CHUNK_AREA);
+        let mut w25 = World::from_chunks(g25.seed, g25.chunks);
+        assert_eq!(w25.get(10, 40, 10), blocks::STONE, "edición legacy se conserva");
+        assert_eq!(w25.get(11, 100, 10), blocks::AIR, "capa 100 no existía en v25");
+        w25.set(11, 100, 10, blocks::LAPIS_BLOCK);
+        assert_eq!(w25.get(11, 100, 10), blocks::LAPIS_BLOCK, "y=100 disponible tras migrar");
         std::fs::remove_file(&path).ok();
     }
 

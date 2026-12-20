@@ -1253,6 +1253,10 @@ pub struct Boot {
     pub mp_status: String,
     /// Etiqueta del servidor conectado (HUD en partida).
     pub mp_server_label: String,
+    /// Versión del servidor conectado (se muestra junto a la del cliente).
+    pub mp_server_version: String,
+    /// Protocolo del servidor conectado (0 = sin conectar).
+    pub mp_server_protocol: u16,
     /// Acumulador de ms para enviar el estado del jugador a 20 Hz.
     pub net_state_ms: u32,
     /// Lista cacheada de mundos guardados para la pantalla `Worlds`
@@ -1688,6 +1692,8 @@ impl Boot {
             net_xp_suppressed: std::collections::HashSet::new(),
             mp_status: String::new(),
             mp_server_label: String::new(),
+            mp_server_version: String::new(),
+            mp_server_protocol: 0,
             net_state_ms: 0,
             worlds: Vec::new(),
             worlds_sel: 0,
@@ -2442,9 +2448,11 @@ impl Boot {
             );
             self.draw_device_overlay();
             // Estado multijugador (conectado o último aviso) arriba a la
-            // izquierda, y último mensaje de chat si lo hay.
+            // izquierda, con las versiones de cliente y servidor siempre
+            // visibles y el error de versión resaltado en rojo.
             if !self.mp_status.is_empty() || self.net.is_connected() {
-                let line = if self.net.is_connected() {
+                let connected = self.net.is_connected();
+                let line = if connected {
                     let names: Vec<String> = self
                         .net
                         .remote_players()
@@ -2470,12 +2478,88 @@ impl Boot {
                 } else {
                     self.mp_status.clone()
                 };
-                let col = if self.net.is_connected() {
-                    Color::new(0.86, 0.95, 0.86, 1.0)
+                let row = if self.mp_status.starts_with("Error")
+                    || self.mp_status.contains("ERROR DE VERSIÓN")
+                    || self.mp_status.contains("ERROR:")
+                {
+                    1u8
                 } else {
-                    Color::new(0.98, 0.62, 0.52, 1.0)
+                    2u8
                 };
-                draw_text(&line, 12.0, 22.0, 16.0, col);
+                let line2 = if connected {
+                    let sv = if self.mp_server_version.is_empty() {
+                        "desconocida"
+                    } else {
+                        self.mp_server_version.as_str()
+                    };
+                    let ok = net::versions_compatible(save::GAME_VERSION, sv)
+                        && self.mp_server_protocol == net::PROTOCOL_VERSION;
+                    if ok {
+                        format!(
+                            "Cliente: MineRust v{}  ·  Servidor: MineRust v{}  ·  protocolo v{}  ·  VERSIONES OK",
+                            save::GAME_VERSION, sv, self.mp_server_protocol
+                        )
+                    } else {
+                        format!(
+                            "ERROR DE VERSIÓN: cliente MineRust v{} != servidor MineRust v{} (protocolo cliente v{}, servidor v{})",
+                            save::GAME_VERSION,
+                            sv,
+                            net::PROTOCOL_VERSION,
+                            self.mp_server_protocol
+                        )
+                    }
+                } else if !self.mp_status.contains("ERROR DE VERSIÓN") {
+                    format!(
+                        "Cliente: MineRust v{} (protocolo v{})  ·  sin servidor conectado",
+                        save::GAME_VERSION,
+                        net::PROTOCOL_VERSION
+                    )
+                } else {
+                    String::new()
+                };
+                let col = if row == 1 {
+                    Color::new(1.0, 0.80, 0.76, 1.0)
+                } else {
+                    Color::new(0.92, 1.0, 0.93, 1.0)
+                };
+                let col2 = if connected
+                    && net::versions_compatible(save::GAME_VERSION, &self.mp_server_version)
+                    && self.mp_server_protocol == net::PROTOCOL_VERSION
+                {
+                    Color::new(0.68, 1.0, 0.76, 1.0)
+                } else {
+                    Color::new(1.0, 0.62, 0.56, 1.0)
+                };
+                let bg = if row == 1 {
+                    Color::new(0.20, 0.03, 0.03, 0.86)
+                } else {
+                    Color::new(0.02, 0.04, 0.06, 0.78)
+                };
+                let w1 = measure_text(&line, None, 16, 1.0).width;
+                let w2 = if row == 2 && !line2.is_empty() {
+                    measure_text(&line2, None, 15, 1.0).width
+                } else {
+                    0.0
+                };
+                let bw = w1.max(w2) + 20.0;
+                let bh = if row == 2 && !line2.is_empty() { 46.0 } else { 26.0 };
+                draw_rectangle(6.0, 6.0, bw, bh, bg);
+                draw_rectangle_lines(
+                    6.0,
+                    6.0,
+                    bw,
+                    bh,
+                    1.5,
+                    if row == 1 {
+                        Color::new(1.0, 0.42, 0.36, 1.0)
+                    } else {
+                        Color::new(0.45, 0.72, 0.88, 0.8)
+                    },
+                );
+                draw_text(&line, 16.0, 24.0, 16.0, col);
+                if row == 2 && !line2.is_empty() {
+                    draw_text(&line2, 16.0, 43.0, 15.0, col2);
+                }
             }
             draw_net_chat_overlay(self);
         }
@@ -3758,6 +3842,8 @@ pub fn start_new_world_named(
     boot.player = player;
     boot.net.disconnect();
     boot.mp_server_label.clear();
+    boot.mp_server_version.clear();
+    boot.mp_server_protocol = 0;
     boot.mp_status.clear();
     boot.net_state_ms = 0;
     for m in boot.net_edits_by_dim.iter_mut() { m.clear(); }
@@ -4295,12 +4381,13 @@ fn draw_net_chat_overlay(boot: &crate::Boot) {
             lines.push(line);
         }
         let box_w = (max_w + 16.0).min(sw - 16.0);
-        let box_h = lines.len() as f32 * 18.0 + 8.0;
-        draw_rectangle(6.0, 32.0, box_w, box_h, Color::new(0.0, 0.0, 0.0, 0.38));
-        let mut y = 49.0;
+        let box_h = lines.len() as f32 * 19.0 + 8.0;
+        let box_top = if boot.net.is_connected() { 58.0 } else { 34.0 };
+        draw_rectangle(6.0, box_top, box_w, box_h, Color::new(0.0, 0.0, 0.0, 0.58));
+        let mut y = box_top + 18.0;
         for line in &lines {
-            draw_text(line, 12.0, y, 15.0, Color::new(0.96, 0.96, 0.92, 0.95));
-            y += 18.0;
+            draw_text(line, 12.0, y, 16.0, Color::new(0.98, 0.98, 0.95, 1.0));
+            y += 19.0;
         }
     }
     if boot.chat_open {
@@ -4312,14 +4399,14 @@ fn draw_net_chat_overlay(boot: &crate::Boot) {
         let text = format!("Chat: {}|", boot.chat_input);
         draw_text(&text, bx + 12.0, by + 27.0, 20.0, WHITE);
         let hint = "Enter: enviar · Esc: cerrar · Arriba/Abajo: historial · /help: comandos · /msg <jugador> <texto>";
-        let hw = measure_text(hint, None, 13, 1.0).width;
-        draw_text(hint, (sw - hw) / 2.0, by + 60.0, 13.0, Color::new(0.78, 0.84, 0.92, 0.85));
+        let hw = measure_text(hint, None, 15, 1.0).width;
+        draw_text(hint, (sw - hw) / 2.0, by + 62.0, 15.0, Color::new(0.88, 0.92, 0.98, 1.0));
     }
     if boot.rules_overlay_timer > 0.0 && boot.net.is_connected() {
-        let pw = 560.0f32.min(sw - 24.0);
+        let pw = 620.0f32.min(sw - 24.0);
         let px = sw - pw - 12.0;
-        let py = 34.0;
-        let ph = 152.0;
+        let py = 62.0;
+        let ph = 166.0;
         draw_rectangle(px, py, pw, ph, Color::new(0.04, 0.06, 0.10, 0.82));
         draw_rectangle_lines(px, py, pw, ph, 2.0, Color::new(0.55, 0.75, 0.95, 0.9));
         let lines = [
@@ -4336,7 +4423,7 @@ fn draw_net_chat_overlay(boot: &crate::Boot) {
             } else {
                 Color::new(0.82, 0.88, 0.95, 0.95)
             };
-            draw_text(line, px + 14.0, py + 24.0 + i as f32 * 21.0, 15.0, col);
+            draw_text(line, px + 14.0, py + 25.0 + i as f32 * 23.0, 16.0, col);
         }
     }
 }
@@ -4867,12 +4954,16 @@ pub fn poll_network(boot: &mut Boot) {
             }
             net::NetEvent::Error(msg) => {
                 boot.mp_status = format!("Error: {}", msg);
+                boot.mp_server_version.clear();
+                boot.mp_server_protocol = 0;
                 disconnect_after = true;
             }
             net::NetEvent::Disconnected(msg) => {
                 boot.world.net_client_mode = false;
                 let _ = boot.world.drain_net_outbox();
                 boot.mp_status = format!("Desconectado: {}", msg);
+                boot.mp_server_version.clear();
+                boot.mp_server_protocol = 0;
                 disconnect_after = true;
             }
         }
@@ -5219,6 +5310,8 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
     boot.chat_scroll = 0;
     boot.mp_pvp = info.world.pvp;
     boot.mp_server_label = boot.net.address().to_string();
+    boot.mp_server_version = info.server_version.clone();
+    boot.mp_server_protocol = info.protocol;
     boot.rules_overlay_timer = if info.profile_initialized { 0.0 } else { 16.0 };
     // Restaura perfil persistente (posición, vida, hambre, XP, modo, cama,
     // logros y dimensión) si la cuenta ya jugó antes.
@@ -5258,12 +5351,15 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
     boot.active_chunks = boot.chunk_stream.loaded_count;
     boot.world_name = format!("Multijugador {}", boot.net.address());
     boot.mp_status = format!(
-        "Conectado a {} como {} [{}] ({} jugador(es)) · semilla {}",
+        "Conectado a {} como {} [{}] ({} jugador(es)) · semilla {} · Cliente v{} = Servidor v{} (protocolo v{})",
         boot.mp_server_label,
         net::sanitize_name(&boot.player_name),
         boot.net.local_role().name(),
         boot.net.player_count(),
-        seed
+        seed,
+        save::GAME_VERSION,
+        info.server_version,
+        info.protocol
     );
     boot.chat_last_seen = boot.net.chat_log().len();
     boot.screen = menu::Screen::Playing;
@@ -5302,6 +5398,8 @@ pub fn load_save_into_boot(boot: &mut Boot, path: &str) -> Result<String, String
     let mut data = save::load_world(path).map_err(|e| e.to_string())?;
     boot.net.disconnect();
     boot.mp_server_label.clear();
+    boot.mp_server_version.clear();
+    boot.mp_server_protocol = 0;
     boot.mp_status.clear();
     boot.net_state_ms = 0;
     for m in boot.net_edits_by_dim.iter_mut() { m.clear(); }
@@ -5384,10 +5482,14 @@ pub fn load_save_into_boot(boot: &mut Boot, path: &str) -> Result<String, String
     // no tienen los strongholds excavados en sus voxels: se excavan
     // ahora en el Overworld (detecte o no, el layout ya está
     // recalculado; `ensure_strongholds` solo reconstruye lo faltante).
-    if let Some(ow) = boot.parks[Dim::Overworld.index()].as_mut() {
-        ow.ensure_strongholds();
-    } else if boot.dim == Dim::Overworld {
-        boot.world.ensure_strongholds();
+    // Los guardados v13+ (incluidos los mapas externos de MapForge)
+    // ya deciden sus propios voxels: no se les inyectan strongholds.
+    if data.format_version <= 12 {
+        if let Some(ow) = boot.parks[Dim::Overworld.index()].as_mut() {
+            ow.ensure_strongholds();
+        } else if boot.dim == Dim::Overworld {
+            boot.world.ensure_strongholds();
+        }
     }
     // Al cargar dentro (o cerca) de un portal, el jugador debe SALIR antes
     // de que la carga cuente de nuevo (el tick lo limpia si no hay portal).
@@ -6428,6 +6530,8 @@ pub fn handle_boot_command(
                 "worlds_back" => menu::MenuAction::BackFromWorlds,
                 "worlds_load" => menu::MenuAction::LoadSelectedWorld,
                 "options" => menu::MenuAction::OpenOptions,
+                "multiplayer" => menu::MenuAction::OpenMultiplayer,
+                "disconnect" => menu::MenuAction::DisconnectServer,
                 "back" => menu::MenuAction::BackFromOptions,
                 "quit" => menu::MenuAction::QuitApp,
                 "resume" => menu::MenuAction::Resume,
@@ -6448,7 +6552,7 @@ pub fn handle_boot_command(
                 "graphics" => menu::MenuAction::GraphicsCycle,
                 _ => {
                     out.push(
-                        "AI> ERR uso: menu <play|play_creative|play_hardcore|continue|worlds|worlds_back|worlds_load|delete_world|options|back|quit|resume|save_now|save_as|confirm_name|cancel_name|save_quit|quit_no_save|sens+|sens-|fov+|fov-|fps+|fps-|scale+|scale-|graphics>"
+                        "AI> ERR uso: menu <play|play_creative|play_hardcore|continue|worlds|worlds_back|worlds_load|delete_world|options|multiplayer|disconnect|back|quit|resume|save_now|save_as|confirm_name|cancel_name|save_quit|quit_no_save|sens+|sens-|fov+|fov-|fps+|fps-|scale+|scale-|graphics>"
                             .to_string(),
                     );
                     return true;
@@ -12929,13 +13033,13 @@ fn draw_credits(boot: &Boot) {
     draw_rectangle(0.0, h - HINT_BAND, w, HINT_BAND, Color::new(0.0, 0.0, 0.0, 1.0));
     // Pista de salto (menor, abajo).
     let hint = "Espacio / Enter / clic para saltar";
-    let hw = measure_text(hint, None, 15, 1.0).width;
+    let hw = measure_text(hint, None, 17, 1.0).width;
     draw_text(
         hint,
         (w - hw) * 0.5,
-        h - 14.0,
-        15.0,
-        Color::new(0.55, 0.55, 0.60, 1.0),
+        h - 12.0,
+        17.0,
+        Color::new(0.90, 0.92, 0.98, 1.0),
     );
 }
 
@@ -12959,13 +13063,13 @@ fn draw_boss_bar(hp: i32) {
     let frac = (hp as f32 / mobs::DRAGON_MAX_HEALTH as f32).clamp(0.0, 1.0);
     draw_rectangle(x, y, bar_w * frac, bar_h, Color::new(0.78, 0.30, 0.90, 1.0));
     let label = "Ender Dragon";
-    let tw = measure_text(label, None, 16, 1.0).width;
+    let tw = measure_text(label, None, 18, 1.0).width;
     draw_text(
         label,
         (w - tw) * 0.5,
         y - 6.0,
-        16.0,
-        Color::new(0.95, 0.90, 1.0, 1.0),
+        18.0,
+        Color::new(0.98, 0.94, 1.0, 1.0),
     );
 }
 
@@ -13387,14 +13491,8 @@ fn draw_hud(
             // Cantidad de la pila (esquina inferior derecha).
             if s.count > 1 {
                 let t = s.count.to_string();
-                let tw = measure_text(&t, None, 16, 1.0).width;
-                draw_text(
-                    &t,
-                    x + slot - tw - 3.0,
-                    bar_y + slot - 4.0,
-                    16.0,
-                    WHITE,
-                );
+                let tw = measure_text(&t, None, 18, 1.0).width;
+                draw_text(&t, x + slot - tw - 3.0, bar_y + slot - 4.0, 18.0, WHITE);
             }
         }
         // Borde del slot seleccionado.
@@ -13448,8 +13546,15 @@ fn draw_hud(
     let sel_item = player_inventory.selected(selected_slot);
     if !sel_item.is_empty() {
         let name = items::name(sel_item.item);
-        let name_w = measure_text(name, None, 22, 1.0).width;
-        draw_text(name, (sw - name_w) / 2.0, bar_y - 32.0, 22.0, WHITE);
+        let name_w = measure_text(name, None, 24, 1.0).width;
+        draw_rectangle(
+            (sw - name_w) / 2.0 - 10.0,
+            bar_y - 53.0,
+            name_w + 20.0,
+            28.0,
+            Color::new(0.0, 0.0, 0.0, 0.55),
+        );
+        draw_text(name, (sw - name_w) / 2.0, bar_y - 32.0, 24.0, WHITE);
     }
 
     // Datos de depuración (esquina superior izquierda; F3 — oculto por
@@ -13527,23 +13632,20 @@ fn draw_hud(
             4.0,
             wmax + 16.0,
             22.0 * lines.len() as f32 + 10.0,
-            Color::new(0.0, 0.0, 0.0, 0.35),
+            Color::new(0.0, 0.0, 0.0, 0.72),
         );
         for (i, l) in lines.iter().enumerate() {
             draw_text(l, 10.0, 22.0 + i as f32 * 22.0, 18.0, WHITE);
         }
     }
 
-    // Ayuda de controles (abajo, discreta). Corrección C7: la tecla G
-    // (conmutar modo) ya no está disponible en partida normal; fuera de
-    // la ayuda. Corrección C1: «ajusta…» más claro.
-    draw_text(
-        "WASD mover · Ratón mirar · Espacio saltar · Click izq: romper · Click der: colocar/comer · 1-9/rueda: ranura · E: inventario · F: volar (creativo) · M: audio · [ ]: sensibilidad · F3: datos dev · F11: pantalla completa · Esc: pausa",
-        10.0,
-        sh - 6.0,
-        13.0,
-        Color::new(1.0, 1.0, 1.0, 0.55),
-    );
+    // Ayuda de controles: una línea legible bajo la hotbar (sin taparla)
+    // sobre una banda oscura estrecha.
+    let help = "WASD mover · Ratón mirar · Espacio saltar · Clic izq: atacar/romper · Clic der: colocar/usar · E: inventario · Q: soltar · F: volar (creativo) · M: audio · F3: datos · Esc: pausa";
+    let help_w = measure_text(help, None, 14, 1.0).width;
+    let hx = ((sw - help_w) / 2.0).max(8.0);
+    draw_rectangle(0.0, sh - 20.0, sw, 20.0, Color::new(0.0, 0.0, 0.0, 0.72));
+    draw_text(help, hx, sh - 5.0, 14.0, Color::new(0.98, 0.99, 1.0, 1.0));
 
     // Pantalla de muerte: tinte rojo oscuro + mensaje centrado. Fase 17A:
     // SÓLO en screen=Playing (muerte de supervivencia a la espera del

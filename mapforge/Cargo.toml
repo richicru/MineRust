@@ -1,0 +1,9 @@
+[package]
+name = "mapforge"
+version = "0.1.0"
+edition = "2021"
+description = "MapForge: generador y editor externo de mapas para MineRust (modelos 3D, fotografías y estructuras grandes)"
+license = "MIT"
+
+[dependencies]
+# Sin dependencias externas: solo biblioteca estándar de Rust.
