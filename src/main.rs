@@ -11827,11 +11827,20 @@ pub fn tick_weather(boot: &mut Boot, dt: f32) -> u32 {
     let max_ticks = 20u32;
     let mut applied = 0u32;
     let prev_penalty = boot.weather.fx(boot.dim).sky_penalty;
+    // El clima es una simulación local de cada cliente (lluvia/nieve/rayos):
+    // sus ediciones de bloque no deben viajar al servidor (quedan fuera del
+    // alcance permitido y saturarían de rechazos/rollbacks el inicio de la
+    // lluvia). Se conserva el resto de `net_suppress`.
+    let prev_suppress = boot.world.net_suppress;
+    if boot.world.net_client_mode {
+        boot.world.net_suppress = true;
+    }
     while boot.weather_tick_ms >= crate::weather::TICK_MS && applied < max_ticks {
         boot.weather_tick_ms -= crate::weather::TICK_MS;
         applied += 1;
         boot.weather.tick(&mut boot.world, &mut boot.mobs, &mut boot.player, boot.dim);
     }
+    boot.world.net_suppress = prev_suppress;
     if applied == max_ticks {
         boot.weather_tick_ms = 0;
     }

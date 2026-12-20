@@ -410,6 +410,10 @@ impl WeatherState {
     /// Weather: "covering the top surface of all blocks exposed to
     //  the sky ... with the exception of transparent blocks").
     pub fn snow_pass(&mut self, world: &mut World) {
+        // Los cambios se aplican en lote al final: la capa de nieve es
+        // transparente y el clima es local en multijugador, así que no
+        // necesita el relight/rezo de World::set ni enviarse por red.
+        let mut edits: Vec<(i32, i32, i32, u8)> = Vec::new();
         for z in 0..COLD_BAND_Z {
             for x in 0..WORLD_SIZE_X {
                 let (x, z) = (x as i32, z as i32);
@@ -422,7 +426,7 @@ impl WeatherState {
                     // Derretimiento cerca de fuentes de luz (Trivia
                     // Snow: radio 3 lava/glowstone, 2 antorchas).
                     if near_light(world, x, top, z) {
-                        world.set(x, top, z, blocks::AIR);
+                        edits.push((x, top, z, blocks::AIR));
                     }
                     continue;
                 }
@@ -435,9 +439,12 @@ impl WeatherState {
                     && blocks::def(id).solid
                     && blocks::def(id).opaque
                 {
-                    world.set(x, top + 1, z, blocks::SNOW_LAYER);
+                    edits.push((x, top + 1, z, blocks::SNOW_LAYER));
                 }
             }
+        }
+        if !edits.is_empty() {
+            world.apply_snow_layer_edits(&edits);
         }
     }
 }
@@ -552,6 +559,34 @@ mod tests {
             let fx = w.fx(d);
             assert!(!fx.precip && !fx.storm && fx.sky_penalty == 0);
         }
+    }
+
+    #[test]
+    fn fase16f_snow_pass_es_local_y_no_encola_red() {
+        // La nieve del clima es local (no debe inundar net_outbox con miles
+        // de ediciones ni relight por celda). Columna preparada en la franja
+        // fría: Stone expuesta con AIR encima.
+        let mut world = World::new(1);
+        let (x, z) = (60, 20);
+        let top = column_top(&world, x, z);
+        assert!(top >= 0);
+        world.set(x, top, z, blocks::STONE);
+        world.set(x, top + 1, z, blocks::AIR);
+        world.net_client_mode = true;
+        world.net_outbox.clear();
+        let mut w = WeatherState::new(1);
+        w.snow_pass(&mut world);
+        assert_eq!(
+            world.get(x, top + 1, z),
+            blocks::SNOW_LAYER,
+            "la capa de nieve se acumula en la columna preparada"
+        );
+        assert!(
+            world.net_outbox.is_empty(),
+            "snow_pass no debe encolar ediciones de red"
+        );
+        w.snow_pass(&mut world);
+        assert!(world.net_outbox.is_empty(), "el 2º pass tampoco encola");
     }
 
     #[test]

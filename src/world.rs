@@ -2371,6 +2371,43 @@ impl World {
         self.mark_all_dirty();
     }
 
+    /// Aplica cambios de capa de nieve generados por el clima (solo
+    /// transiciones AIR ↔ SNOW_LAYER) sin recalcular luz ni encolarlos
+    /// para la red:
+    /// - `SNOW_LAYER` es transparente (`opaque=false`), así que añadirla o
+    ///   quitarla no modifica la luz de cielo ni la de bloque (el coste de
+    ///   `set()` era un relight local de radio 16 por cada celda: miles de
+    ///   columnas al empezar a llover/bloquear el hilo).
+    /// - El clima se simula localmente en cada cliente (límite documentado
+    ///   del multijugador); no debe inundar `net_outbox` con miles de
+    ///   ediciones que el servidor rechazaría por alcance.
+    /// Marca sucios los chunks afectados (y vecinos en bordes) para que el
+    /// remallado pinte la nieve cuando el chunk esté activo.
+    pub fn apply_snow_layer_edits(&mut self, edits: &[(i32, i32, i32, u8)]) {
+        use crate::blocks::{AIR, SNOW_LAYER};
+        for &(x, y, z, block) in edits {
+            if y < 0 || y >= WORLD_HEIGHT as i32 || (block != AIR && block != SNOW_LAYER) {
+                continue;
+            }
+            let (cx, cz) = Self::chunk_coord_of(x, z);
+            let Some(ci) = self.chunk_index_at_coord(cx, cz) else {
+                continue;
+            };
+            let (lx, lz) = Self::local_xz(x, z);
+            let idx = Self::local_index(lx, y as usize, lz);
+            let old = self.chunks[ci][idx];
+            if old == block
+                || !((old == AIR && block == SNOW_LAYER)
+                    || (old == SNOW_LAYER && block == AIR))
+            {
+                continue;
+            }
+            self.chunks[ci][idx] = block;
+            self.variants.remove(&(x, y, z));
+            self.mark_dirty_around(ci, lx, lz, cx, cz);
+        }
+    }
+
     /// Aplica un cambio de bloque remoto (broadcast del servidor) sin
     /// reenviarlo de vuelta (suprime `net_outbox`). Si el chunk todavía no
     /// existe (edit lejano en un chunk dinámico) queda pendiente hasta que

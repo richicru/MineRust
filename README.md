@@ -165,8 +165,8 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **750/750**
-> (729 del juego + 21 de red/cripto), `selftest_bugs.py` **24/24**,
+> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **751/751**
+> (730 del juego + 21 de red/cripto), `selftest_bugs.py` **24/24**,
 > `MC_AUTOTEST=1` **903/903** y `ai_probe.py` **869/869** (ver [Pruebas](#pruebas)).
 > Las cifras pueden variar al añadir tests.
 
@@ -458,8 +458,10 @@ router o usar una VPN LAN (ZeroTier/Tailscale).
     su dimensión activa (un invitado en otra dimensión no ve esos mobs); la IA
     de los mobs apunta al jugador del anfitrión (no a los invitados); las
     vagonetas, fluidos, redstone, fuego, TNT, cultivos y clima local siguen
-    simulándose en cada cliente; el inventario y el perfil se aceptan del
-    cliente autenticado (sin anti-cheat de inventario). El chat es texto plano
+    simulándose en cada cliente (la nieve del clima se aplica en lote y solo
+    en local, sin relight por celda ni envío masivo de ediciones al servidor);
+    el inventario y el perfil se aceptan del cliente autenticado (sin
+    anti-cheat de inventario). El chat es texto plano
     (sin prefijos de color ni autocompletado); los equipos son de sesión y aún
     no persisten entre reinicios.
 
@@ -525,7 +527,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (750 en el último cierre)
+cargo test                 # tests unitarios (751 en el último cierre)
 cargo build --release      # binario optimizado
 ```
 
