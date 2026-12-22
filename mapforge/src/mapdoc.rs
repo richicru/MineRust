@@ -1,6 +1,7 @@
-//! Lectura/escritura de mapas `.mcworld` de MineRust (MCBS v26, y v25 de
-//! 64 capas migrado a 128) sin depender del código del juego, además del
-//! formato reutilizable de estructura `.mcstruct`.
+//! Lectura/escritura de mapas `.mcworld` de MineRust (MCBS v27 de 256
+//! capas; lee y migra v26 de 128 capas y v25 de 64) sin depender del
+//! código del juego, además del formato reutilizable de estructura
+//! `.mcstruct`.
 
 use crate::blocks::{self, AIR};
 use crate::volume::Volume;
@@ -9,14 +10,17 @@ use std::path::Path;
 
 pub const MAP_SIZE_X: usize = 192;
 pub const MAP_SIZE_Z: usize = 192;
-pub const MAP_HEIGHT: usize = 128;
+pub const MAP_HEIGHT: usize = 256;
+/// Altura de los mapas v26 (128 capas) que se migran al cargar.
+pub const V26_MAP_HEIGHT: usize = 128;
 pub const CHUNK_SIZE: usize = 16;
 pub const CHUNKS_X: usize = 12;
 pub const CHUNKS_Z: usize = 12;
 pub const BASE_CHUNKS: usize = CHUNKS_X * CHUNKS_Z;
 pub const CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * MAP_HEIGHT;
+pub const V26_CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * V26_MAP_HEIGHT;
 pub const LEGACY_CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * 64;
-pub const FORMAT_VERSION: u32 = 26;
+pub const FORMAT_VERSION: u32 = 27;
 pub const MINERUST_VERSION: &str = "0.7.0";
 pub const DEFAULT_GROUND_Y: i32 = 4;
 const MAGIC: &[u8; 4] = b"MCBS";
@@ -59,7 +63,7 @@ fn push_u32(b: &mut Vec<u8>, v: u32) {
 }
 
 impl MapDoc {
-    /// Mapa plano de 192×192×128: bedrock en y=0, piedra 1..2, tierra 3,
+    /// Mapa plano de 192×192×256: bedrock en y=0, piedra 1..2, tierra 3,
     /// hierba en y=4 (superficie del suelo; el jugador pisa y=5).
     pub fn new_flat(name: &str, seed: u32) -> Self {
         let mut dims = [
@@ -99,9 +103,9 @@ impl MapDoc {
             return Err(format!("'{}' no es un mapa .mcworld de MineRust (magic MCBS)", path));
         }
         let version = read_u32(&data, 4)?;
-        if version != 25 && version != 26 {
+        if version != 25 && version != 26 && version != 27 {
             return Err(format!(
-                "formato de mapa v{} no soportado por MapForge (v25/v26). Abre y guarda el mapa una vez con MineRust 0.7.0 para actualizarlo.",
+                "formato de mapa v{} no soportado por MapForge (v25/v26/v27). Abre y guarda el mapa una vez con MineRust actualizado para actualizarlo.",
                 version
             ));
         }
@@ -109,7 +113,7 @@ impl MapDoc {
         let n_chunks = read_u32(&data, 12)? as usize;
         if n_chunks != BASE_CHUNKS {
             return Err(format!(
-                "nº de chunks base inesperado ({}; se esperaban {}). MapForge edita la región 192×192×128.",
+                "nº de chunks base inesperado ({}; se esperaban {}). MapForge edita la región 192×192×256.",
                 n_chunks, BASE_CHUNKS
             ));
         }
@@ -118,7 +122,13 @@ impl MapDoc {
         if stored != calc {
             return Err("checksum del mapa no coincide: archivo corrupto".to_string());
         }
-        let chunk_area = if version >= 26 { CHUNK_AREA } else { LEGACY_CHUNK_AREA };
+        let chunk_area = if version >= FORMAT_VERSION {
+            CHUNK_AREA
+        } else if version == 26 {
+            V26_CHUNK_AREA
+        } else {
+            LEGACY_CHUNK_AREA
+        };
         let mut off = 16usize;
         let mut dims: [Vec<u8>; 3] = [
             vec![0u8; BASE_CHUNKS * CHUNK_AREA],
@@ -132,13 +142,10 @@ impl MapDoc {
                     .ok_or_else(|| "mapa truncado en los chunks base".to_string())?;
                 off += chunk_area;
                 let dst = &mut dim[ci * CHUNK_AREA..(ci + 1) * CHUNK_AREA];
-                if version >= 26 {
-                    dst.copy_from_slice(src);
-                } else {
-                    // Migrar 64 -> 128 capas: las 64 inferiores conservan
-                    // su layout y-major; las superiores quedan AIR.
-                    dst[..LEGACY_CHUNK_AREA].copy_from_slice(src);
-                }
+                // Migrar v25 (64) / v26 (128) -> v27 (256): las capas
+                // inferiores conservan su layout y-major y las superiores
+                // quedan AIR.
+                dst[..chunk_area].copy_from_slice(src);
             }
         }
         let tail_end = data.len() - 4;
@@ -146,8 +153,8 @@ impl MapDoc {
             return Err("mapa truncado tras los chunks base".to_string());
         }
         let mut tail = data[off..tail_end].to_vec();
-        if version == 25 {
-            tail = migrate_v25_extras(&tail)?;
+        if version < FORMAT_VERSION {
+            tail = migrate_extras(&tail, chunk_area, version)?;
         }
         Ok(MapDoc {
             seed,
@@ -220,7 +227,7 @@ impl MapDoc {
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, block: u8) -> Result<(), String> {
         if !Self::in_bounds(x, y, z) {
             return Err(format!(
-                "coordenada fuera del mapa 192×192×128: ({}, {}, {})",
+                "coordenada fuera del mapa 192×192×256: ({}, {}, {})",
                 x, y, z
             ));
         }
@@ -245,7 +252,7 @@ impl MapDoc {
         let (za, zb) = (z1.min(z2), z1.max(z2));
         if !Self::in_bounds(xa, ya, za) || !Self::in_bounds(xb, yb, zb) {
             return Err(format!(
-                "caja fuera del mapa 192×192×128: ({},{},{})..({},{},{})",
+                "caja fuera del mapa 192×192×256: ({},{},{})..({},{},{})",
                 xa, ya, za, xb, yb, zb
             ));
         }
@@ -277,7 +284,7 @@ impl MapDoc {
         let z1 = oz + vol.sz as i32 - 1;
         if !Self::in_bounds(ox, oy, oz) || !Self::in_bounds(x1, y1, z1) {
             return Err(format!(
-                "la estructura {}×{}×{} no cabe en el mapa en ({},{},{}): límites 192×192×128 (Y 0..127)",
+                "la estructura {}×{}×{} no cabe en el mapa en ({},{},{}): límites 192×192×256 (Y 0..255)",
                 vol.sx, vol.sy, vol.sz, ox, oy, oz
             ));
         }
@@ -307,7 +314,7 @@ impl MapDoc {
         let (ya, yb) = (y1.min(y2), y1.max(y2));
         let (za, zb) = (z1.min(z2), z1.max(z2));
         if !Self::in_bounds(xa, ya, za) || !Self::in_bounds(xb, yb, zb) {
-            return Err("región fuera del mapa 192×192×128".to_string());
+            return Err("región fuera del mapa 192×192×256".to_string());
         }
         let mut v = Volume::new((xb - xa + 1) as usize, (yb - ya + 1) as usize, (zb - za + 1) as usize);
         for y in ya..=yb {
@@ -416,18 +423,19 @@ fn find_metadata(tail: &[u8]) -> Option<(usize, usize, String)> {
     None
 }
 
-/// Migra la extensión de chunks dinámicos de un mapa v25 (chunks de 64
-/// capas) al layout v26 (128 capas) expandiendo cada chunk con AIR arriba.
-/// Si no hay extensión (o está vacía) devuelve la cola tal cual.
-fn migrate_v25_extras(tail: &[u8]) -> Result<Vec<u8>, String> {
+/// Migra la extensión de chunks dinámicos de un mapa legacy (v25 de 64
+/// capas o v26 de 128) al layout v27 (256 capas) expandiendo cada chunk
+/// con AIR arriba. Si no hay extensión (o está vacía) devuelve la cola
+/// tal cual.
+fn migrate_extras(tail: &[u8], old_chunk_area: usize, old_version: u32) -> Result<Vec<u8>, String> {
     let Some((_ms, meta_end, _name)) = find_metadata(tail) else {
         return Ok(tail.to_vec());
     };
     if meta_end == tail.len() {
         return Ok(tail.to_vec());
     }
-    // Intentar parsear la extensión v25: por dimensión, contador u32 y
-    // entradas (cx i32, cz i32, LEGACY_CHUNK_AREA bytes).
+    // Parsear la extensión: por dimensión, contador u32 y entradas
+    // (cx i32, cz i32, old_chunk_area bytes).
     let extras = &tail[meta_end..];
     let mut cur = 0usize;
     let mut counts = [0usize; 3];
@@ -439,7 +447,7 @@ fn migrate_v25_extras(tail: &[u8]) -> Result<Vec<u8>, String> {
         }
         let n = u32::from_le_bytes(extras[cur..cur + 4].try_into().unwrap()) as usize;
         cur += 4;
-        let need = n.saturating_mul(8 + LEGACY_CHUNK_AREA);
+        let need = n.saturating_mul(8 + old_chunk_area);
         if n > 8192 || cur.checked_add(need).map_or(true, |e| e > extras.len()) {
             ok = false;
             break;
@@ -448,7 +456,10 @@ fn migrate_v25_extras(tail: &[u8]) -> Result<Vec<u8>, String> {
         cur += need;
     }
     if !ok || cur != extras.len() {
-        return Err("mapa v25 con extensión de chunks dinámicos no reconocida; ábrelo y guárdalo con MineRust 0.7.0 antes de editarlo con MapForge".into());
+        return Err(format!(
+            "mapa v{} con extensión de chunks dinámicos no reconocida; ábrelo y guárdalo con MineRust actualizado antes de editarlo con MapForge",
+            old_version
+        ));
     }
     let mut out = tail[..meta_end].to_vec();
     let mut off = 0usize;
@@ -458,10 +469,10 @@ fn migrate_v25_extras(tail: &[u8]) -> Result<Vec<u8>, String> {
         for _ in 0..n {
             out.extend_from_slice(&extras[off..off + 8]);
             off += 8;
-            let old = &extras[off..off + LEGACY_CHUNK_AREA];
-            off += LEGACY_CHUNK_AREA;
+            let old = &extras[off..off + old_chunk_area];
+            off += old_chunk_area;
             let mut new_chunk = vec![0u8; CHUNK_AREA];
-            new_chunk[..LEGACY_CHUNK_AREA].copy_from_slice(old);
+            new_chunk[..old_chunk_area].copy_from_slice(old);
             out.extend_from_slice(&new_chunk);
         }
     }
@@ -671,9 +682,17 @@ mod tests {
         assert_eq!(g.get_block(96, 4, 96), blocks::GRASS);
         assert_eq!(g.world_name().as_deref(), Some("Prueba"));
         assert_eq!(g.spawn_and_pos().unwrap().0 .1, 5.0);
+        // Altura 256: se puede construir por encima de la capa 127.
+        g.set_block(0, 128, 0, blocks::STONE).unwrap();
+        g.set_block(0, 200, 0, blocks::BRICKS).unwrap();
+        g.save(&path).unwrap();
+        let g = MapDoc::load(&path).unwrap();
+        assert_eq!(g.get_block(0, 128, 0), blocks::STONE);
+        assert_eq!(g.get_block(0, 200, 0), blocks::BRICKS);
         // Fuera de límites falla de forma explícita.
+        let mut g = g;
         assert!(g.set_block(192, 5, 0, blocks::STONE).is_err());
-        assert!(g.set_block(0, 128, 0, blocks::STONE).is_err());
+        assert!(g.set_block(0, 256, 0, blocks::STONE).is_err());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{}.bak", path));
     }
@@ -695,38 +714,75 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
     #[test]
-    fn lee_mapa_v25_y_lo_migra_a_v26() {
+    fn lee_mapa_v25_y_v26_y_los_migra_a_v27() {
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let path = format!("/tmp/mapforge_v25_test_{}.mcworld", n);
         let mut map = MapDoc::new_flat("Legacy", 9);
         map.set_block(10, 40, 10, blocks::BRICKS).unwrap();
         map.set_block(11, 100, 10, blocks::BRICKS).unwrap();
-        // Convertir a layout v25: 3×144 chunks de 64 capas y versión 25.
-        let mut v25 = Vec::new();
-        v25.extend_from_slice(MAGIC);
-        v25.extend_from_slice(&25u32.to_le_bytes());
-        v25.extend_from_slice(&map.seed.to_le_bytes());
-        v25.extend_from_slice(&(BASE_CHUNKS as u32).to_le_bytes());
-        for dim in &map.dims {
-            for ci in 0..BASE_CHUNKS {
-                let off = ci * CHUNK_AREA;
-                v25.extend_from_slice(&dim[off..off + LEGACY_CHUNK_AREA]);
+        map.set_block(12, 200, 10, blocks::BRICKS).unwrap();
+        let write_version = |version: u32, old_area: usize, extra: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(MAGIC);
+            out.extend_from_slice(&version.to_le_bytes());
+            out.extend_from_slice(&map.seed.to_le_bytes());
+            out.extend_from_slice(&(BASE_CHUNKS as u32).to_le_bytes());
+            for dim in &map.dims {
+                for ci in 0..BASE_CHUNKS {
+                    let off = ci * CHUNK_AREA;
+                    out.extend_from_slice(&dim[off..off + old_area]);
+                }
             }
-        }
-        v25.extend_from_slice(&map.tail);
-        let sum = checksum(&v25);
-        v25.extend_from_slice(&sum.to_le_bytes());
+            out.extend_from_slice(&map.tail);
+            out.extend_from_slice(extra);
+            let sum = checksum(&out);
+            out.extend_from_slice(&sum.to_le_bytes());
+            out
+        };
+
+        // v26 (128 capas): conserva y=100, pierde y=200; la extensión de
+        // chunks dinámicos se expande a 256 capas (AIR arriba).
+        let mut extra_v26 = Vec::new();
+        extra_v26.extend_from_slice(&1u32.to_le_bytes());
+        extra_v26.extend_from_slice(&12i32.to_le_bytes());
+        extra_v26.extend_from_slice(&6i32.to_le_bytes());
+        let mut old_extra_chunk = vec![0u8; V26_CHUNK_AREA];
+        old_extra_chunk[40 * 256 + 3] = blocks::STONE_BRICK;
+        extra_v26.extend_from_slice(&old_extra_chunk);
+        extra_v26.extend_from_slice(&0u32.to_le_bytes());
+        extra_v26.extend_from_slice(&0u32.to_le_bytes());
+        let v26 = write_version(26, V26_CHUNK_AREA, &extra_v26);
+        fs::write(&path, &v26).unwrap();
+        let loaded = MapDoc::load(&path).unwrap();
+        assert_eq!(loaded.source_version, 26);
+        assert_eq!(loaded.get_block(10, 40, 10), blocks::BRICKS);
+        assert_eq!(loaded.get_block(11, 100, 10), blocks::BRICKS);
+        assert_eq!(loaded.get_block(12, 200, 10), blocks::AIR);
+        assert_eq!(loaded.get_block(96, 4, 96), blocks::GRASS);
+        assert_eq!(loaded.world_name().as_deref(), Some("Legacy"));
+        // La extensión migrada mide CHUNK_AREA y conserva el bloque.
+        let (_, meta_end, _) = find_metadata(&loaded.tail).unwrap();
+        let ext = &loaded.tail[meta_end..];
+        assert_eq!(u32::from_le_bytes(ext[0..4].try_into().unwrap()), 1);
+        assert_eq!(&ext[4..8], &12i32.to_le_bytes());
+        assert_eq!(&ext[8..12], &6i32.to_le_bytes());
+        assert_eq!(ext.len(), 12 + CHUNK_AREA + 8);
+        assert_eq!(ext[12 + 40 * 256 + 3], blocks::STONE_BRICK);
+        assert!(ext[12 + V26_CHUNK_AREA..12 + CHUNK_AREA].iter().all(|&b| b == AIR));
+
+        // v25 (64 capas): conserva y=40, pierde y=100; se guarda como v27.
+        let v25 = write_version(25, LEGACY_CHUNK_AREA, &[]);
         fs::write(&path, &v25).unwrap();
         let loaded = MapDoc::load(&path).unwrap();
         assert_eq!(loaded.source_version, 25);
         assert_eq!(loaded.get_block(10, 40, 10), blocks::BRICKS);
         assert_eq!(loaded.get_block(11, 100, 10), blocks::AIR);
         assert_eq!(loaded.get_block(96, 4, 96), blocks::GRASS);
-        assert_eq!(loaded.world_name().as_deref(), Some("Legacy"));
         loaded.save(&path).unwrap();
         let saved = MapDoc::load(&path).unwrap();
-        assert_eq!(saved.source_version, 26);
+        assert_eq!(saved.source_version, 27);
         assert_eq!(saved.get_block(10, 40, 10), blocks::BRICKS);
+        assert_eq!(saved.get_block(11, 100, 10), blocks::AIR);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{}.bak", path));
     }

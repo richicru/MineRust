@@ -294,7 +294,7 @@ pub fn voxelize_model(
     clean: bool,
 ) -> Result<VoxelResult, String> {
     let size = size.clamp(4, 190);
-    let max_height = max_height.clamp(4, 120);
+    let max_height = max_height.clamp(4, 251);
     let transform = |p: V3| -> V3 {
         if up_z {
             [p[0], p[2], -p[1]]
@@ -322,11 +322,11 @@ pub fn voxelize_model(
         scale = max_height as f32 / dy;
     }
     let nx = ((dx * scale).ceil() as usize).clamp(1, 192);
-    let ny = ((dy * scale).ceil() as usize).clamp(1, 120);
+    let ny = ((dy * scale).ceil() as usize).clamp(1, 251);
     let nz = ((dz * scale).ceil() as usize).clamp(1, 192);
-    if nx > 192 || nz > 192 || ny > 120 {
+    if nx > 192 || nz > 192 || ny > 251 {
         return Err(format!(
-            "el modelo voxelizado mide {}×{}×{} y no cabe en 192×120×192; reduce --size",
+            "el modelo voxelizado mide {}×{}×{} y no cabe en 192×251×192; reduce --size",
             nx, ny, nz
         ));
     }

@@ -10,7 +10,7 @@ Formatos de entrada soportados (solo biblioteca estándar de Python):
 
 Salidas:
   * .mcstruct   estructura reutilizable de MapForge
-  * .mcworld    mapa plano nuevo de MineRust 192×192×128 (vía MapForge)
+  * .mcworld    mapa plano nuevo de MineRust 192×192×256 (vía MapForge)
   * --map       inserta la construcción en un .mcworld existente (vía MapForge)
 
 Ejemplos:
@@ -1705,11 +1705,11 @@ def main(argv: list[str] | None = None) -> int:
             wrote = True
 
         if out_is_map or args.map:
-            # Límites del mapa MineRust 192×192×128: y=5 es la primera capa utilizable.
-            if vol.sx > 192 or vol.sz > 192 or vol.sy > 123:
+            # Límites del mapa MineRust 192×192×256: y=5 es la primera capa utilizable.
+            if vol.sx > 192 or vol.sz > 192 or vol.sy > 251:
                 raise RuntimeError(
                     f"la construcción {vol.sx}×{vol.sy}×{vol.sz} no cabe en un mapa MineRust "
-                    "192×192×128 (máx. 192×123×192 desde y=5). Recorta/selecciona una región menor "
+                    "192×192×256 (máx. 192×251×192 desde y=5). Recorta/selecciona una región menor "
                     "o guárdala solo como .mcstruct."
                 )
             if out_is_map:

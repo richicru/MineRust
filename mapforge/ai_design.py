@@ -438,7 +438,7 @@ SYSTEM_PROMPT = """Eres un estudio de arquitectura y diseño 3D voxel. A partir 
   "style": "estilo arquitectónico en una o dos palabras (medieval, moderno, gótico, japonés, egipcio, clásico, industrial, pirata, invernal, ruinas...)",
   "width": entero 10..110 (ancho, eje X),
   "depth": entero 10..110 (fondo, eje Z),
-  "height": entero 14..100 (altura total),
+  "height": entero 14..251 (altura total),
   "palette": {
     "wall": "bloque principal", "wall2": "bloque secundario", "roof": "tejado/cubierta",
     "accent": "acento (banderas, dorados, detalles)", "trim": "molduras/marcos",
@@ -1344,8 +1344,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument('--at', type=parse_at, default=None, metavar='X,Y,Z', help='esquina mínima al insertar en mapa')
     ap.add_argument('--size', type=int, default=112, choices=range(16, 177), metavar='N',
                     help='ancho/fondo máximo en bloques (defecto 112, 16..176)')
-    ap.add_argument('--max-height', type=int, default=104, choices=range(14, 117), metavar='H',
-                    help='altura máxima en bloques (defecto 104, 14..116)')
+    ap.add_argument('--max-height', type=int, default=104, choices=range(14, 252), metavar='H',
+                    help='altura máxima en bloques (defecto 104, 14..251)')
     ap.add_argument('--provider', choices=['auto', 'offline', 'ollama', 'openai'], default=None,
                     help='proveedor de IA (defecto: MINERUST_AI_PROVIDER o auto)')
     ap.add_argument('--model', default=None, help='modelo de IA (Ollama o compatible OpenAI)')
@@ -1356,8 +1356,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument('--strict-ai', action='store_true', help='fallar si la IA falla en lugar de usar el respaldo offline')
     ap.add_argument('--image-width', type=int, default=80, choices=range(16, 185), metavar='N',
                     help='ancho del relieve fotográfico en bloques (defecto 80)')
-    ap.add_argument('--image-height', type=int, default=64, choices=range(8, 118), metavar='H',
-                    help='altura máxima del relieve fotográfico (defecto 64)')
+    ap.add_argument('--image-height', type=int, default=64, choices=range(8, 252), metavar='H',
+                    help='altura máxima del relieve fotográfico (defecto 64, 8..251)')
     ap.add_argument('--image-style', choices=['relief', 'facade', 'mosaic'], default='relief',
                     help='estilo del relieve fotográfico (defecto relief)')
     ap.add_argument('--image-depth', type=int, default=4, choices=range(0, 21), metavar='N',

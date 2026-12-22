@@ -8,7 +8,7 @@ incluye ningún recurso de Mojang/Microsoft.
 
 ## Características
 
-- **Mundo voxel** de 192×192×128 (144 chunks de 16×16×128, semilla fija `1337`) con generación
+- **Mundo voxel** de 192×192×256 (144 chunks de 16×16×256, semilla fija `1337`) con generación
   determinista, minerales, árboles, plantas y las tres dimensiones:
   **Overworld**, **Nether** y **End**. El Overworld tiene **7 biomas**
   (Llanura, Bosque, Desierto, Nevado, Montaña, Pantano e Islas de hongos) con
@@ -20,9 +20,9 @@ incluye ningún recurso de Mojang/Microsoft.
   (castillete, escalera, corredores con raíles, soportes, antorchas y cofre).
   El renderizado y los buffers usan **streaming de chunks** alrededor del
   jugador (`MC_CHUNK_RADIUS`, 9 por defecto) con **generación automática**:
-  al acercarse al borde de la región inicial de 192×192×128, el Overworld
+  al acercarse al borde de la región inicial de 192×192×256, el Overworld
   genera chunks nuevos (terreno, biomas, cuevas, menas, agua, árboles y
-  plantas, con luz propia) y los guarda en el formato v26; caminar más allá
+  plantas, con luz propia) y los guarda en el formato v27; caminar más allá
   de x/z = 0 o 192 ya no choca con un muro. El Nether y el End conservan su
   extensión actual.
 - **Supervivencia y creativo**: vida, hambre, agotamiento, experiencia/niveles,
@@ -72,7 +72,7 @@ incluye ningún recurso de Mojang/Microsoft.
   madera/piedra/hierro/diamante hacen
   4/5/6/7 HP (Minecraft 1.0) y los picos respetan los niveles de cosecha
   clásicos (hierro y lapislázuli: piedra+; oro y diamante: hierro+).
-- **Multijugador Fase 1 (protocolo v6 cifrado)**: servidor dedicado
+- **Multijugador Fase 1 (protocolo v7 cifrado)**: servidor dedicado
   **headless** (`minerust-servidor`, sin ventana ni OpenGL; `./jugar.sh --server`),
   opción **Crear servidor y jugar** en el menú Multijugador y conexión por
   **IP:puerto** o invitación `minerust://`, con pegado multiplataforma
@@ -178,14 +178,15 @@ incluye ningún recurso de Mojang/Microsoft.
   mundo**, **Guardar como...** (crea o actualiza un mundo con ese nombre en
   `mundos/`) y **Guardar y salir**. Cada guardado nuevo graba en sus metadatos
   el **nombre del mundo** y la **versión del juego** (`v0.7.0`) además del
-  formato (`v26`), y la lista muestra ambos datos en cada fila. El guardado
+  formato (`v27`), y la lista muestra ambos datos en cada fila. El guardado
   clásico `mundo.mcworld` y los guardados antiguos siguen cargando (se marcan
   como «sin versión registrada»).
-- **Altura ampliada a 128 capas**: el mundo pasa de 64 a **128 bloques de
-  altura** (Y 0..127, altura clásica de Minecraft 1.0) para construcciones
-  grandes. Los guardados legacy v25 y anteriores (chunks de 64 capas) se
-  migran al cargar expandiendo cada columna con 64 capas de aire arriba, sin
-  perder posiciones ni ediciones; los mapas nuevos se escriben en `MCBS v26`.
+- **Altura ampliada a 256 capas**: el mundo pasa de 128 a **256 bloques de
+  altura** (Y 0..255, la altura clásica de Minecraft 1.0) para construcciones
+  grandes. El terreno del Overworld conserva su relieve (base 24 ± 14, nivel
+  del mar 18); los guardados v26 (128 capas) y v25 y anteriores (64 capas) se
+  migran al cargar expandiendo cada columna con aire arriba, sin perder
+  posiciones ni ediciones; los mapas nuevos se escriben en `MCBS v27`.
 - **Interfaz legible**: revisión de tamaños y colores de fuente en menús,
   pantalla Multijugador, HUD, inventario, hornos, cofres y mesas (textos de
   ayuda más grandes y con contraste, bandas oscuras bajo el HUD, avisos de
@@ -193,7 +194,7 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (20-dic-2026): `cargo test` **761/761**
+> Estado de pruebas en el último cierre (22-dic-2026): `cargo test` **761/761**
 > (735 del juego + 26 de red/cripto), `selftest_bugs.py` **24/24**,
 > `MC_AUTOTEST=1` **905/905**, `ai_probe.py` **869/869**, MapForge
 > `cargo test` **21/21**, importador Minecraft **6/6** y `test_ai_design.py`
@@ -521,7 +522,7 @@ grandes y coherentes, sin cargar el juego:
 - **Plantilla procedural del Coliseo Romano** (`mapforge colosseum`): anfiteatro
   elíptico con tres pisos de arcos, ático, pilastras, cornisas, ambulatorio,
   graderío escalonado, pasillos radiales y arena; se genera en un mapa
-  192×192×128 en segundos.
+  192×192×256 en segundos.
 - **Diseños 3D con IA (`mapforge/ai_design.py`)**: texto e imágenes → plan
   arquitectónico JSON (Ollama local, OpenAI-compatible opcional u offline) →
   motor 3D procedural de MapForge (`design`) con 24 tipos de construcción,
@@ -581,11 +582,11 @@ python3 mapforge/ai_design.py --text "granero rojo con silo" \
 ```
 
 Los mapas generados se abren directamente con **Continuar** / **Mundos
-guardados** en MineRust (formato `MCBS v26`, altura 128; también lee y migra
-v25). La guía completa de opciones y formatos está en
+guardados** en MineRust (formato `MCBS v27`, altura 256; también lee y migra
+v26 de 128 capas y v25 de 64). La guía completa de opciones y formatos está en
 [`mapforge/README.md`](mapforge/README.md). El formato `.mcstruct` permite
 guardar y reutilizar construcciones; si una construcción no cabe en
-192×192×128, MapForge devuelve un error claro en vez de recortarla.
+192×192×256, MapForge devuelve un error claro en vez de recortarla.
 
 ## Audio
 
@@ -629,9 +630,9 @@ src/
   player.rs        física, cámara, vida, armadura, inventario del jugador
   mobs.rs          IA, física, combate, spawn y jefes
   redstone.rs      redstone, puertas, trampillas, repetidores
-  save.rs          guardado/carga MCBS v26 (altura 128, migración v25→128, mundos con nombre, chunks dinámicos y .bak)
+  save.rs          guardado/carga MCBS v27 (altura 256, migración v26/v25→256, mundos con nombre, chunks dinámicos y .bak)
   menu.rs          menús, lista de mundos guardados, entrada de nombre y Multijugador
-  net.rs           protocolo TCP v6 (verificación de versión cliente/servidor), identidades, chat, configuración, contenedores, drops, instantáneas, PvP, servidor dedicado y cliente
+  net.rs           protocolo TCP v7 (verificación de versión cliente/servidor), identidades, chat, configuración, contenedores, drops, instantáneas, PvP, servidor dedicado y cliente
   crypto.rs        SHA-256/HMAC/HKDF/PBKDF2, ChaCha20-Poly1305 y X25519 en Rust puro
   lib.rs           biblioteca compartida (crypto + net) con el servidor headless
   bin/servidor.rs  binario `minerust-servidor` (servidor dedicado sin ventana)

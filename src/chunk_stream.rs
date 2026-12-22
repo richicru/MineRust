@@ -1,12 +1,12 @@
 //! Streaming de chunks (mejora 5, 17-dic-2026).
 //!
-//! La región inicial del Overworld mide 192×192×64 (12×12 chunks), pero la
+//! La región inicial del Overworld mide 192×192×256 (12×12 chunks), pero la
 //! generación automática añade chunks dinámicos al acercarse al borde. Este
 //! módulo mantiene una **ventana activa de chunks** alrededor del jugador
 //! (radio configurable con `MC_CHUNK_RADIUS`, 9 chunks por defecto): los
 //! chunks que salen descargan sus mallas CPU/GPU y los que entran se
 //! reconstruyen desde los voxels del mundo; las ediciones viven en `World`
-//! (y en el guardado v25), nunca se pierden.
+//! (y en el guardado v27), nunca se pierden.
 //!
 //! La máscara activa se indexa igual que `World::chunks` (incluidos los
 //! chunks dinámicos con coords negativas o >= CHUNKS) y crece cuando el

@@ -32,17 +32,18 @@ construcciones grandes y coherentes:
   del servidor MineRust la colocan **en caliente adaptándola al terreno**
   (base a la altura mediana, cimientos hasta el suelo, desmonte/limpieza del
   volumen, réplica de bloques a clientes y guardado MRSV inmediato).
-- **Editor de mapas**: crear mapas planos de **192×192×128** (altura clásica
-  128), colocar estructuras, colocar/rellenar bloques, extraer regiones a
+- **Editor de mapas**: crear mapas planos de **192×192×256** (256 capas,
+  Y 0..255), colocar estructuras, colocar/rellenar bloques, extraer regiones a
   `.mcstruct` reutilizable y renderizar vistas previas PNG (planta, alzado
   frontal y lateral) o isométricas 3D sombreadas (`render`).
 - **Malla 3D y utilidades de imagen**: `obj` exporta cualquier `.mcstruct` o
   `.mcworld` a `.obj` + `.mtl` (caras visibles fusionadas greedy);
   `image-info` devuelve dimensiones y paleta de bloques en JSON;
   `image-resize` normaliza fotos grandes a PNG.
-- **Compatibilidad**: lee y migra mapas v25 (64 capas) a v26 (128 capas),
-  conserva la cola completa del guardado (jugador, inventario, ajustes,
-  chunks dinámicos) al editar y escribe checksum/backups `.bak` como el juego.
+- **Compatibilidad**: lee y migra mapas v25 (64 capas) y v26 (128 capas) a
+  v27 (256 capas), conserva la cola completa del guardado (jugador,
+  inventario, ajustes, chunks dinámicos) al editar y escribe checksum/backups
+  `.bak` como el juego.
 
 ## Compilar
 
@@ -59,7 +60,7 @@ También puede usarse directamente con `cargo run --release --manifest-path mapf
 cd mapforge
 BIN=target/release/mapforge
 
-# Crear un mapa nuevo con el Coliseo Romano (192×192×128)
+# Crear un mapa nuevo con el Coliseo Romano (192×192×256)
 $BIN colosseum --out coliseo.mcworld --name "Coliseo Romano"
 
 # Vistas previas para revisar la construcción
@@ -164,7 +165,7 @@ Salidas y opciones útiles: `--out` (mapa nuevo `.mcworld` o `.mcstruct`),
 `design --into`; para un servidor **en marcha** usa `--server-dir` y `place`),
 `--obj` (malla `.obj` + `.mtl`), `--preview` (render isométrico PNG), `--plan`
 (guarda el plan JSON normalizado), `--size` (ancho/fondo máximo, 112 por
-defecto), `--max-height` (104 por defecto), `--image-width/height/style/depth`
+defecto), `--max-height` (104 por defecto, máx. 251), `--image-width/height/style/depth`
 para el relieve fotográfico, `--yaw/--pitch/--render-width/--render-height`
 para el render, `--server-dir` y `--server-center X,Z` (96,96 por defecto)
 para calcular las coordenadas del comando. Si no se pasa ninguna salida se
@@ -209,9 +210,9 @@ mano y consumible con `mapforge design plano.json ...`):
   `espada`, `baston`, `corona`, `andamio`, `casa_arbol`, `techo_plano`,
   `heno`; negativos como `sin_bandera`, `sin_cupula`, `sin_chimenea`,
   `sin_arma`.
-- `--out mapa.mcworld` crea un mapa plano MCBS v26 y coloca la construcción
+- `--out mapa.mcworld` crea un mapa plano MCBS v27 y coloca la construcción
   centrada en `y=5` (con spawn exterior). Si el diseño no cabe en
-  192×192×128, MapForge devuelve un error claro.
+  192×192×256, MapForge devuelve un error claro.
 - `--obj` exporta una malla 3D real con materiales por bloque (`Kd`, `d`) y
   caras visibles fusionadas greedy; se abre directamente en Blender u otro
   visor 3D.
@@ -282,7 +283,7 @@ Ejemplos:
 # Guardar como estructura reutilizable
 python3 mapforge/mc_import.py castillo.schem --out castillo.mcstruct
 
-# Crear un mapa plano nuevo 192×192×128 con la construcción centrada y el spawn fuera
+# Crear un mapa plano nuevo 192×192×256 con la construcción centrada y el spawn fuera
 python3 mapforge/mc_import.py castillo.schem --out castillo.mcworld --name "Castillo"
 
 # Insertar en un mapa existente en una esquina mínima concreta (sin borrar aire)
@@ -297,7 +298,7 @@ Opciones útiles:
 
 - `--out archivo.mcstruct` guarda la estructura; `--out archivo.mcworld` crea
   el mapa con `mapforge blank`, coloca la construcción con `place`, fija un
-  spawn exterior con `spawn` y conserva el formato MCBS v26.
+  spawn exterior con `spawn` y conserva el formato MCBS v27.
 - `--map mapa.mcworld` inserta la construcción en un mapa existente (con
   `--at x,y,z` o centrada por defecto). MapForge omite las celdas AIR para no
   destruir el terreno existente.
@@ -307,7 +308,7 @@ Opciones útiles:
 - `--strict` aborta si aparece un bloque sin equivalencia; sin `--strict` se
   usa `--fallback` (por defecto `stone`) y se muestra un informe con los
   bloques exactos, aproximados y desconocidos.
-- Si la construcción no cabe en 192×192×128, el script da un error claro y
+- Si la construcción no cabe en 192×192×256, el script da un error claro y
   propone guardarla solo como `.mcstruct` o recortar la región.
 
 Mapeo de bloques: se traduce la paleta de Minecraft a los bloques reales de
@@ -344,7 +345,7 @@ solo `.mcstruct` no necesita el binario compilado.
 | `--into <mapa.mcworld>` | Coloca la construcción en un mapa existente (por defecto sobre el centro; `--at x,y,z` para la esquina mínima). |
 | `--structure <s.mcstruct>` | Guarda además la construcción como estructura reutilizable. |
 | `--size N` | Tamaño horizontal máximo en bloques (por defecto 120, rango 8..190). |
-| `--max-height H` | Altura máxima en bloques (por defecto 116, máx. 120). |
+| `--max-height H` | Altura máxima en bloques (por defecto 116, máx. 251). |
 | `--up y\|z` | Eje vertical del modelo (Y por defecto; Z para modelos CAD/impresión 3D). |
 | `--material <bloque>` | Fuerza un bloque para todo el modelo (ignora materiales/colores). |
 | `--solid` | Rellena cavidades interiores del modelo (si la malla es cerrada). |
@@ -362,7 +363,7 @@ el color más cercano de la paleta (o `--material`).
 | Opción | Descripción |
 |---|---|
 | `--width N` | Anchura en bloques (por defecto 120, máx. 184). |
-| `--max-height H` | Altura máxima en bloques (por defecto 96, máx. 117). |
+| `--max-height H` | Altura máxima en bloques (por defecto 96, máx. 251; con zócalo, 251 en total). |
 | `--style relief\|facade\|mosaic` | Bajorrelieve (defecto), relieve profundo o mosaico plano. |
 | `--depth N` | Capas extra de profundidad del relieve (por defecto 5, 0..20). |
 | `--no-dither` | Desactiva el dithering Floyd–Steinberg. |
@@ -374,7 +375,7 @@ Genera una construcción 3D a partir de un plan JSON (formato descrito arriba):
 
 | Opción | Descripción |
 |---|---|
-| `--out <mapa.mcworld>` | Crea un mapa plano nuevo 192×192×128 y coloca el diseño (por defecto centrado, `y=5`). |
+| `--out <mapa.mcworld>` | Crea un mapa plano nuevo 192×192×256 y coloca el diseño (por defecto centrado, `y=5`). |
 | `--into <mapa.mcworld>` | Coloca el diseño en un mapa existente. |
 | `--structure <s.mcstruct>` | Guarda la estructura reutilizable. |
 | `--obj <modelo.obj>` | Exporta malla 3D OBJ + MTL (Blender/visores). |
@@ -400,15 +401,17 @@ por defecto 60, 24..96). Se genera con suelo en `y=4`, construcción desde
 
 ## Notas de formato y fiabilidad
 
-- Los mapas nuevos son **MCBS v26**: 192×192×128 (12×12 chunks de 16×16×128).
+- Los mapas nuevos son **MCBS v27**: 192×192×256 (12×12 chunks de 16×16×256).
   El suelo plano ocupa `y=0..4` (bedrock, piedra, tierra, hierba); las
-  construcciones se colocan desde `y=5` con hasta 120 capas de altura.
-- Al cargar un mapa **v25** (64 capas) se expanden sus chunks añadiendo 64
-  capas de aire arriba, conservando todas las ediciones y la cola original.
+  construcciones se colocan desde `y=5` con hasta 251 capas de altura
+  (Y hasta 255).
+- Al cargar un mapa **v26** (128 capas) o **v25** (64 capas) se expanden sus
+  chunks (también los dinámicos) añadiendo capas de aire arriba hasta 256,
+  conservando todas las ediciones y la cola original.
 - `--into`, `place`, `set`, `fill` y `extract` conservan el resto del guardado
   (posición del jugador, inventario, logros, clima, chunks dinámicos...) y
   escriben de forma atómica con copia `.bak`.
-- Si la construcción no cabe en 192×192×128, MapForge devuelve un error claro
+- Si la construcción no cabe en 192×192×256, MapForge devuelve un error claro
   con las dimensiones en lugar de recortarla en silencio.
 - Para fotos JPEG: el decodificador nativo cubre PNG/BMP/PPM; si el sistema
   tiene ImageMagick (`magick`/`convert`) o `ffmpeg`, MapForge convierte

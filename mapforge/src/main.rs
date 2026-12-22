@@ -62,7 +62,7 @@ Editar un mapa existente:
   mapforge extract <mapa.mcworld> <x1> <y1> <z1> <x2> <y2> <z2> <salida.mcstruct> [--name N]
 
 Notas:
-  * --out crea un mapa plano nuevo de 192×192×128 (suelo en y=4, se construye desde y=5).
+  * --out crea un mapa plano nuevo de 192×192×256 (suelo en y=4, se construye desde y=5).
   * --into coloca la construcción en un .mcworld existente (por defecto centrada
     sobre el terreno; usa --at x,y,z para la esquina mínima exacta).
   * --structure guarda además la construcción como .mcstruct reutilizable con `place`.
@@ -303,7 +303,7 @@ fn emit_volume(vol: Volume, name: &str, args: &ArgParser) -> Result<(), String> 
         let (placed, overwritten) = map.stamp(&vol, origin.0, origin.1, origin.2, false)?;
         map.save(into)?;
         println!(
-            "Colocado en {} en ({},{},{}): {} bloques ({} sobrescritos). Mapa: 192×192×128, Y 0..127",
+            "Colocado en {} en ({},{},{}): {} bloques ({} sobrescritos). Mapa: 192×192×256, Y 0..255",
             into, origin.0, origin.1, origin.2, placed, overwritten
         );
     }
@@ -335,7 +335,7 @@ fn cmd_model(args: &ArgParser) -> Result<(), String> {
     }
     let path = &args.pos[0];
     let size = parse_usize_opt(args, "size", 120, 8, 190)?;
-    let max_h = parse_usize_opt(args, "max-height", 116, 8, 120)?;
+    let max_h = parse_usize_opt(args, "max-height", 116, 8, 251)?;
     let up_z = match args.val("up").unwrap_or("y").to_lowercase().as_str() {
         "y" => false,
         "z" => true,
@@ -394,7 +394,7 @@ fn cmd_photo(args: &ArgParser) -> Result<(), String> {
     let img = image::load_image(path)?;
     let opts = photo::PhotoOptions {
         width: parse_usize_opt(args, "width", 120, 8, 184)?,
-        max_height: parse_usize_opt(args, "max-height", 96, 8, 117)?,
+        max_height: parse_usize_opt(args, "max-height", 96, 8, 251)?,
         style: args.val("style").unwrap_or("relief").to_lowercase(),
         depth: parse_usize_opt(args, "depth", 5, 0, 20)?,
         dither: !args.flag("no-dither"),
@@ -493,7 +493,7 @@ fn cmd_blank(args: &ArgParser) -> Result<(), String> {
     let map = MapDoc::new_flat(name, seed);
     map.save(out)?;
     println!(
-        "Mapa plano creado: {} — 192×192×128, suelo en y=4, construye desde y=5, spawn (96.5,5.0,168.5), nombre «{}»",
+        "Mapa plano creado: {} — 192×192×256, suelo en y=4, construye desde y=5, spawn (96.5,5.0,168.5), nombre «{}»",
         out, name
     );
     Ok(())

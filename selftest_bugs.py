@@ -473,7 +473,7 @@ try:
     # quads de las plantas (x=39..40). Sin alpha-test, los texels
     # transparentes de esos quads escribían profundidad y tapaban la
     # pared → huecos de cielo (color de fondo) con su silueta.
-    # (y < 128 = WORLD_HEIGHT: fuera del mundo `set` devuelve SET ERR.)
+    # (y < WORLD_HEIGHT: fuera del mundo `set` devuelve SET ERR.)
     flores = [(39, 59, 40, "tall_grass"), (39, 59, 41, "rose"),
               (39, 59, 39, "dandelion"), (40, 59, 40, "tall_grass"),
               (40, 59, 41, "dandelion"), (40, 59, 39, "rose")]

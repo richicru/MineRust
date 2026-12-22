@@ -82,6 +82,11 @@
 //!           Los guardados <= v25 traen chunks de 64 capas y se migran
 //!           al cargar expandiendo cada columna con 64 capas de AIR
 //!           encima (las posiciones y ediciones existentes no cambian).
+//! [v27]     Altura del mundo 128 -> 256 capas (Y 0..255, CHUNK_AREA =
+//!           16*16*256, la altura clásica de Minecraft 1.0). Los
+//!           guardados v26 (128 capas) y <= v25 (64 capas) se migran al
+//!           cargar expandiendo cada columna con AIR arriba; las
+//!           posiciones y ediciones existentes no cambian.
 //! [final]   checksum u32: suma envoltoria de todos los bytes anteriores
 //! ```
 //!
@@ -175,10 +180,10 @@ pub const SAVES_DIR: &str = "mundos";
 pub const GAME_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Longitud máxima (en caracteres) del nombre de un mundo.
 pub const MAX_WORLD_NAME_CHARS: usize = 32;
-/// Versión del formato actual (v26: altura ampliada a 128 capas — los
-/// guardados <= v25 de 64 capas se expanden al cargar; v25: chunks
-/// dinámicos opcionales de la generación automática más allá de 192×192,
-/// tras los metadatos v24;
+/// Versión del formato actual (v27: altura ampliada a 256 capas — los
+/// guardados v26 de 128 capas y <= v25 de 64 capas se expanden al cargar;
+/// v26: altura 128; v25: chunks dinámicos opcionales de la generación
+/// automática más allá de 192×192, tras los metadatos v24;
 /// v24: metadatos de mundo con nombre + versión del juego; el bloque v23
 /// de dificultad/encantamientos se escribe siempre antes de los
 /// metadatos. v23: mejora 2 — bloque
@@ -190,7 +195,7 @@ pub const MAX_WORLD_NAME_CHARS: usize = 32;
 /// bloques; v17: armadura equipada; v16: mesas de brewing + efectos de
 /// poción; v15: paquete de encantamientos por ranura/drop + experiencia
 /// del jugador, Fase 15A).
-pub const FORMAT_VERSION: u32 = 26;
+pub const FORMAT_VERSION: u32 = 27;
 /// Magic del bloque de metadatos v24 (nombre del mundo + versión del juego).
 const META_MAGIC: &[u8; 4] = b"MRM1";
 /// Versiones legacy aceptadas al cargar (se migran a la actual).
@@ -248,8 +253,11 @@ const LEGACY_V23: u32 = 23;
 /// juego. Aceptada como legacy (sin chunks dinámicos v25).
 const LEGACY_V24: u32 = 24;
 /// Chunks dinámicos (v25): metadatos + extensión opcional. Aceptada como
-/// legacy: sus chunks tienen 64 capas y se expanden a 128 al cargar.
+/// legacy: sus chunks tienen 64 capas y se expanden a 256 al cargar.
 const LEGACY_V25: u32 = 25;
+/// Altura 128 (v26): chunks de 16×16×128. Aceptada como legacy: se
+/// expanden a 256 capas al cargar.
+const LEGACY_V26: u32 = 26;
 /// Espacio de ítems legacy (pre-v11): FIRST_NON_BLOCK=100, 53 ítems
 /// (100..=152). Al cargar un guardado <= v10 los IDs se desplazan +12.
 const LEGACY_ITEM_BASE: u16 = 100;
@@ -1206,29 +1214,18 @@ pub fn list_saves() -> Vec<SaveInfo> {
 
 /// Carga y valida un archivo de guardado. Errores de `InvalidData` si el
 /// magic, la versión, el tamaño o el checksum no cuadran.
-/// Lee un chunk del buffer en el layout de `version`: los guardados v26+
-/// traen 128 capas (CHUNK_AREA); los legacy (<= v25) traen 64 capas
-/// (LEGACY_CHUNK_AREA) y se expanden dejando las 64 capas superiores AIR.
+/// Lee un chunk del buffer en el layout de `version`: v27 trae 256 capas
+/// (CHUNK_AREA), v26 trae 128 capas (V26_CHUNK_AREA) y <= v25 trae 64
+/// capas (LEGACY_CHUNK_AREA). El layout es y-major en los tres casos, así
+/// que las capas antiguas ocupan el prefijo y las superiores quedan AIR.
 fn read_chunk_current(
     buf: &[u8],
     off: &mut usize,
-    version: u32,
     chunk_area: usize,
 ) -> [u8; crate::world::CHUNK_AREA] {
     let mut out = [0u8; crate::world::CHUNK_AREA];
-    if version >= FORMAT_VERSION {
-        out.copy_from_slice(&buf[*off..*off + chunk_area]);
-        *off += chunk_area;
-    } else {
-        let old_area = crate::world::LEGACY_CHUNK_AREA;
-        let old = &buf[*off..*off + old_area];
-        let layer = crate::world::CHUNK_SIZE * crate::world::CHUNK_SIZE;
-        for y in 0..crate::world::LEGACY_WORLD_HEIGHT {
-            out[y * layer..(y + 1) * layer]
-                .copy_from_slice(&old[y * layer..(y + 1) * layer]);
-        }
-        *off += old_area;
-    }
+    out[..chunk_area].copy_from_slice(&buf[*off..*off + chunk_area]);
+    *off += chunk_area;
     out
 }
 
@@ -1273,10 +1270,11 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
         && version != LEGACY_V23
         && version != LEGACY_V24
         && version != LEGACY_V25
+        && version != LEGACY_V26
     {
         return Err(io_err(&format!(
             "versión de formato {} no soportada (actual: {}, legacy: 2..={})",
-            version, FORMAT_VERSION, LEGACY_V25
+            version, FORMAT_VERSION, LEGACY_V26
         )));
     }
     let n_chunks = CHUNKS_X * CHUNKS_Z;
@@ -1299,7 +1297,7 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
         // (máscara de logros incluida) antes de los bloques variables de
         // v23 (dificultad/encantamientos) y v24 (metadatos del mundo),
         // que se validan más abajo.
-        FORMAT_VERSION | LEGACY_V25 | LEGACY_V24 | LEGACY_V23 | LEGACY_V22 => {
+        FORMAT_VERSION | LEGACY_V26 | LEGACY_V25 | LEGACY_V24 | LEGACY_V23 | LEGACY_V22 => {
             60 + SLOTS * 9 + 4 + 4 + 4 + 9 + 3 + 4 + 4 + 4 + 1 + 2 + 4 + 4 + 20 + 4 * 9 + 4 + 9 + 4 + 4
         }
         // v21 (Fase 17B): el contador de jukeboxes (4 B) al FINAL de la
@@ -1355,6 +1353,8 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
     };
     let chunk_area = if version >= FORMAT_VERSION {
         crate::world::CHUNK_AREA
+    } else if version == LEGACY_V26 {
+        crate::world::V26_CHUNK_AREA
     } else {
         crate::world::LEGACY_CHUNK_AREA
     };
@@ -1399,7 +1399,7 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
     let mut chunks: Vec<[u8; crate::world::CHUNK_AREA]> =
         Vec::with_capacity(n_chunks);
     for _ in 0..n_chunks {
-        chunks.push(read_chunk_current(&buf, &mut off, version, chunk_area));
+        chunks.push(read_chunk_current(&buf, &mut off, chunk_area));
     }
     // Fase 13C/14A (v12/v13, wiki The Nether / The End — "a second
     // map" / "a third map"): los chunks del NETHER van JUSTO después
@@ -1414,13 +1414,13 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
     if version >= LEGACY_V12 {
         let mut ne = Vec::with_capacity(n_chunks);
         for _ in 0..n_chunks {
-            ne.push(read_chunk_current(&buf, &mut off, version, chunk_area));
+            ne.push(read_chunk_current(&buf, &mut off, chunk_area));
         }
         nether_chunks = Some(ne);
         if version >= LEGACY_V13 {
             let mut en = Vec::with_capacity(n_chunks);
             for _ in 0..n_chunks {
-                en.push(read_chunk_current(&buf, &mut off, version, chunk_area));
+                en.push(read_chunk_current(&buf, &mut off, chunk_area));
             }
             end_chunks = Some(en);
         }
@@ -2055,7 +2055,7 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
                         cx, cz
                     )));
                 }
-                let data = read_chunk_current(&buf, &mut off, version, chunk_area);
+                let data = read_chunk_current(&buf, &mut off, chunk_area);
                 slot.push(((cx, cz), data));
             }
         }
@@ -2186,11 +2186,11 @@ mod tests {
             .to_string()
     }
 
-    /// Convierte un guardado actual (v26, chunks de 128 capas) al layout
-    /// legacy de `version` (chunks de 64 capas en las dimensiones que esa
-    /// versión incluía) y recalcula versión + checksum. Los tests legacy
-    /// construyen desde el formato actual y degradan; este paso final
-    /// recorta las capas superiores AIR de cada chunk.
+    /// Convierte un guardado actual (v27, chunks de 256 capas) al layout
+    /// legacy de `version`: v26 usa 128 capas y <= v25 usa 64 capas en las
+    /// dimensiones que esa versión incluía. Recalcula versión + checksum.
+    /// Los tests legacy construyen desde el formato actual y degradan; este
+    /// paso final recorta las capas superiores de cada chunk.
     fn finalize_legacy_version(buf: &mut Vec<u8>, version: u32) {
         assert!(version < FORMAT_VERSION, "finalize sólo para versiones legacy");
         let dims = if version < LEGACY_V12 {
@@ -2202,7 +2202,11 @@ mod tests {
         };
         let n = CHUNKS_X * CHUNKS_Z;
         let new_area = crate::world::CHUNK_AREA;
-        let old_area = crate::world::LEGACY_CHUNK_AREA;
+        let old_area = if version == LEGACY_V26 {
+            crate::world::V26_CHUNK_AREA
+        } else {
+            crate::world::LEGACY_CHUNK_AREA
+        };
         let mut out = Vec::with_capacity(buf.len() - dims * n * (new_area - old_area));
         out.extend_from_slice(&buf[..16]);
         let mut off = 16usize;
@@ -5533,7 +5537,7 @@ mod tests {
         assert_eq!(info.format_version, FORMAT_VERSION);
         assert!(info.error.is_none());
         assert!(info.details_label().contains(&format!("v{}", GAME_VERSION)));
-        assert!(info.details_label().contains("Formato v26"));
+        assert!(info.details_label().contains(&format!("Formato v{}", FORMAT_VERSION)));
         std::fs::remove_file(&path).ok();
     }
 
@@ -5770,17 +5774,19 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// 26-dic-2026: la altura del mundo sube de 64 a 128. Un guardado v25
-    /// (64 capas) carga expandiendo cada chunk con 64 capas AIR arriba y
-    /// conserva las ediciones; un guardado nuevo persiste ediciones por
-    /// encima de y=63.
+    /// 22-dic-2026: la altura del mundo sube de 128 a 256 capas (como
+    /// Minecraft 1.0). Los guardados v26 (128) y v25 (64) cargan
+    /// expandiendo cada chunk con AIR arriba y conservan sus ediciones; un
+    /// guardado nuevo persiste ediciones por encima de y=127.
     #[test]
-    fn v26_altura_128_y_migracion_v25() {
-        assert_eq!(crate::world::WORLD_HEIGHT, 128);
-        let path = tmp_path("v26height");
+    fn v27_altura_256_y_migracion_v26_v25() {
+        assert_eq!(crate::world::WORLD_HEIGHT, 256);
+        assert_eq!(crate::save::FORMAT_VERSION, 27);
+        let path = tmp_path("v27height");
         let mut world = legacy_world();
         world.set(10, 40, 10, blocks::STONE);
         world.set(11, 100, 10, blocks::LAPIS_BLOCK);
+        world.set(12, 200, 10, blocks::BRICKS);
         save_world(
             &path, &world, &world, &world, 0, &sample_player(),
             vec3(0.0, 0.0, 0.0), 0, 1.0, 70.0, &sample_inventory(),
@@ -5792,12 +5798,29 @@ mod tests {
             &crate::jukebox::JukeboxRegistry::new(), 0,
         ).unwrap();
         let g = load_world(&path).unwrap();
+        assert_eq!(g.format_version, FORMAT_VERSION);
         let w2 = World::from_chunks(g.seed, g.chunks);
         assert_eq!(w2.get(10, 40, 10), blocks::STONE);
-        assert_eq!(w2.get(11, 100, 10), blocks::LAPIS_BLOCK, "edición y=100 persiste en v26");
+        assert_eq!(w2.get(11, 100, 10), blocks::LAPIS_BLOCK, "edición y=100 persiste en v27");
+        assert_eq!(w2.get(12, 200, 10), blocks::BRICKS, "edición y=200 persiste en v27");
+
+        let v27_buf = std::fs::read(&path).unwrap();
+        // Simular el guardado v26 (128 capas) a partir del actual.
+        let mut buf = v27_buf.clone();
+        finalize_legacy_version(&mut buf, LEGACY_V26);
+        std::fs::write(&path, &buf).unwrap();
+        let g26 = load_world(&path).unwrap();
+        assert_eq!(g26.format_version, LEGACY_V26);
+        assert_eq!(g26.chunks[0].len(), crate::world::CHUNK_AREA);
+        let mut w26 = World::from_chunks(g26.seed, g26.chunks);
+        assert_eq!(w26.get(10, 40, 10), blocks::STONE, "edición v26 se conserva");
+        assert_eq!(w26.get(11, 100, 10), blocks::LAPIS_BLOCK, "capa 100 de v26 se conserva");
+        assert_eq!(w26.get(12, 200, 10), blocks::AIR, "capa 200 no existía en v26");
+        w26.set(12, 200, 10, blocks::BRICKS);
+        assert_eq!(w26.get(12, 200, 10), blocks::BRICKS, "capa 200 disponible tras migrar v26");
 
         // Simular el guardado v25 previo (64 capas) a partir del actual.
-        let mut buf = std::fs::read(&path).unwrap();
+        let mut buf = v27_buf;
         finalize_legacy_version(&mut buf, LEGACY_V25);
         std::fs::write(&path, &buf).unwrap();
         let g25 = load_world(&path).unwrap();
@@ -5808,6 +5831,8 @@ mod tests {
         assert_eq!(w25.get(11, 100, 10), blocks::AIR, "capa 100 no existía en v25");
         w25.set(11, 100, 10, blocks::LAPIS_BLOCK);
         assert_eq!(w25.get(11, 100, 10), blocks::LAPIS_BLOCK, "y=100 disponible tras migrar");
+        w25.set(12, 200, 10, blocks::BRICKS);
+        assert_eq!(w25.get(12, 200, 10), blocks::BRICKS, "y=200 disponible tras migrar");
         std::fs::remove_file(&path).ok();
     }
 

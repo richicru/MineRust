@@ -11562,12 +11562,12 @@ def run_probe():
         wlines = [l for l in lines53 if l.startswith("AI> WORLD ")]
         casa53 = [l for l in wlines if 'name="Casa Probe"' in l]
         playa53 = [l for l in wlines if 'name="Playa Probe"' in l]
-        check("v24: comando worlds lista ambos mundos con version=0.7.0 y formato v26",
+        check("v24: comando worlds lista ambos mundos con version=0.7.0 y formato v27",
               ok53.startswith("AI> OK worlds ")
               and len(casa53) == 1 and "version=0.7.0" in casa53[0]
-              and "format=v26" in casa53[0]
+              and "format=v27" in casa53[0]
               and len(playa53) == 1 and "version=0.7.0" in playa53[0]
-              and "format=v26" in playa53[0],
+              and "format=v27" in playa53[0],
               f"OK={ok53} casa={casa53} playa={playa53}")
 
         send("menu", "worlds")
@@ -11631,7 +11631,7 @@ def run_probe():
         # §54 (Generación automática de chunks más allá de 192×192):
         # al teletransportarse fuera del borde, el bucle genera chunks
         # dinámicos del Overworld (suelo/bedrock en coords >192); se
-        # guardan en la extensión v25 y se restauran al cargar.
+        # guardan en la extensión de chunks dinámicos y se restauran al cargar.
         # =================================================================
         send("gamemode", "creative")
         wait_line("AI> OK gamemode", timeout=10)
@@ -11667,7 +11667,7 @@ def run_probe():
         g54b = wait_line("AI> GET (200, 0, 96)", timeout=10)
         send("state")
         st54b = wait_line("AI> STATE", timeout=10)
-        # Extensión v25 en el archivo: al menos 1 chunk dinámico en Overworld.
+        # Extensión de chunks dinámicos en el archivo: al menos 1 en Overworld.
         extra54 = 0
         if os.path.exists(CHUNK_TMP):
             with open(CHUNK_TMP, "rb") as f54:
@@ -11684,7 +11684,7 @@ def run_probe():
                     cnt54 = [int.from_bytes(buf54[off54 + 4 * k:off54 + 4 * k + 4], "little")
                              for k in range(3)]
                     extra54 = cnt54[0]
-        check("chunks: guardar/cargar v26 conserva los chunks dinámicos",
+        check("chunks: guardar/cargar v27 conserva los chunks dinámicos",
               r54s is not None and r54l is not None
               and g54b is not None and "Bedrock" in g54b
               and st54b is not None and '"screen":"playing"' in st54b

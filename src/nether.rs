@@ -47,11 +47,10 @@
 //! - "If the player dies in the Nether, ... the player respawns in the
 //!   overworld." → el respawn siempre devuelve al Overworld (main.rs).
 //!
-//! Adaptaciones a este clon (mundo finito 192×192×64 en vez de 128
-//! capas e infinito):
+//! Adaptaciones a este clon (mundo finito 192×192×256 en vez de infinito):
 //! - El destino Overworld se CLAMPA a los límites del mundo finito.
 //! - La caja de búsqueda 257×257×128 se recorta a los límites del
-//!   mundo (192×192×64).
+//!   mundo (192×192×256).
 //! - [`PORTAL_CHARGE_SECONDS`] = 1.0 s: la wiki dice "a few seconds"
 //!   sin cifra; se elige 1 s (cerca de la instantaneidad de Beta 1.9 con
 //!   fundido) y determinista para testear.
@@ -75,8 +74,8 @@ pub const PORTAL_CHARGE_SECONDS: f32 = 1.0;
 /// 128-block radius (actually, a maximum distance along a horizontal
 /// axis)". La caja real es 257×257×128 centrada en el destino.
 pub const SEARCH_RADIUS: i32 = 128;
-/// Semialtura vertical de la caja de búsqueda (128 de alto -> ±64; este
-/// mundo mide 64, así que la caja cubre toda la altura).
+/// Semialtura vertical de la caja de búsqueda (128 de alto -> ±64; el
+/// mundo mide 256 capas, así que la caja se recorta a los límites).
 pub const SEARCH_HALF_Y: i32 = 64;
 
 /// Radio de la columna de búsqueda para CREAR un portal: "within a

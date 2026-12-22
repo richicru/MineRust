@@ -10514,8 +10514,8 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     // (registro de jukeboxes al FINAL de la cola, tras hardcore);
     // 17D sube a 22 (máscara de logros al FINAL, tras jukeboxes).
     check!(
-        "16E: save actual (FORMAT_VERSION 26: bloque v23 + metadatos + chunks dinámicos + altura 128)",
-        crate::save::FORMAT_VERSION == 26 && crate::world::WORLD_HEIGHT == 128
+        "16E: save actual (FORMAT_VERSION 27: bloque v23 + metadatos + chunks dinámicos + altura 256)",
+        crate::save::FORMAT_VERSION == 27 && crate::world::WORLD_HEIGHT == 256
     );
     check!(
         "16E: items::parse reconoce los 12 bloques por nombre y por ID (give/place/get automáticos)",
@@ -11149,8 +11149,8 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     // (roundtrip_v19_weather / migrate_v18_weather_none /
     // legacy_v17_chain_weather_none — el checksum es privado).
     check!(
-        "16F: save v19 — el clima sigue persistiendo (FORMAT_VERSION 26)",
-        crate::save::FORMAT_VERSION == 26
+        "16F: save v19 — el clima sigue persistiendo (FORMAT_VERSION 27)",
+        crate::save::FORMAT_VERSION == 27
     );
     b.weather.force(crate::weather::Kind::Storm);
     b.weather.remain = 1234;
@@ -16150,7 +16150,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         let mut out41b = Vec::new();
         handle_boot_command(b, &mut out41b, &format!("load {}", path41), &mut q41);
         check!(
-            "41: guardar/cargar v26 conserva los chunks dinámicos y sus ediciones",
+            "41: guardar/cargar v27 conserva los chunks dinámicos y sus ediciones",
             out41.last().map_or(false, |l| l.starts_with("AI> OK save"))
                 && out41b.last().map_or(false, |l| l.starts_with("AI> OK load"))
                 && b.screen == Screen::Playing

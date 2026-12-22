@@ -1,4 +1,4 @@
-//! Multijugador de MineRust (protocolo TCP binario v6).
+//! Multijugador de MineRust (protocolo TCP binario v7).
 //!
 //! - **Servidor dedicado headless** (`minerust-servidor`): sin ventana ni
 //!   OpenGL. Mantiene la semilla, ediciones por dimensión con variante,
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::crypto;
 
 pub const DEFAULT_PORT: u16 = 25565;
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 /// Versión de esta build (Cargo.toml). Cliente y servidor deben coincidir
 /// exactamente; el handshake la intercambia y la rechaza si difiere.
 pub const GAME_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -40,7 +40,7 @@ pub const MAX_PASSWORD_LEN: usize = 64;
 pub const MAX_BLOCK_ID: u8 = 196;
 /// Altura del mundo (coincide con `crate::world::WORLD_HEIGHT`; net.rs es
 /// biblioteca compartida con el servidor y no importa el módulo de mundo).
-pub const NET_WORLD_HEIGHT: i32 = 128;
+pub const NET_WORLD_HEIGHT: i32 = 256;
 /// Periodo del tick del servidor y de los snapshots (20 Hz).
 pub const TICK_MS: u64 = 50;
 /// Periodo con el que el cliente envía su estado (20 Hz).
@@ -9941,8 +9941,8 @@ mod tests {
         assert!(msg.contains("ERROR DE VERSIÓN"));
         assert!(msg.contains("cliente MineRust v0.7.0"));
         assert!(msg.contains("servidor MineRust v0.6.0"));
-        assert_eq!(PROTOCOL_VERSION, 6);
-        assert_eq!(NET_WORLD_HEIGHT, 128);
+        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(NET_WORLD_HEIGHT, 256);
     }
 
     #[test]
@@ -10065,7 +10065,8 @@ mod tests {
         // Base automática: nunca bajo el nivel del mar y sin salir del mundo.
         assert_eq!(auto_base_y(10, 30), 19);
         assert_eq!(auto_base_y(22, 40), 23);
-        assert_eq!(auto_base_y(10, 120), 8); // 128 - 120 = 8
+        assert_eq!(auto_base_y(10, 120), 19); // 256 - 120 = 136, cabe sobre el mar
+        assert_eq!(auto_base_y(10, 240), 16); // 256 - 240 = 16
     }
 
     #[test]
@@ -10144,6 +10145,23 @@ mod tests {
         assert_eq!(got2.get(&(80, base_y, 60)), Some(&186));
         assert!(!got2.contains_key(&(80, base_y - 1, 60)), "--no-foundation");
 
+        // Altura 256: se puede colocar por encima de y=127 y persiste en MRSV.
+        let cmd3 = format!(
+            "place {} 120 120 --y 200 --no-foundation --no-clear --raw",
+            sf.display()
+        );
+        srv.console_sender().send(cmd3).unwrap();
+        let mut got3: HashMap<(i32, i32, i32), u8> = HashMap::new();
+        wait_until(&mut ana, Duration::from_secs(3), |c| {
+            for e in c.poll() {
+                if let NetEvent::Block(e) = e {
+                    got3.insert((e.x, e.y, e.z), e.block);
+                }
+            }
+            got3.contains_key(&(120, 202, 123))
+        });
+        assert_eq!(got3.get(&(120, 202, 123)), Some(&109), "edificio en y=200..202");
+
         // Un cliente que entra después recibe todas las ediciones (S_EDITS).
         let mut beto = NetClient::new();
         beto.connect(&addr, "Beto").unwrap();
@@ -10171,6 +10189,11 @@ mod tests {
         assert_eq!(
             loaded.edits.get(&(0, 80, base_y, 60)).map(|e| e.block),
             Some(186)
+        );
+        assert_eq!(
+            loaded.edits.get(&(0, 120, 202, 123)).map(|e| e.block),
+            Some(109),
+            "MRSV conserva ediciones por encima de y=127"
         );
 
         // Chat: /place exige rol admin; el propietario recibe el uso si faltan args.

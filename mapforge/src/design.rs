@@ -391,7 +391,7 @@ impl DesignPlan {
             .unwrap_or(dh);
         width = width.clamp(9, 176);
         depth = depth.clamp(9, 176);
-        height = height.clamp(12, 116);
+        height = height.clamp(12, 251);
 
         let seed = v
             .get("seed")
@@ -501,7 +501,7 @@ fn is_buildable(id: u8) -> bool {
 pub fn generate(plan: &DesignPlan) -> Result<Volume, String> {
     let bw = plan.width.clamp(9, 176);
     let bd = plan.depth.clamp(9, 176);
-    let bh = plan.height.clamp(12, 116);
+    let bh = plan.height.clamp(12, 251);
     let mut builder = Builder {
         vol: Volume::new(bw, bh, bd),
         pal: plan.palette.clone(),
@@ -6520,7 +6520,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.kind, "house");
-        assert!(p.width <= 176 && p.depth >= 9 && p.height <= 116);
+        assert!(p.width <= 176 && p.depth >= 9 && p.height <= 251);
         // Un bloque no construible en pared se ignora y queda el de por defecto.
         assert_eq!(p.palette.wall, 5);
         assert_eq!(p.palette.floor, 186);

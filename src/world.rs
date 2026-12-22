@@ -1,4 +1,4 @@
-//! Mundo de voxels: almacenamiento por chunks (144 iniciales en 192×192×128
+//! Mundo de voxels: almacenamiento por chunks (144 iniciales en 192×192×256
 //! + chunks dinámicos generados automáticamente al acercarse al borde del
 //! Overworld), generación de terreno determinista (colinas, playas de
 //! arena, estratos, minerales y robles) y acceso/edición de bloques con
@@ -14,10 +14,12 @@ use std::collections::{BTreeSet, HashMap};
 pub const CHUNK_SIZE: usize = 16;
 /// Altura del mundo en bloques (Y).
 ///
-/// 20-dic-2026: ampliada de 64 a 128 capas (altura clásica de Minecraft
-/// 1.0) para construcciones grandes. Los guardados legacy de 64 capas se
-/// migran automáticamente al cargar (`save.rs` v26).
-pub const WORLD_HEIGHT: usize = 128;
+/// 22-dic-2026: ampliada de 128 a **256 capas** (Y 0..255, la altura
+/// clásica de Minecraft 1.0). Los guardados v25 (64 capas) y v26
+/// (128 capas) se migran automáticamente al cargar (`save.rs` v27).
+pub const WORLD_HEIGHT: usize = 256;
+/// Altura de los guardados v26 (128 capas).
+pub const V26_WORLD_HEIGHT: usize = 128;
 /// Altura de los guardados legacy (<= v25) y del formato de mapa previo.
 pub const LEGACY_WORLD_HEIGHT: usize = 64;
 /// Número de chunks en X.
@@ -28,8 +30,10 @@ pub const CHUNKS_Z: usize = 12;
 pub const WORLD_SIZE_X: usize = CHUNKS_X * CHUNK_SIZE; // 192
 pub const WORLD_SIZE_Z: usize = CHUNKS_Z * CHUNK_SIZE; // 192
 
-/// Nº de voxels por chunk: 16*16*128.
+/// Nº de voxels por chunk: 16*16*256.
 pub const CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * WORLD_HEIGHT;
+/// Nº de voxels por chunk en los guardados v26 (16*16*128).
+pub const V26_CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * V26_WORLD_HEIGHT;
 /// Nº de voxels por chunk en los guardados legacy (16*16*64).
 pub const LEGACY_CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * LEGACY_WORLD_HEIGHT;
 
@@ -45,10 +49,9 @@ pub const NETHER_SEED_XOR: u32 = 0xDEAD;
 
 /// Nivel del OCÉANO DE LAVA del Nether (wiki The Nether: "Lava forms an
 /// ocean lower in the Nether"; "Under the Lava ocean, there is a layer
-/// of Netherrack and Bedrock on the very bottom"). El mundo real mide
-/// 128 capas y el mar de lava vive ~y=30 (~23%); este mundo mide 64, así
-/// que el nivel se escala a y=15. Las celdas de AIRE con y <= este nivel
-/// se rellenan con lava fuente en la generación.
+/// of Netherrack and Bedrock on the very bottom"). Se conserva el nivel
+/// clásico y=15 de este clon; las celdas de AIRE con y <= este nivel se
+/// rellenan con lava fuente en la generación.
 pub const NETHER_LAVA_LEVEL: i32 = 15;
 
 /// Nivel base del terreno (Y medio).
@@ -141,10 +144,10 @@ impl Dim {
 
 /// Fase 14A (wiki The End): la PLATAFORMA DE LLEGADA del End — un
 /// cuadrado 5×5 de obsidiana en el centro del mundo. El wiki 2011 pone
-/// el portal de llegada en (0, 72, 0) de un mundo de 128+ capas; este
-/// mundo mide 64, así que la isla elipsoide de End Stone se centra en
-/// y=36 (superficie y=44 en el centro) y la plataforma vive en
-/// [`END_PLATFORM_Y`]. El jugador llega con los pies en y=46.
+/// el portal de llegada en (0, 72, 0) de un mundo de 128+ capas; en este
+/// clon la isla elipsoide de End Stone se centra en y=36 (superficie
+/// y=44 en el centro) y la plataforma vive en [`END_PLATFORM_Y`]. El
+/// jugador llega con los pies en y=46.
 pub const END_PLATFORM_Y: i32 = 45;
 
 /// Posición de aparición del jugador en el End (pies sobre la
@@ -182,9 +185,9 @@ fn chunk_lookup_from_positions(pos: &[(i32, i32)]) -> HashMap<(i32, i32), usize>
 
 pub struct World {
     /// Voxels por chunk. Los primeros CHUNKS_X*CHUNKS_Z (144) son la
-    /// región inicial 192×192×128 (128 capas; los guardados legacy de 64
-    /// se expanden al cargar); los chunks dinámicos generados al acercarse al borde se
-    /// añaden al final.
+    /// región inicial 192×192×256 (256 capas; los guardados v25/v26 de
+    /// 64/128 capas se expanden al cargar); los chunks dinámicos generados
+    /// al acercarse al borde se añaden al final.
     chunks: Vec<[u8; CHUNK_AREA]>,
     /// Coordenadas (cx, cz) de cada chunk en `chunks` (mismo índice).
     chunk_pos: Vec<(i32, i32)>,
@@ -589,7 +592,7 @@ fn fortress_layout(seed: u32) -> Vec<[i32; 6]> {
 // ------------------------------------------------------------------
 
 /// Y del suelo de la sala del portal (y de los corredores) de cada
-/// stronghold. El mundo mide 64 capas y la superficie oscila en
+/// stronghold. La superficie del Overworld oscila en
 /// 10..38 (BASE_HEIGHT ± HILL_AMP); y=8 deja la sala (techo en 17)
 /// casi siempre bajo tierra. En océanos/valles profundos puede quedar
 /// expuesta o inundada — igual que en el original (simplificación
@@ -746,7 +749,7 @@ fn chunk_local_set(ch: &mut [u8; CHUNK_AREA], lx: i32, y: i32, lz: i32, block: u
     ch[lx as usize + CHUNK_SIZE * lz as usize + CHUNK_SIZE * CHUNK_SIZE * y as usize] = block;
 }
 
-/// Propagación BFS de luz dentro de una ventana local de W×W×64 celdas
+/// Propagación BFS de luz dentro de una ventana local de W×W×WORLD_HEIGHT celdas
 /// (mismas reglas que `light::propagate`: opacos bloquean, agua -3,
 /// cielo hacia abajo sin atenuar, resto -1). Se usa para los chunks
 /// dinámicos con margen de 1 chunk alrededor.
@@ -917,7 +920,7 @@ impl World {
 
     /// Fase 13C (wiki The Nether): crea y genera el MUNDO DEL NETHER con
     /// la semilla derivada (`WORLD_SEED ^ [`NETHER_SEED_XOR`]`). Es "a
-    /// second map": misma forma (192×192×64) pero generación propia —
+    /// second map": misma forma (192×192×256) pero generación propia —
     /// netherrack cuevable, océano de lava, bedrock abajo y arriba,
     /// racimos de glowstone y parches de grava/arena de almas. NO tiene
     /// árboles ni hierba ("There is no natural way to place Grass or
@@ -994,7 +997,7 @@ impl World {
     /// UNA isla elipsoide determinista), picos de obsidiana sobre la
     /// isla y la plataforma de llegada 5×5 de obsidiana en el centro
     /// del mundo ([`END_PLATFORM_Y`], adaptación del (0, 72, 0) del
-    /// wiki a un mundo de 64 capas). NO tiene spawn natural de mobs
+    /// wiki). NO tiene spawn natural de mobs
     /// (el Enderman llega en la Fase 14B; simplificación documentada).
     pub fn new_end(seed: u32) -> World {
         let mut world = World {
@@ -1847,7 +1850,7 @@ impl World {
     }
 
     /// Recalcula la luz de un chunk dinámico con un BFS local sobre una
-    /// ventana de 3×3 chunks (48×48×64). El margen de 16 bloques es
+    /// ventana de 3×3 chunks (48×48×WORLD_HEIGHT). El margen de 16 bloques es
     /// suficiente porque la luz viaja como máximo 15 bloques en horizontal;
     /// el cielo se siembra desde el techo del mundo en toda la ventana.
     fn calc_extra_chunk_light(&self, cx: i32, cz: i32) -> ExtraLight {
@@ -2849,7 +2852,7 @@ impl World {
 
     /// Fase 11 (flujos): programa todas las celdas fluidas en flujo
     /// (nivel >= 1) del mundo para que sigan simulando. Solo al cargar
-    /// una partida: recorrer 192×192×64 voxels una vez (~ms).
+    /// una partida: recorrer 192×192×WORLD_HEIGHT voxels una vez (~ms).
     pub fn schedule_all_flowing(&mut self) {
         for z in 0..WORLD_SIZE_Z as i32 {
             for x in 0..WORLD_SIZE_X as i32 {
@@ -3006,8 +3009,8 @@ impl World {
             IRON_ORE
         } else if y <= 31 && r < 0.030 {
             // Fase 12B (wiki Gold Ore): "It only appears in the bottom 32
-            // layers of the map" (un mundo de 128 en 1.0; aquí el mundo
-            // mide 64, así que la franja profunda son las capas ≤ 31) y
+            // layers of the map" (un mundo de 256 en 1.0; la franja
+            // profunda de este clon son las capas ≤ 31) y
             // es más raro que el hierro: 0.8% adicional (toma del resto
             // del carbón profundo).
             GOLD_ORE
@@ -3157,7 +3160,8 @@ impl World {
     /// - "Under the Lava ocean, there is a layer of Netherrack and
     ///   Bedrock on the very bottom. Similarly, the very top of the
     ///   Nether is Bedrock." -> bedrock en y=0 (parcial y=1..2, igual
-    ///   patrón que el Overworld) y en el techo y=63 (parcial y=62).
+    ///   patrón que el Overworld) y en el techo y=WORLD_HEIGHT-1
+    ///   (parcial en la capa anterior).
     /// - "The Nether's terrain is largely composed of Netherrack, which
     ///   is arranged into large, smooth outcroppings and niches; it is
     ///   basically a huge cave." -> ruido 3D de baja frecuencia con

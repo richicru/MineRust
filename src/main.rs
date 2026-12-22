@@ -30,10 +30,10 @@
 //! Opciones, Salir); Esc abre el menú de pausa (volver, opciones, logros,
 //! guardar mundo, guardar como..., guardar y salir, salir sin guardar).
 //! Varios mundos con nombre se guardan en `mundos/*.mcworld` y el clásico
-//! en `mundo.mcworld` (formato binario propio MCBS v25 con metadatos de
+//! en `mundo.mcworld` (formato binario propio MCBS v27 con metadatos de
 //! nombre/versión y chunks dinámicos; escritura atómica y copia `.bak`).
 //! El Overworld genera chunks automáticamente al acercarse al borde de la
-//! región inicial 192×192×64.
+//! región inicial 192×192×256.
 //!
 //! Modos de automatización (juego 100% manejable por IA/CI):
 //!   - MC_AI=1       Lee comandos por stdin (escribe 'help' en la consola)
@@ -5904,7 +5904,7 @@ fn end_portal_at_feet(boot: &Boot) -> bool {
 /// (entrada al End Portal de la sala del stronghold, o comando IA
 /// `dim end`). El jugador llega sobre la plataforma de llegada 5×5 de
 /// obsidiana del centro del mundo ([`World::end_arrival_pos`]:
-/// adaptación del (0, 72, 0) del wiki a un mundo de 64 capas).
+/// adaptación del (0, 72, 0) del wiki a este mundo de 256 capas).
 pub fn teleport_to_end(boot: &mut Boot) {
     dismount_if_riding(boot);
     switch_dimension(boot, Dim::End);

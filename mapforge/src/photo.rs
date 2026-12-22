@@ -22,10 +22,11 @@ fn target_size(img: &Image, opts: &PhotoOptions) -> Result<(usize, usize), Strin
     }
     let max_w = 184usize;
     let plinth_extra = if opts.plinth { 1 } else { 0 };
+    // 251 capas construibles desde y=5 hasta y=255 (el zócalo ocupa una).
     let max_h = opts
         .max_height
-        .clamp(8, 118usize.saturating_sub(plinth_extra))
-        .min(118usize.saturating_sub(plinth_extra));
+        .clamp(8, 251usize.saturating_sub(plinth_extra))
+        .min(251usize.saturating_sub(plinth_extra));
     let w0 = opts.width.clamp(8, max_w);
     let aspect = img.h as f64 / img.w as f64;
     let mut w = w0;
@@ -114,7 +115,7 @@ pub fn photo_to_volume(img: &Image, opts: &PhotoOptions) -> Result<Volume, Strin
     let sx = w + if plinth { 2 } else { 0 };
     let sy = h + off;
     let sz = max_layers + if plinth { 2 } else { 0 };
-    if sy > 123 {
+    if sy > 251 {
         return Err(format!("la imagen ocupa {} bloques de alto; reduce --width/--max-height", sy));
     }
     let mut vol = Volume::new(sx, sy, sz);
