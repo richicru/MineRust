@@ -87,6 +87,9 @@
 //!           guardados v26 (128 capas) y <= v25 (64 capas) se migran al
 //!           cargar expandiendo cada columna con AIR arriba; las
 //!           posiciones y ediciones existentes no cambian.
+//! [v28]     Trucos del modo 1 jugador: 1 byte (0/1) tras los metadatos
+//!           v24 y antes de la extensión opcional de chunks dinámicos
+//!           v25. Los guardados <= v27 migran con trucos desactivados.
 //! [final]   checksum u32: suma envoltoria de todos los bytes anteriores
 //! ```
 //!
@@ -180,9 +183,11 @@ pub const SAVES_DIR: &str = "mundos";
 pub const GAME_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Longitud máxima (en caracteres) del nombre de un mundo.
 pub const MAX_WORLD_NAME_CHARS: usize = 32;
-/// Versión del formato actual (v27: altura ampliada a 256 capas — los
-/// guardados v26 de 128 capas y <= v25 de 64 capas se expanden al cargar;
-/// v26: altura 128; v25: chunks dinámicos opcionales de la generación
+/// Versión del formato actual (v28: flag de trucos del modo 1 jugador tras
+/// los metadatos v24; los guardados <= v27 migran con trucos desactivados;
+/// v27: altura ampliada a 256 capas — los guardados v26 de 128 capas y
+/// <= v25 de 64 capas se expanden al cargar; v26: altura 128; v25: chunks
+/// dinámicos opcionales de la generación
 /// automática más allá de 192×192, tras los metadatos v24;
 /// v24: metadatos de mundo con nombre + versión del juego; el bloque v23
 /// de dificultad/encantamientos se escribe siempre antes de los
@@ -195,7 +200,7 @@ pub const MAX_WORLD_NAME_CHARS: usize = 32;
 /// bloques; v17: armadura equipada; v16: mesas de brewing + efectos de
 /// poción; v15: paquete de encantamientos por ranura/drop + experiencia
 /// del jugador, Fase 15A).
-pub const FORMAT_VERSION: u32 = 27;
+pub const FORMAT_VERSION: u32 = 28;
 /// Magic del bloque de metadatos v24 (nombre del mundo + versión del juego).
 const META_MAGIC: &[u8; 4] = b"MRM1";
 /// Versiones legacy aceptadas al cargar (se migran a la actual).
@@ -258,6 +263,11 @@ const LEGACY_V25: u32 = 25;
 /// Altura 128 (v26): chunks de 16×16×128. Aceptada como legacy: se
 /// expanden a 256 capas al cargar.
 const LEGACY_V26: u32 = 26;
+/// Altura 256 sin flag de trucos (v27). Aceptada como legacy: se migra
+/// con los trucos desactivados.
+const LEGACY_V27: u32 = 27;
+/// Versión de formato en que se introdujo el flag de trucos (v28).
+const V28_CHEATS: u32 = 28;
 /// Espacio de ítems legacy (pre-v11): FIRST_NON_BLOCK=100, 53 ítems
 /// (100..=152). Al cargar un guardado <= v10 los IDs se desplazan +12.
 const LEGACY_ITEM_BASE: u16 = 100;
@@ -465,6 +475,9 @@ pub struct LoadedGame {
     /// por dimensión (0=Overworld, 1=Nether, 2=End): pares
     /// `((cx, cz), voxels)`. Vacío en guardados <= v24.
     pub extra_chunks: [Vec<((i32, i32), [u8; CHUNK_AREA])>; 3],
+    /// Trucos del modo 1 jugador (v28): permite comandos `/gamemode`,
+    /// `/give`, `/tp`, etc. Los guardados <= v27 migran con `false`.
+    pub cheats: bool,
 }
 
 /// Suma envoltoria de todos los bytes (checksum simple pero suficiente
@@ -570,13 +583,13 @@ pub fn save_world(
     save_world_impl(
         path, world, nether, end, dim, player, spawn, slot, sens_mult, fov_deg,
         inventory, drops, furnaces, world_time, food, carts, chests, end_decor,
-        dragon_dead, brewing, weather, hardcore, jukeboxes, achv_mask, "Mundo",
+        dragon_dead, brewing, weather, hardcore, jukeboxes, achv_mask, false, "Mundo",
     )
 }
 
 /// Como [`save_world`] pero grabando `world_name` como nombre del mundo
 /// en los metadatos v24 (junto con [`GAME_VERSION`]).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn save_world_named(
     path: &str,
     world: &World,
@@ -604,10 +617,50 @@ pub fn save_world_named(
     achv_mask: u32,
     world_name: &str,
 ) -> std::io::Result<u64> {
+    save_world_named_cheats(
+        path, world, nether, end, dim, player, spawn, slot, sens_mult, fov_deg,
+        inventory, drops, furnaces, world_time, food, carts, chests, end_decor,
+        dragon_dead, brewing, weather, hardcore, jukeboxes, achv_mask, false,
+        world_name,
+    )
+}
+
+/// Como [`save_world_named`] pero guardando además el flag de trucos del
+/// modo 1 jugador (formato v28). Lo usa el guardado del Boot en `main.rs`.
+#[allow(clippy::too_many_arguments)]
+pub fn save_world_named_cheats(
+    path: &str,
+    world: &World,
+    nether: &World,
+    end: &World,
+    dim: u8,
+    player: &Player,
+    spawn: Vec3,
+    slot: usize,
+    sens_mult: f32,
+    fov_deg: f32,
+    inventory: &Inventory,
+    drops: &DropManager,
+    furnaces: &crate::furnace::FurnaceRegistry,
+    world_time: u32,
+    food: &FoodState,
+    carts: &crate::minecarts::CartManager,
+    chests: &crate::chest::ChestRegistry,
+    end_decor: u8,
+    dragon_dead: u8,
+    brewing: &std::collections::BTreeMap<(i32, i32, i32), crate::potions::BrewState>,
+    weather: &crate::weather::WeatherState,
+    hardcore: bool,
+    jukeboxes: &crate::jukebox::JukeboxRegistry,
+    achv_mask: u32,
+    cheats: bool,
+    world_name: &str,
+) -> std::io::Result<u64> {
     save_world_impl(
         path, world, nether, end, dim, player, spawn, slot, sens_mult, fov_deg,
         inventory, drops, furnaces, world_time, food, carts, chests, end_decor,
-        dragon_dead, brewing, weather, hardcore, jukeboxes, achv_mask, world_name,
+        dragon_dead, brewing, weather, hardcore, jukeboxes, achv_mask, cheats,
+        world_name,
     )
 }
 
@@ -636,6 +689,7 @@ fn save_world_impl(
     hardcore: bool,
     jukeboxes: &crate::jukebox::JukeboxRegistry,
     achv_mask: u32,
+    cheats: bool,
     world_name: &str,
 ) -> std::io::Result<u64> {
     let n_chunks = CHUNKS_X * CHUNKS_Z;
@@ -898,6 +952,8 @@ fn save_world_impl(
     buf.extend_from_slice(clean_name.as_bytes());
     buf.extend_from_slice(&(ver.len() as u16).to_le_bytes());
     buf.extend_from_slice(ver);
+    // v28: flag de trucos del modo 1 jugador (1 byte: 0/1).
+    buf.push(cheats as u8);
     // v25: extensión OPCIONAL de chunks dinámicos (solo si alguno de los
     // tres mundos tiene chunks más allá de los 144 iniciales). Por cada
     // dimensión [Overworld, Nether, End]: contador u32 + entradas
@@ -1214,7 +1270,7 @@ pub fn list_saves() -> Vec<SaveInfo> {
 
 /// Carga y valida un archivo de guardado. Errores de `InvalidData` si el
 /// magic, la versión, el tamaño o el checksum no cuadran.
-/// Lee un chunk del buffer en el layout de `version`: v27 trae 256 capas
+/// Lee un chunk del buffer en el layout de `version`: v27/v28 traen 256 capas
 /// (CHUNK_AREA), v26 trae 128 capas (V26_CHUNK_AREA) y <= v25 trae 64
 /// capas (LEGACY_CHUNK_AREA). El layout es y-major en los tres casos, así
 /// que las capas antiguas ocupan el prefijo y las superiores quedan AIR.
@@ -1271,10 +1327,11 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
         && version != LEGACY_V24
         && version != LEGACY_V25
         && version != LEGACY_V26
+        && version != LEGACY_V27
     {
         return Err(io_err(&format!(
             "versión de formato {} no soportada (actual: {}, legacy: 2..={})",
-            version, FORMAT_VERSION, LEGACY_V26
+            version, FORMAT_VERSION, LEGACY_V27
         )));
     }
     let n_chunks = CHUNKS_X * CHUNKS_Z;
@@ -1297,7 +1354,7 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
         // (máscara de logros incluida) antes de los bloques variables de
         // v23 (dificultad/encantamientos) y v24 (metadatos del mundo),
         // que se validan más abajo.
-        FORMAT_VERSION | LEGACY_V26 | LEGACY_V25 | LEGACY_V24 | LEGACY_V23 | LEGACY_V22 => {
+        FORMAT_VERSION | LEGACY_V27 | LEGACY_V26 | LEGACY_V25 | LEGACY_V24 | LEGACY_V23 | LEGACY_V22 => {
             60 + SLOTS * 9 + 4 + 4 + 4 + 9 + 3 + 4 + 4 + 4 + 1 + 2 + 4 + 4 + 20 + 4 * 9 + 4 + 9 + 4 + 4
         }
         // v21 (Fase 17B): el contador de jukeboxes (4 B) al FINAL de la
@@ -1351,12 +1408,13 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
         LEGACY_V3 => 60 + SLOTS * 3 + 4,
         _ => 60,
     };
-    let chunk_area = if version >= FORMAT_VERSION {
-        crate::world::CHUNK_AREA
-    } else if version == LEGACY_V26 {
+    let chunk_area = if version == LEGACY_V26 {
         crate::world::V26_CHUNK_AREA
-    } else {
+    } else if version < LEGACY_V26 {
         crate::world::LEGACY_CHUNK_AREA
+    } else {
+        // v27 (256 capas), v28 (256 capas + trucos) y actual.
+        crate::world::CHUNK_AREA
     };
     let mut min_len = 16 + n_chunks * chunk_area + tail_min;
     if version >= LEGACY_V12 {
@@ -2013,6 +2071,21 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
         game_version = Some(ver);
     }
 
+    // v28: flag de trucos del modo 1 jugador (1 byte) tras los metadatos
+    // v24 y antes de la extensión opcional de chunks dinámicos. Los
+    // guardados <= v27 migran con trucos desactivados.
+    let mut cheats = false;
+    if version >= V28_CHEATS {
+        if off + 1 > end {
+            return Err(io_err("cola truncada: flag de trucos"));
+        }
+        if buf[off] > 1 {
+            return Err(io_err(&format!("flag de trucos inválido: {}", buf[off])));
+        }
+        cheats = buf[off] != 0;
+        off += 1;
+    }
+
     // v25: chunks dinámicos opcionales (tras los metadatos). Si no hay
     // bytes extra, el mundo no tiene chunks fuera de la región inicial.
     let mut extra_chunks: [Vec<((i32, i32), [u8; CHUNK_AREA])>; 3] =
@@ -2160,6 +2233,7 @@ pub fn load_world(path: &str) -> std::io::Result<LoadedGame> {
         world_name,
         game_version,
         extra_chunks,
+        cheats,
     })
 }
 
@@ -2186,11 +2260,13 @@ mod tests {
             .to_string()
     }
 
-    /// Convierte un guardado actual (v27, chunks de 256 capas) al layout
-    /// legacy de `version`: v26 usa 128 capas y <= v25 usa 64 capas en las
-    /// dimensiones que esa versión incluía. Recalcula versión + checksum.
-    /// Los tests legacy construyen desde el formato actual y degradan; este
-    /// paso final recorta las capas superiores de cada chunk.
+    /// Convierte un guardado actual (v28, chunks de 256 capas + trucos)
+    /// al layout legacy de `version`: v27/v26 usan 256/128 capas, <= v25
+    /// usa 64 capas en las dimensiones que esa versión incluía, y las
+    /// versiones < v28 no llevan flag de trucos. Recalcula versión +
+    /// checksum. Los tests legacy construyen desde el formato actual y
+    /// degradan; este paso final recorta las capas superiores de cada
+    /// chunk y retira el byte de trucos.
     fn finalize_legacy_version(buf: &mut Vec<u8>, version: u32) {
         assert!(version < FORMAT_VERSION, "finalize sólo para versiones legacy");
         let dims = if version < LEGACY_V12 {
@@ -2204,8 +2280,10 @@ mod tests {
         let new_area = crate::world::CHUNK_AREA;
         let old_area = if version == LEGACY_V26 {
             crate::world::V26_CHUNK_AREA
-        } else {
+        } else if version <= LEGACY_V25 {
             crate::world::LEGACY_CHUNK_AREA
+        } else {
+            crate::world::CHUNK_AREA
         };
         let mut out = Vec::with_capacity(buf.len() - dims * n * (new_area - old_area));
         out.extend_from_slice(&buf[..16]);
@@ -2216,11 +2294,48 @@ mod tests {
             off += new_area;
         }
         out.extend_from_slice(&buf[off..]);
+        // El guardado actual v28 escribe el byte de trucos justo tras los
+        // metadatos v24; las versiones anteriores no lo llevan.
+        if version < V28_CHEATS {
+            if let Some(meta_end) = metadata_end_in_buf(&out) {
+                if meta_end < out.len() - 4 && out[meta_end] <= 1 {
+                    out.remove(meta_end);
+                }
+            }
+        }
         out[4..8].copy_from_slice(&version.to_le_bytes());
         let len = out.len();
         let sum = checksum(&out[..len - 4]);
         out[len - 4..].copy_from_slice(&sum.to_le_bytes());
         *buf = out;
+    }
+
+    /// Devuelve el offset inmediatamente posterior a los metadatos v24
+    /// (`MRM1` + nombre + versión) dentro de un guardado actual.
+    fn metadata_end_in_buf(buf: &[u8]) -> Option<usize> {
+        let end = buf.len().checked_sub(4)?;
+        let mut search = 0usize;
+        let mut found = None;
+        while search + 4 <= end {
+            let rel = buf[search..end].windows(4).position(|w| w == META_MAGIC)?;
+            let start = search + rel;
+            let mut off = start + 4;
+            if off + 2 <= end {
+                let nlen = u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as usize;
+                off += 2;
+                if off + nlen + 2 <= end {
+                    off += nlen;
+                    let vlen = u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as usize;
+                    off += 2;
+                    if off + vlen <= end && nlen > 0 && nlen <= MAX_WORLD_NAME_CHARS * 4 && vlen > 0 && vlen <= 64 {
+                        found = Some(off + vlen);
+                        break;
+                    }
+                }
+            }
+            search = start + 4;
+        }
+        found
     }
 
     /// Mundo de prueba con la tabla de variantes VACÍA. Fase 19: el
@@ -2542,7 +2657,10 @@ mod tests {
                             off += nlen;
                             let vlen = u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as usize;
                             off += 2;
-                            if off + vlen == end {
+                            let meta_end = off + vlen;
+                            if meta_end == end
+                                || (meta_end + 1 == end && buf[meta_end] <= 1)
+                            {
                                 found = Some(i);
                                 break;
                             }
@@ -5781,7 +5899,7 @@ mod tests {
     #[test]
     fn v27_altura_256_y_migracion_v26_v25() {
         assert_eq!(crate::world::WORLD_HEIGHT, 256);
-        assert_eq!(crate::save::FORMAT_VERSION, 27);
+        assert_eq!(crate::save::FORMAT_VERSION, 28);
         let path = tmp_path("v27height");
         let mut world = legacy_world();
         world.set(10, 40, 10, blocks::STONE);
@@ -5801,10 +5919,22 @@ mod tests {
         assert_eq!(g.format_version, FORMAT_VERSION);
         let w2 = World::from_chunks(g.seed, g.chunks);
         assert_eq!(w2.get(10, 40, 10), blocks::STONE);
-        assert_eq!(w2.get(11, 100, 10), blocks::LAPIS_BLOCK, "edición y=100 persiste en v27");
-        assert_eq!(w2.get(12, 200, 10), blocks::BRICKS, "edición y=200 persiste en v27");
+        assert_eq!(w2.get(11, 100, 10), blocks::LAPIS_BLOCK, "edición y=100 persiste en v28");
+        assert_eq!(w2.get(12, 200, 10), blocks::BRICKS, "edición y=200 persiste en v28");
 
         let v27_buf = std::fs::read(&path).unwrap();
+        // Simular el guardado v27 (256 capas sin trucos) y luego v26 (128).
+        let mut buf = v27_buf.clone();
+        finalize_legacy_version(&mut buf, LEGACY_V27);
+        std::fs::write(&path, &buf).unwrap();
+        let g27 = load_world(&path).unwrap();
+        assert_eq!(g27.format_version, LEGACY_V27);
+        assert!(!g27.cheats, "v27 migra sin trucos");
+        assert_eq!(g27.chunks[0].len(), crate::world::CHUNK_AREA);
+        let w27 = World::from_chunks(g27.seed, g27.chunks);
+        assert_eq!(w27.get(11, 100, 10), blocks::LAPIS_BLOCK, "capa 100 de v27 se conserva");
+        assert_eq!(w27.get(12, 200, 10), blocks::BRICKS, "capa 200 de v27 se conserva");
+
         // Simular el guardado v26 (128 capas) a partir del actual.
         let mut buf = v27_buf.clone();
         finalize_legacy_version(&mut buf, LEGACY_V26);
@@ -5833,6 +5963,43 @@ mod tests {
         assert_eq!(w25.get(11, 100, 10), blocks::LAPIS_BLOCK, "y=100 disponible tras migrar");
         w25.set(12, 200, 10, blocks::BRICKS);
         assert_eq!(w25.get(12, 200, 10), blocks::BRICKS, "y=200 disponible tras migrar");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// v28: el flag de trucos del modo 1 jugador persiste en el guardado
+    /// (1 byte tras los metadatos v24); un guardado v27 migra con trucos
+    /// desactivados.
+    #[test]
+    fn v28_trucos_roundtrip_y_migracion_v27() {
+        let path = tmp_path("v28cheats");
+        let world = legacy_world();
+        save_world_named_cheats(
+            &path, &world, &world, &world, 0, &sample_player(),
+            vec3(0.0, 0.0, 0.0), 0, 1.0, 70.0, &sample_inventory(),
+            &DropManager::new(), &crate::furnace::FurnaceRegistry::new(),
+            0, &FoodState::new(), &crate::minecarts::CartManager::new(),
+            &crate::chest::ChestRegistry::new(), 0, 0,
+            &std::collections::BTreeMap::new(),
+            &crate::weather::WeatherState::new(WORLD_SEED), false,
+            &crate::jukebox::JukeboxRegistry::new(), 0,
+            true, "Con Trucos",
+        ).unwrap();
+        let g = load_world(&path).unwrap();
+        assert_eq!(g.format_version, FORMAT_VERSION);
+        assert!(g.cheats, "v28 conserva trucos=true");
+        assert_eq!(g.world_name.as_deref(), Some("Con Trucos"));
+        // El mundo v28 guarda el byte de trucos tras los metadatos.
+        let buf = std::fs::read(&path).unwrap();
+        let meta_end = metadata_end_in_buf(&buf).expect("metadatos v24");
+        assert_eq!(buf[meta_end], 1, "byte de trucos = 1");
+
+        // Degradar a v27: retira el byte de trucos; al cargar migra a false.
+        let mut buf27 = buf;
+        finalize_legacy_version(&mut buf27, LEGACY_V27);
+        std::fs::write(&path, &buf27).unwrap();
+        let g27 = load_world(&path).unwrap();
+        assert_eq!(g27.format_version, LEGACY_V27);
+        assert!(!g27.cheats, "v27 migra con trucos desactivados");
         std::fs::remove_file(&path).ok();
     }
 

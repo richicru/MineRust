@@ -11562,12 +11562,12 @@ def run_probe():
         wlines = [l for l in lines53 if l.startswith("AI> WORLD ")]
         casa53 = [l for l in wlines if 'name="Casa Probe"' in l]
         playa53 = [l for l in wlines if 'name="Playa Probe"' in l]
-        check("v24: comando worlds lista ambos mundos con version=0.7.0 y formato v27",
+        check("v24: comando worlds lista ambos mundos con version=0.7.0 y formato v28",
               ok53.startswith("AI> OK worlds ")
               and len(casa53) == 1 and "version=0.7.0" in casa53[0]
-              and "format=v27" in casa53[0]
+              and "format=v28" in casa53[0]
               and len(playa53) == 1 and "version=0.7.0" in playa53[0]
-              and "format=v27" in playa53[0],
+              and "format=v28" in playa53[0],
               f"OK={ok53} casa={casa53} playa={playa53}")
 
         send("menu", "worlds")
@@ -11679,12 +11679,13 @@ def run_probe():
                 off54 += 2 + nlen54
                 vlen54 = int.from_bytes(buf54[off54:off54 + 2], "little")
                 off54 += 2 + vlen54
+                off54 += 1  # v28: byte de trucos tras los metadatos
                 if off54 + 12 <= len(buf54) - 4:
                     extra54 = int.from_bytes(buf54[off54:off54 + 4], "little")
                     cnt54 = [int.from_bytes(buf54[off54 + 4 * k:off54 + 4 * k + 4], "little")
                              for k in range(3)]
                     extra54 = cnt54[0]
-        check("chunks: guardar/cargar v27 conserva los chunks dinámicos",
+        check("chunks: guardar/cargar v28 conserva los chunks dinámicos",
               r54s is not None and r54l is not None
               and g54b is not None and "Bedrock" in g54b
               and st54b is not None and '"screen":"playing"' in st54b

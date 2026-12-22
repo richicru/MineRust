@@ -148,6 +148,7 @@ fn ai_cmd(b: &mut Boot, cmd: &str) -> Vec<String> {
         hardcore: b.hardcore,
         world_name: &b.world_name,
         game_version: crate::save::GAME_VERSION,
+        cheats: b.cheats_enabled,
         frame: b.frame,
         mining: b.miner.progress,
         swing: b.swing,
@@ -10514,8 +10515,8 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     // (registro de jukeboxes al FINAL de la cola, tras hardcore);
     // 17D sube a 22 (máscara de logros al FINAL, tras jukeboxes).
     check!(
-        "16E: save actual (FORMAT_VERSION 27: bloque v23 + metadatos + chunks dinámicos + altura 256)",
-        crate::save::FORMAT_VERSION == 27 && crate::world::WORLD_HEIGHT == 256
+        "16E: save actual (FORMAT_VERSION 28: bloque v23 + metadatos + trucos + chunks dinámicos + altura 256)",
+        crate::save::FORMAT_VERSION == 28 && crate::world::WORLD_HEIGHT == 256
     );
     check!(
         "16E: items::parse reconoce los 12 bloques por nombre y por ID (give/place/get automáticos)",
@@ -11149,8 +11150,8 @@ pub async fn run(mut b: &mut Boot) -> i32 {
     // (roundtrip_v19_weather / migrate_v18_weather_none /
     // legacy_v17_chain_weather_none — el checksum es privado).
     check!(
-        "16F: save v19 — el clima sigue persistiendo (FORMAT_VERSION 27)",
-        crate::save::FORMAT_VERSION == 27
+        "16F: save v19 — el clima sigue persistiendo (FORMAT_VERSION 28)",
+        crate::save::FORMAT_VERSION == 28
     );
     b.weather.force(crate::weather::Kind::Storm);
     b.weather.remain = 1234;
@@ -16150,7 +16151,7 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         let mut out41b = Vec::new();
         handle_boot_command(b, &mut out41b, &format!("load {}", path41), &mut q41);
         check!(
-            "41: guardar/cargar v27 conserva los chunks dinámicos y sus ediciones",
+            "41: guardar/cargar v28 conserva los chunks dinámicos y sus ediciones",
             out41.last().map_or(false, |l| l.starts_with("AI> OK save"))
                 && out41b.last().map_or(false, |l| l.starts_with("AI> OK load"))
                 && b.screen == Screen::Playing
@@ -17447,6 +17448,149 @@ pub async fn run(mut b: &mut Boot) -> i32 {
         b.drops.clear();
         b.world.primed_tnt.clear();
         b.inventory = Inventory::new();
+        start_new_world(b, false);
+    }
+
+    // --- 44) Modo 1 jugador con trucos (v28): opción al crear mundo,
+    // comandos /gamemode, /give, /tp, /time, /weather, /difficulty,
+    // bloqueo sin trucos, persistencia y activación desde la pausa. ---
+    {
+        let world_name44 = "Prueba Trucos 44";
+        let path44 = save::named_save_path(world_name44);
+        let _ = std::fs::remove_file(&path44);
+        let _ = std::fs::remove_file(format!("{}.bak", path44));
+        crate::menu::open_world_name_screen(b, menu::NamePurpose::NewSurvival);
+        let default_off = !b.pending_cheats;
+        b.pending_cheats = true;
+        b.name_input = world_name44.to_string();
+        let mut q44 = false;
+        menu::apply_action(b, MenuAction::ConfirmWorldName, &mut q44);
+        check!(
+            "44: crear mundo con «Trucos: SÍ» activa cheats y entra en juego",
+            default_off
+                && b.screen == Screen::Playing
+                && b.cheats_enabled
+                && b.world_name == world_name44
+                && !b.pending_cheats
+                && b.save_path == path44
+        );
+
+        let r_gm1 = crate::commands::execute_sp(b, "/gamemode creative");
+        let gm_on = b.player.mode == GameMode::Creative
+            && r_gm1.last().map_or(false, |s| s.contains("Creativo"));
+        let r_gm2 = crate::commands::execute_sp(b, "/gamemode survival");
+        check!(
+            "44: /gamemode creative y /gamemode survival cambian el modo de juego",
+            gm_on
+                && b.player.mode == GameMode::Survival
+                && r_gm2.last().map_or(false, |s| s.contains("Supervivencia"))
+        );
+
+        b.inventory = Inventory::new();
+        let r_give = crate::commands::execute_sp(b, "/give diamond 5");
+        let r_give2 = crate::commands::execute_sp(b, "/give @s Stone Brick 3");
+        check!(
+            "44: /give da objetos al inventario (con @s y nombres con espacio)",
+            b.inventory.count_of(items::DIAMOND) == 5
+                && b.inventory.count_of(items::parse("Stone Brick").unwrap()) == 3
+                && r_give.last().map_or(false, |s| s.contains("Diamond"))
+                && r_give2.last().map_or(false, |s| s.contains("Stone Brick"))
+        );
+
+        let r_tp1 = crate::commands::execute_sp(b, "/tp 100 70 100");
+        let tp_abs = (b.player.pos - vec3(100.0, 70.0, 100.0)).length() < 1e-3;
+        let r_tp2 = crate::commands::execute_sp(b, "/tp ~ ~5 ~-2");
+        check!(
+            "44: /tp acepta coordenadas absolutas y relativas con ~",
+            tp_abs
+                && (b.player.pos - vec3(100.0, 75.0, 98.0)).length() < 1e-3
+                && r_tp1.last().map_or(false, |s| s.contains("Teletransportado"))
+                && r_tp2.last().map_or(false, |s| s.starts_with("Teletransportado"))
+        );
+
+        let r_time1 = crate::commands::execute_sp(b, "/time set day");
+        let day_ok = b.time.tick == 1000;
+        let r_time2 = crate::commands::execute_sp(b, "/time add 500");
+        check!(
+            "44: /time set day y /time add cambian el reloj y encolan relight",
+            day_ok
+                && b.time.tick == 1500
+                && !b.relight_queue.is_empty()
+                && r_time1.last().map_or(false, |s| s.contains("1000"))
+                && r_time2.last().map_or(false, |s| s.contains("1500"))
+        );
+
+        let r_weather = crate::commands::execute_sp(b, "/weather storm");
+        let storm_ok = b.weather.kind == crate::weather::Kind::Storm;
+        let r_weather2 = crate::commands::execute_sp(b, "/weather clear");
+        let r_diff = crate::commands::execute_sp(b, "/difficulty peaceful");
+        let r_seed = crate::commands::execute_sp(b, "/seed");
+        let r_clear = crate::commands::execute_sp(b, "/clear diamond");
+        let r_help = crate::commands::execute_sp(b, "/help");
+        check!(
+            "44: /weather, /difficulty, /seed, /clear y /help funcionan",
+            storm_ok
+                && b.weather.kind == crate::weather::Kind::Clear
+                && r_weather.last().map_or(false, |s| s.contains("tormenta"))
+                && r_weather2.last().map_or(false, |s| s.contains("despejado"))
+                && b.player.difficulty == crate::difficulty::Difficulty::Peaceful
+                && r_diff.last().map_or(false, |s| s.contains("Pacífico"))
+                && r_seed.last().map_or(false, |s| s.contains("1337"))
+                && b.inventory.count_of(items::DIAMOND) == 0
+                && b.inventory.count_of(items::parse("Stone Brick").unwrap()) == 3
+                && r_clear.last().map_or(false, |s| s.contains("Diamond"))
+                && r_help.len() >= 2
+        );
+        b.player.difficulty = crate::difficulty::Difficulty::Normal;
+
+        // Desactivar trucos desde la pausa bloquea los comandos.
+        menu::apply_action(b, MenuAction::CheatsToggle, &mut q44);
+        let off_ok = !b.cheats_enabled;
+        let r_blocked = crate::commands::execute_sp(b, "/gamemode creative");
+        check!(
+            "44: botón Trucos de la pausa desactiva los comandos (modo intacto)",
+            off_ok
+                && b.player.mode == GameMode::Survival
+                && r_blocked
+                    .last()
+                    .map_or(false, |s| s.contains("trucos no están activados"))
+                && b.menu_notice.as_deref().map_or(false, |s| s.contains("desactivados"))
+        );
+        menu::apply_action(b, MenuAction::CheatsToggle, &mut q44);
+        check!(
+            "44: el botón Trucos vuelve a activarlos en la partida",
+            b.cheats_enabled
+                && b.menu_notice.as_deref().map_or(false, |s| s.contains("activados"))
+        );
+
+        // Persistencia en MCBS v28: save/load conserva cheats=true y un
+        // guardado v27 (sin byte) migra con cheats=false.
+        let tmp44 = "mundo_fase44_trucos.mcworld";
+        let _ = std::fs::remove_file(tmp44);
+        let _ = std::fs::remove_file(format!("{}.bak", tmp44));
+        let saved44 = crate::save_boot_to(b, tmp44).is_ok();
+        let raw44 = save::load_world(tmp44).ok();
+        let raw_ok = raw44
+            .as_ref()
+            .map_or(false, |g| g.format_version == save::FORMAT_VERSION && g.cheats);
+        b.cheats_enabled = false;
+        let loaded44 = load_save_into_boot(b, tmp44).is_ok();
+        check!(
+            "44: save/load v28 persiste trucos=true (formato v28)",
+            saved44 && raw_ok && loaded44 && b.cheats_enabled
+        );
+        crate::push_sp_chat(b, "Línea de prueba del chat local con trucos activados.");
+        check!(
+            "44: el chat local del modo 1 jugador acumula respuestas/comandos",
+            !b.sp_chat_log.is_empty()
+                && b.sp_chat_log.last().map_or(false, |s| s.contains("chat local"))
+        );
+        for suffix in ["", ".bak"] {
+            let _ = std::fs::remove_file(format!("{}{}", tmp44, suffix));
+        }
+        let _ = std::fs::remove_file(&path44);
+        let _ = std::fs::remove_file(format!("{}.bak", path44));
+        // Restaurar un mundo limpio para la captura final.
         start_new_world(b, false);
     }
 

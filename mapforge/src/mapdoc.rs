@@ -1,7 +1,7 @@
-//! Lectura/escritura de mapas `.mcworld` de MineRust (MCBS v27 de 256
-//! capas; lee y migra v26 de 128 capas y v25 de 64) sin depender del
-//! código del juego, además del formato reutilizable de estructura
-//! `.mcstruct`.
+//! Lectura/escritura de mapas `.mcworld` de MineRust (MCBS v28 de 256
+//! capas con flag de trucos; lee y migra v27/v26 de 256/128 capas y v25
+//! de 64) sin depender del código del juego, además del formato
+//! reutilizable de estructura `.mcstruct`.
 
 use crate::blocks::{self, AIR};
 use crate::volume::Volume;
@@ -20,7 +20,7 @@ pub const BASE_CHUNKS: usize = CHUNKS_X * CHUNKS_Z;
 pub const CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * MAP_HEIGHT;
 pub const V26_CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * V26_MAP_HEIGHT;
 pub const LEGACY_CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE * 64;
-pub const FORMAT_VERSION: u32 = 27;
+pub const FORMAT_VERSION: u32 = 28;
 pub const MINERUST_VERSION: &str = "0.7.0";
 pub const DEFAULT_GROUND_Y: i32 = 4;
 const MAGIC: &[u8; 4] = b"MCBS";
@@ -103,9 +103,9 @@ impl MapDoc {
             return Err(format!("'{}' no es un mapa .mcworld de MineRust (magic MCBS)", path));
         }
         let version = read_u32(&data, 4)?;
-        if version != 25 && version != 26 && version != 27 {
+        if version != 25 && version != 26 && version != 27 && version != 28 {
             return Err(format!(
-                "formato de mapa v{} no soportado por MapForge (v25/v26/v27). Abre y guarda el mapa una vez con MineRust actualizado para actualizarlo.",
+                "formato de mapa v{} no soportado por MapForge (v25/v26/v27/v28). Abre y guarda el mapa una vez con MineRust actualizado para actualizarlo.",
                 version
             ));
         }
@@ -122,12 +122,13 @@ impl MapDoc {
         if stored != calc {
             return Err("checksum del mapa no coincide: archivo corrupto".to_string());
         }
-        let chunk_area = if version >= FORMAT_VERSION {
-            CHUNK_AREA
-        } else if version == 26 {
+        let chunk_area = if version == 26 {
             V26_CHUNK_AREA
-        } else {
+        } else if version < 26 {
             LEGACY_CHUNK_AREA
+        } else {
+            // v27 (256 capas), v28 (256 capas + trucos) y actual.
+            CHUNK_AREA
         };
         let mut off = 16usize;
         let mut dims: [Vec<u8>; 3] = [
@@ -154,7 +155,7 @@ impl MapDoc {
         }
         let mut tail = data[off..tail_end].to_vec();
         if version < FORMAT_VERSION {
-            tail = migrate_extras(&tail, chunk_area, version)?;
+            tail = migrate_tail(&tail, chunk_area, version)?;
         }
         Ok(MapDoc {
             seed,
@@ -423,16 +424,19 @@ fn find_metadata(tail: &[u8]) -> Option<(usize, usize, String)> {
     None
 }
 
-/// Migra la extensión de chunks dinámicos de un mapa legacy (v25 de 64
-/// capas o v26 de 128) al layout v27 (256 capas) expandiendo cada chunk
-/// con AIR arriba. Si no hay extensión (o está vacía) devuelve la cola
-/// tal cual.
-fn migrate_extras(tail: &[u8], old_chunk_area: usize, old_version: u32) -> Result<Vec<u8>, String> {
+/// Migra la cola de un mapa legacy (v25 de 64 capas, v26 de 128 o v27
+/// de 256 sin trucos) al layout v28: inserta el byte de trucos (0 =
+/// desactivados) tras los metadatos v24 y, si hay extensión de chunks
+/// dinámicos, expande cada chunk con AIR arriba hasta CHUNK_AREA.
+fn migrate_tail(tail: &[u8], old_chunk_area: usize, old_version: u32) -> Result<Vec<u8>, String> {
     let Some((_ms, meta_end, _name)) = find_metadata(tail) else {
         return Ok(tail.to_vec());
     };
+    let mut out = tail[..meta_end].to_vec();
+    // v28: flag de trucos (0 por defecto al migrar un mapa anterior).
+    out.push(0u8);
     if meta_end == tail.len() {
-        return Ok(tail.to_vec());
+        return Ok(out);
     }
     // Parsear la extensión: por dimensión, contador u32 y entradas
     // (cx i32, cz i32, old_chunk_area bytes).
@@ -461,7 +465,6 @@ fn migrate_extras(tail: &[u8], old_chunk_area: usize, old_version: u32) -> Resul
             old_version
         ));
     }
-    let mut out = tail[..meta_end].to_vec();
     let mut off = 0usize;
     for &n in &counts {
         out.extend_from_slice(&(n as u32).to_le_bytes());
@@ -562,6 +565,8 @@ fn build_new_tail(name: &str, seed: u32, spawn: (f32, f32, f32), yaw: f32, pitch
     b.extend_from_slice(clean.as_bytes());
     b.extend_from_slice(&(MINERUST_VERSION.len() as u16).to_le_bytes());
     b.extend_from_slice(MINERUST_VERSION.as_bytes());
+    // v28: flag de trucos del modo 1 jugador (0 = desactivados por defecto).
+    b.push(0u8);
     let _ = seed;
     b
 }
@@ -714,7 +719,7 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
     #[test]
-    fn lee_mapa_v25_y_v26_y_los_migra_a_v27() {
+    fn lee_mapa_v25_v26_y_v27_y_los_migra_a_v28() {
         let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let path = format!("/tmp/mapforge_v25_test_{}.mcworld", n);
         let mut map = MapDoc::new_flat("Legacy", 9);
@@ -733,7 +738,9 @@ mod tests {
                     out.extend_from_slice(&dim[off..off + old_area]);
                 }
             }
-            out.extend_from_slice(&map.tail);
+            // map.tail (v28) termina en el byte de trucos; los layouts
+            // legacy no lo llevan.
+            out.extend_from_slice(&map.tail[..map.tail.len() - 1]);
             out.extend_from_slice(extra);
             let sum = checksum(&out);
             out.extend_from_slice(&sum.to_le_bytes());
@@ -760,9 +767,12 @@ mod tests {
         assert_eq!(loaded.get_block(12, 200, 10), blocks::AIR);
         assert_eq!(loaded.get_block(96, 4, 96), blocks::GRASS);
         assert_eq!(loaded.world_name().as_deref(), Some("Legacy"));
-        // La extensión migrada mide CHUNK_AREA y conserva el bloque.
+        // La cola migrada lleva el byte de trucos (0) + extensión de
+        // CHUNK_AREA que conserva el bloque.
         let (_, meta_end, _) = find_metadata(&loaded.tail).unwrap();
-        let ext = &loaded.tail[meta_end..];
+        let tail_after = &loaded.tail[meta_end..];
+        assert_eq!(tail_after[0], 0, "trucos desactivados al migrar");
+        let ext = &tail_after[1..];
         assert_eq!(u32::from_le_bytes(ext[0..4].try_into().unwrap()), 1);
         assert_eq!(&ext[4..8], &12i32.to_le_bytes());
         assert_eq!(&ext[8..12], &6i32.to_le_bytes());
@@ -770,7 +780,7 @@ mod tests {
         assert_eq!(ext[12 + 40 * 256 + 3], blocks::STONE_BRICK);
         assert!(ext[12 + V26_CHUNK_AREA..12 + CHUNK_AREA].iter().all(|&b| b == AIR));
 
-        // v25 (64 capas): conserva y=40, pierde y=100; se guarda como v27.
+        // v25 (64 capas): conserva y=40, pierde y=100; se guarda como v28.
         let v25 = write_version(25, LEGACY_CHUNK_AREA, &[]);
         fs::write(&path, &v25).unwrap();
         let loaded = MapDoc::load(&path).unwrap();
@@ -780,9 +790,21 @@ mod tests {
         assert_eq!(loaded.get_block(96, 4, 96), blocks::GRASS);
         loaded.save(&path).unwrap();
         let saved = MapDoc::load(&path).unwrap();
-        assert_eq!(saved.source_version, 27);
+        assert_eq!(saved.source_version, 28);
         assert_eq!(saved.get_block(10, 40, 10), blocks::BRICKS);
         assert_eq!(saved.get_block(11, 100, 10), blocks::AIR);
+
+        // v27 (256 capas sin trucos): conserva y=200 y se guarda como v28.
+        let v27 = write_version(27, CHUNK_AREA, &[]);
+        fs::write(&path, &v27).unwrap();
+        let loaded = MapDoc::load(&path).unwrap();
+        assert_eq!(loaded.source_version, 27);
+        assert_eq!(loaded.get_block(12, 200, 10), blocks::BRICKS);
+        assert_eq!(loaded.world_name().as_deref(), Some("Legacy"));
+        loaded.save(&path).unwrap();
+        let saved = MapDoc::load(&path).unwrap();
+        assert_eq!(saved.source_version, 28);
+        assert_eq!(saved.get_block(12, 200, 10), blocks::BRICKS);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{}.bak", path));
     }

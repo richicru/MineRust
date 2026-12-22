@@ -15,8 +15,9 @@ pub const CHUNK_SIZE: usize = 16;
 /// Altura del mundo en bloques (Y).
 ///
 /// 22-dic-2026: ampliada de 128 a **256 capas** (Y 0..255, la altura
-/// clásica de Minecraft 1.0). Los guardados v25 (64 capas) y v26
-/// (128 capas) se migran automáticamente al cargar (`save.rs` v27).
+/// clásica de Minecraft 1.0). Los guardados v26 (128 capas) y <= v25
+/// (64 capas) se expanden a 256 al cargar, y los <= v27 migran al
+/// formato v28 (`save.rs`).
 pub const WORLD_HEIGHT: usize = 256;
 /// Altura de los guardados v26 (128 capas).
 pub const V26_WORLD_HEIGHT: usize = 128;

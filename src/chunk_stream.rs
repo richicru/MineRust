@@ -6,7 +6,7 @@
 //! (radio configurable con `MC_CHUNK_RADIUS`, 9 chunks por defecto): los
 //! chunks que salen descargan sus mallas CPU/GPU y los que entran se
 //! reconstruyen desde los voxels del mundo; las ediciones viven en `World`
-//! (y en el guardado v27), nunca se pierden.
+//! (y en el guardado v28), nunca se pierden.
 //!
 //! La máscara activa se indexa igual que `World::chunks` (incluidos los
 //! chunks dinámicos con coords negativas o >= CHUNKS) y crece cuando el

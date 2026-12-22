@@ -94,9 +94,11 @@ pub struct AiCtx<'a> {
     /// La gestión del flag (autosave, GameOver) es de main.rs.
     pub hardcore: bool,
     /// Varios mundos con nombre: nombre del mundo actual y versión de la
-    /// aplicación (se muestran en STATE antes de "hardcore").
+    /// aplicación (se muestran en STATE antes de "cheats"/"hardcore").
     pub world_name: &'a str,
     pub game_version: &'a str,
+    /// Modo 1 jugador con trucos (v28): se consulta en STATE ("cheats").
+    pub cheats: bool,
     /// Clima del mundo activo (Fase 16F): comandos `weather`/
     /// `lightning` y el snapshot de efectos para [`MobManager::tick`].
     pub weather: &'a mut crate::weather::WeatherState,
@@ -382,7 +384,7 @@ pub fn dispatch(ctx: &mut AiCtx, cmd: &str) {
                 eff_secs(crate::potions::Effect::Strength),
             );
             ctx.out.push(format!(
-                "AI> STATE {{\"x\":{:.2},\"y\":{:.2},\"z\":{:.2},\"yaw_deg\":{:.1},\"pitch_deg\":{:.1},\"on_ground\":{},\"flying\":{},\"health\":{},\"dead\":{},\"mode\":\"{}\",\"slot\":{},\"slot_item\":{},\"slot_count\":{},\"drops\":{},\"mobs\":{},\"looking\":{},\"adjacent\":{},\"sens\":{:.2},\"screen\":\"{}\",\"mining\":{:.2},\"swing\":{:.2},\"cursor\":{},\"furnace\":{},\"fps\":{},\"time\":{},\"clock\":\"{}\",\"internal_sky\":{},\"food\":{},\"saturation\":{:.1},\"exhaustion\":{:.2},\"air\":{},\"burning\":{:.1},\"in_water\":{},\"dim\":\"{}\",\"fireballs\":{},\"pearls\":{},\"eyes\":{},\"splash\":{},\"dragon_hp\":{},\"crystals\":{},\"xp\":{},\"level\":{},\"effects\":{},\"fireres\":{},\"weakness\":{},\"slowness\":{},\"bow_charge\":{},\"armor\":{},\"sneaking\":{},\"difficulty\":\"{}\",\"biome\":\"{}\",\"weather\":\"{}\",\"snowballs\":{},\"world_name\":\"{}\",\"game_version\":\"{}\",\"hardcore\":{}}}",
+                "AI> STATE {{\"x\":{:.2},\"y\":{:.2},\"z\":{:.2},\"yaw_deg\":{:.1},\"pitch_deg\":{:.1},\"on_ground\":{},\"flying\":{},\"health\":{},\"dead\":{},\"mode\":\"{}\",\"slot\":{},\"slot_item\":{},\"slot_count\":{},\"drops\":{},\"mobs\":{},\"looking\":{},\"adjacent\":{},\"sens\":{:.2},\"screen\":\"{}\",\"mining\":{:.2},\"swing\":{:.2},\"cursor\":{},\"furnace\":{},\"fps\":{},\"time\":{},\"clock\":\"{}\",\"internal_sky\":{},\"food\":{},\"saturation\":{:.1},\"exhaustion\":{:.2},\"air\":{},\"burning\":{:.1},\"in_water\":{},\"dim\":\"{}\",\"fireballs\":{},\"pearls\":{},\"eyes\":{},\"splash\":{},\"dragon_hp\":{},\"crystals\":{},\"xp\":{},\"level\":{},\"effects\":{},\"fireres\":{},\"weakness\":{},\"slowness\":{},\"bow_charge\":{},\"armor\":{},\"sneaking\":{},\"difficulty\":\"{}\",\"biome\":\"{}\",\"weather\":\"{}\",\"snowballs\":{},\"world_name\":\"{}\",\"game_version\":\"{}\",\"cheats\":{},\"hardcore\":{}}}",
                 p.pos.x,
                 p.pos.y,
                 p.pos.z,
@@ -471,6 +473,10 @@ pub fn dispatch(ctx: &mut AiCtx, cmd: &str) {
                 // para no romper las comprobaciones endswith del probe).
                 ctx.world_name.replace('\\', "\\\\").replace('"', "\\\""),
                 ctx.game_version,
+                // v28: trucos del modo 1 jugador (antes de "hardcore",
+                // que sigue siendo el ÚLTIMO campo para no romper las
+                // comprobaciones endswith del probe).
+                ctx.cheats,
                 // Fase 17A (wiki Hardcore): flag del mundo — ULTIMO
                 // campo (patrón de append final; los tests del probe
                 // parsean por clave).
@@ -4157,10 +4163,10 @@ pub fn dispatch(ctx: &mut AiCtx, cmd: &str) {
                  gamemode <survival|creative|toggle> | assert_mode <survival|creative> | \
                  difficulty <get|cycle|set peaceful|easy|normal|hard> | \
                  biome [x z] | locate <village|mineshaft|stronghold> | \
-                 save [ruta] | saveas <nombre> | worlds | load [ruta] | new_world [hardcore|creative] | pause | \
+                 save [ruta] | saveas <nombre> | worlds | load [ruta] | new_world [hardcore|creative] | pause | cheats [get|on|off|toggle] | \
                  time get | time set <ticks|day|noon|sunset|night|midnight|sunrise> | time add <n> | \
                  food | food set <0..20> [sat] | eat [ítem] | \
-                 menu <play|play_creative|play_hardcore|continue|worlds|delete_world|options|back|quit|resume|save_now|save_as|save_quit|quit_no_save|sens+|sens-|fov+|fov-|fps+|fps-|scale+|scale-> | \
+                 menu <play|play_creative|play_hardcore|continue|worlds|delete_world|options|back|quit|resume|save_now|save_as|save_quit|quit_no_save|sens+|sens-|fov+|fov-|fps+|fps-|scale+|scale-|graphics|cheats_toggle> | \
                  mobs | mob spawn <tipo> [x y z] | mob kill|hurt|attack|shear|feed|effects <id> | \
                  mob ticks <n> | mob clear | \
                  fluid ticks <n> | fluid info <x> <y> <z> | \

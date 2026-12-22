@@ -30,8 +30,9 @@
 //! Opciones, Salir); Esc abre el menú de pausa (volver, opciones, logros,
 //! guardar mundo, guardar como..., guardar y salir, salir sin guardar).
 //! Varios mundos con nombre se guardan en `mundos/*.mcworld` y el clásico
-//! en `mundo.mcworld` (formato binario propio MCBS v27 con metadatos de
-//! nombre/versión y chunks dinámicos; escritura atómica y copia `.bak`).
+//! en `mundo.mcworld` (formato binario propio MCBS v28 con metadatos de
+//! nombre/versión, trucos del modo 1 jugador y chunks dinámicos; escritura
+//! atómica y copia `.bak`).
 //! El Overworld genera chunks automáticamente al acercarse al borde de la
 //! región inicial 192×192×256.
 //!
@@ -52,6 +53,7 @@ mod biome;
 mod blocks;
 mod chest;
 mod chunk_stream;
+mod commands;
 mod crafting;
 /// Inventario creativo: catálogo, categorías, búsqueda y páginas.
 mod creative;
@@ -1278,6 +1280,17 @@ pub struct Boot {
     /// al FINAL de la cola). Los mundos creados con «Jugar — nuevo
     /// mundo» y los <= v19 son survival normal.
     pub hardcore: bool,
+    /// Modo 1 jugador con trucos (v28): permite comandos en el chat
+    /// local como `/gamemode creative`, `/give`, `/tp`, `/time` o
+    /// `/weather`. Se persiste en el guardado; los mundos viejos migran
+    /// con `false` y se puede activar desde la pausa o al crear mundo.
+    pub cheats_enabled: bool,
+    /// Trucos elegidos en la pantalla de creación de mundo (se traslada
+    /// a `cheats_enabled` al crear la partida). NO se persiste.
+    pub pending_cheats: bool,
+    /// Historial del chat/comandos del modo 1 jugador (separado del log
+    /// de red multijugador). NO se persiste.
+    pub sp_chat_log: Vec<String>,
     /// Fase 17A: ¿el mundo en memoria fue CARGADO de un archivo? Lo
     /// ponen la auto-carga inicial y `load <ruta>`; lo LIMPIA
     /// `start_new_world`. Gate del autosave de muerte hardcore: un
@@ -1702,6 +1715,9 @@ impl Boot {
             name_purpose: menu::NamePurpose::NewSurvival,
             menu_notice: None,
             hardcore: false,
+            cheats_enabled: false,
+            pending_cheats: false,
+            sp_chat_log: Vec::new(),
             loaded_from_file: false,
             hardcore_death_handled: false,
             pending_hardcore: false,
@@ -3797,6 +3813,18 @@ pub fn start_new_world_named(
     mode: GameMode,
     name: Option<&str>,
 ) -> String {
+    start_new_world_named_cheats(boot, hardcore, mode, name, false)
+}
+
+/// Como [`start_new_world_named`] pero eligiendo si el mundo nace con
+/// trucos activados (opción «Trucos: SÍ/NO» de la pantalla de nombre).
+pub fn start_new_world_named_cheats(
+    boot: &mut Boot,
+    hardcore: bool,
+    mode: GameMode,
+    name: Option<&str>,
+    cheats: bool,
+) -> String {
     let world_name = match name {
         Some(n) => save::sanitize_world_name(n),
         None => {
@@ -3852,6 +3880,7 @@ pub fn start_new_world_named(
     boot.chat_input.clear();
     boot.chat_scroll = 0;
     boot.chat_last_seen = 0;
+    boot.sp_chat_log.clear();
     boot.rules_overlay_timer = 0.0;
     boot.mp_password.clear();
     boot.mp_invite.clear();
@@ -3926,6 +3955,8 @@ pub fn start_new_world_named(
     // Fase 17A (wiki Hardcore): flag del mundo nuevo + gate de autosave
     // a false (sin archivo hasta un save explícito) + one-shot rearmed.
     boot.hardcore = hardcore;
+    boot.cheats_enabled = cheats;
+    boot.pending_cheats = false;
     boot.loaded_from_file = false;
     boot.hardcore_death_handled = false;
     boot.inventory_death_handled = false;
@@ -3950,7 +3981,7 @@ pub fn start_new_world_named(
     boot.screen = menu::Screen::Playing;
     boot.menu_sel = 0;
     println!(
-        "[mundo] nuevo mundo {}generado: «{}» ({}) spawn ({}, {}) superficie y={}",
+        "[mundo] nuevo mundo {}generado: «{}» ({}) spawn ({}, {}) superficie y={} trucos={}",
         if hardcore {
             "HARDCORE "
         } else if boot.player.mode == GameMode::Creative {
@@ -3960,7 +3991,8 @@ pub fn start_new_world_named(
         },
         world_name,
         boot.save_path,
-        spawn_x, spawn_z, spawn_h
+        spawn_x, spawn_z, spawn_h,
+        if cheats { "SÍ" } else { "NO" }
     );
     world_name
 }
@@ -4253,23 +4285,55 @@ fn apply_net_world_state(boot: &mut Boot) {
 fn text_input_active(boot: &Boot) -> bool {
     match boot.screen {
         menu::Screen::Multiplayer | menu::Screen::WorldName => true,
-        menu::Screen::Playing => boot.chat_open && boot.net.is_connected(),
+        menu::Screen::Playing => boot.chat_open,
         menu::Screen::Inventory => boot.creative_search_focused,
         _ => false,
     }
 }
 
-/// Entrada del chat multijugador en partida: T abre, Enter envía, Esc
-/// cierra, ↑/↓/RePág/AvPág recorren el historial; Ctrl+V/Cmd+V/Shift+Insert
-/// pegan. Mientras está abierto, el resto de entradas de juego se bloquean.
+/// Añade una línea al log del chat local del modo 1 jugador, partiendo
+/// las líneas largas para que quepan en el overlay (máx. 200 entradas).
+pub fn push_sp_chat(boot: &mut Boot, line: &str) {
+    let mut cur = String::new();
+    for word in line.split_whitespace() {
+        let candidate = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{} {}", cur, word)
+        };
+        if cur.chars().count() + word.chars().count() > 104 && !cur.is_empty() {
+            boot.sp_chat_log.push(std::mem::take(&mut cur));
+            cur.push_str(word);
+        } else {
+            cur = candidate;
+        }
+    }
+    if !cur.is_empty() {
+        boot.sp_chat_log.push(cur);
+    }
+    while boot.sp_chat_log.len() > 200 {
+        boot.sp_chat_log.remove(0);
+    }
+}
+
+/// Entrada del chat en partida: T (o `/`) abre, Enter envía, Esc cierra,
+/// ↑/↓/RePág/AvPág recorren el historial; Ctrl+V/Cmd+V/Shift+Insert pegan.
+/// En multijugador envía al servidor; en 1 jugador con trucos activados
+/// ejecuta comandos `/...` (ver `commands.rs`). Mientras está abierto, el
+/// resto de entradas de juego se bloquean.
 pub fn handle_chat_input(boot: &mut Boot) {
-    if boot.screen != menu::Screen::Playing || !boot.net.is_connected() {
+    let connected = boot.net.is_connected();
+    if boot.screen != menu::Screen::Playing || (!connected && boot.player.dead) {
         boot.chat_open = false;
         boot.chat_scroll = 0;
         boot.chat_input.clear();
         return;
     }
-    let len = boot.net.chat_log().len();
+    let len = if connected {
+        boot.net.chat_log().len()
+    } else {
+        boot.sp_chat_log.len()
+    };
     if len != boot.chat_last_seen {
         boot.chat_last_seen = len;
         boot.chat_scroll = 0;
@@ -4327,7 +4391,16 @@ pub fn handle_chat_input(boot: &mut Boot) {
         if is_key_pressed(KeyCode::Enter) {
             let text = boot.chat_input.trim().to_string();
             if !text.is_empty() {
-                boot.net.send_chat(&text);
+                if connected {
+                    boot.net.send_chat(&text);
+                } else if text.starts_with('/') {
+                    let lines = commands::execute_sp(boot, &text);
+                    for line in lines {
+                        push_sp_chat(boot, &line);
+                    }
+                } else {
+                    push_sp_chat(boot, &format!("<Yo> {}", text));
+                }
             }
             boot.chat_input.clear();
             boot.chat_open = false;
@@ -4338,9 +4411,13 @@ pub fn handle_chat_input(boot: &mut Boot) {
             boot.chat_open = false;
             boot.chat_scroll = 0;
         }
-    } else if is_key_pressed(KeyCode::T) {
+    } else if is_key_pressed(KeyCode::T) || is_key_pressed(KeyCode::Slash) {
         boot.chat_open = true;
-        boot.chat_input.clear();
+        boot.chat_input = if is_key_pressed(KeyCode::Slash) {
+            "/".to_string()
+        } else {
+            String::new()
+        };
         boot.chat_scroll = 0;
         boot.rules_overlay_timer = 0.0;
         while get_char_pressed().is_some() {}
@@ -4357,32 +4434,40 @@ pub fn handle_chat_input(boot: &mut Boot) {
 fn draw_net_chat_overlay(boot: &crate::Boot) {
     let sw = screen_width();
     let sh = screen_height();
-    let log = boot.net.chat_log();
-    if !log.is_empty()
-        && boot.net.is_connected()
+    let connected = boot.net.is_connected();
+    let raw_len = if connected {
+        boot.net.chat_log().len()
+    } else {
+        boot.sp_chat_log.len()
+    };
+    if raw_len > 0
+        && (connected || boot.screen == menu::Screen::Playing)
         && (boot.chat_open || boot.rules_overlay_timer <= 0.0)
     {
         let max_lines = if boot.chat_open { 10usize } else { 6usize };
-        let end = log.len().saturating_sub(boot.chat_scroll.min(log.len().saturating_sub(1)));
+        let end = raw_len.saturating_sub(boot.chat_scroll.min(raw_len.saturating_sub(1)));
         let start = end.saturating_sub(max_lines);
-        let slice = &log[start..end];
-        let mut lines: Vec<String> = Vec::with_capacity(slice.len());
+        let mut lines: Vec<String> = Vec::with_capacity(end - start);
         let mut max_w = 0.0f32;
-        for (id, txt) in slice {
-            let line = if *id == 0 {
-                txt.clone()
-            } else {
-                format!("{}: {}", boot.net.player_name_by_id(*id), txt)
-            };
-            let w = measure_text(&line, None, 15, 1.0).width;
-            if w > max_w {
-                max_w = w;
+        if connected {
+            for (id, txt) in &boot.net.chat_log()[start..end] {
+                let line = if *id == 0 {
+                    txt.clone()
+                } else {
+                    format!("{}: {}", boot.net.player_name_by_id(*id), txt)
+                };
+                max_w = max_w.max(measure_text(&line, None, 15, 1.0).width);
+                lines.push(line);
             }
-            lines.push(line);
+        } else {
+            for txt in &boot.sp_chat_log[start..end] {
+                max_w = max_w.max(measure_text(txt, None, 15, 1.0).width);
+                lines.push(txt.clone());
+            }
         }
         let box_w = (max_w + 16.0).min(sw - 16.0);
         let box_h = lines.len() as f32 * 19.0 + 8.0;
-        let box_top = if boot.net.is_connected() { 58.0 } else { 34.0 };
+        let box_top = if connected { 58.0 } else { 34.0 };
         draw_rectangle(6.0, box_top, box_w, box_h, Color::new(0.0, 0.0, 0.0, 0.58));
         let mut y = box_top + 18.0;
         for line in &lines {
@@ -4396,13 +4481,20 @@ fn draw_net_chat_overlay(boot: &crate::Boot) {
         let by = (sh - 280.0).max(110.0);
         draw_rectangle(bx, by, bw, 42.0, Color::new(0.05, 0.06, 0.09, 0.92));
         draw_rectangle_lines(bx, by, bw, 42.0, 2.0, Color::new(0.45, 0.85, 1.0, 1.0));
-        let text = format!("Chat: {}|", boot.chat_input);
+        let label = if connected { "Chat" } else { "Chat/comandos" };
+        let text = format!("{}: {}|", label, boot.chat_input);
         draw_text(&text, bx + 12.0, by + 27.0, 20.0, WHITE);
-        let hint = "Enter: enviar · Esc: cerrar · Arriba/Abajo: historial · /help: comandos · /msg <jugador> <texto>";
+        let hint = if connected {
+            "Enter: enviar · Esc: cerrar · Arriba/Abajo: historial · /help: comandos · /msg <jugador> <texto>"
+        } else if boot.cheats_enabled {
+            "Trucos activados · /gamemode creative · /give · /tp · /time · /weather · /help"
+        } else {
+            "Trucos desactivados · actívalos en el menú de pausa (Trucos: SÍ) o al crear un mundo"
+        };
         let hw = measure_text(hint, None, 15, 1.0).width;
         draw_text(hint, (sw - hw) / 2.0, by + 62.0, 15.0, Color::new(0.88, 0.92, 0.98, 1.0));
     }
-    if boot.rules_overlay_timer > 0.0 && boot.net.is_connected() {
+    if boot.rules_overlay_timer > 0.0 && connected {
         let pw = 620.0f32.min(sw - 24.0);
         let px = sw - pw - 12.0;
         let py = 62.0;
@@ -5288,6 +5380,9 @@ pub fn join_network_world(boot: &mut Boot, info: &net::WelcomeInfo, edits: &[net
     boot.weather_tick_ms = 0;
     boot.mobs = mobs::MobManager::new(seed as u64 ^ 0xFA5E_10A0);
     boot.hardcore = false;
+    boot.cheats_enabled = false;
+    boot.pending_cheats = false;
+    boot.sp_chat_log.clear();
     boot.loaded_from_file = false;
     boot.hardcore_death_handled = false;
     boot.xp_death_handled = false;
@@ -5408,6 +5503,7 @@ pub fn load_save_into_boot(boot: &mut Boot, path: &str) -> Result<String, String
     boot.chat_input.clear();
     boot.chat_scroll = 0;
     boot.chat_last_seen = 0;
+    boot.sp_chat_log.clear();
     boot.rules_overlay_timer = 0.0;
     boot.mp_password.clear();
     boot.mp_invite.clear();
@@ -5554,6 +5650,7 @@ pub fn load_save_into_boot(boot: &mut Boot, path: &str) -> Result<String, String
     boot.slot = data.slot;
     boot.pending_hardcore = false;
     boot.pending_creative = false;
+    boot.pending_cheats = false;
     boot.pending_world_name.clear();
     boot.menu_notice = None;
     boot.menu_error = None;
@@ -5666,6 +5763,8 @@ pub fn load_save_into_boot(boot: &mut Boot, path: &str) -> Result<String, String
     // cargado DE UN ARCHIVO: el autosave de muerte hardcore tiene
     // destino (gate `loaded_from_file`).
     boot.hardcore = data.hardcore;
+    boot.cheats_enabled = data.cheats;
+    boot.pending_cheats = false;
     boot.loaded_from_file = true;
     boot.hardcore_death_handled = false;
     // Fase 17D (wiki Achievement): los logros se persisten (save v22);
@@ -6188,7 +6287,7 @@ pub fn save_boot_to_named(boot: &Boot, path: &str, world_name: &str) -> std::io:
         .expect("overworld siempre presente");
     let ne = boot.parked(Dim::Nether).expect("nether siempre aparcado");
     let en = boot.parked(Dim::End).expect("end siempre aparcado");
-    save::save_world_named(
+    save::save_world_named_cheats(
         path,
         ow,
         ne,
@@ -6214,6 +6313,8 @@ pub fn save_boot_to_named(boot: &Boot, path: &str, world_name: &str) -> std::io:
         &boot.jukeboxes,
         // Fase 17D (wiki Achievement): máscara de logros (save v22).
         boot.achv.mask,
+        // v28: trucos del modo 1 jugador.
+        boot.cheats_enabled,
         world_name,
     )
 }
@@ -6374,6 +6475,33 @@ pub fn handle_boot_command(
             } else {
                 "AI> OK new_world".to_string()
             });
+            true
+        }
+        "cheats" | "trucos" => {
+            // v28: modo 1 jugador — activa/desactiva/consulta los trucos.
+            let arg = words.next().unwrap_or("");
+            match arg {
+                "" | "get" => out.push(format!(
+                    "AI> CHEATS {}",
+                    if boot.cheats_enabled { "on" } else { "off" }
+                )),
+                "on" | "true" | "1" => {
+                    boot.cheats_enabled = true;
+                    out.push("AI> OK cheats on".to_string());
+                }
+                "off" | "false" | "0" => {
+                    boot.cheats_enabled = false;
+                    out.push("AI> OK cheats off".to_string());
+                }
+                "toggle" => {
+                    boot.cheats_enabled = !boot.cheats_enabled;
+                    out.push(format!(
+                        "AI> OK cheats {}",
+                        if boot.cheats_enabled { "on" } else { "off" }
+                    ));
+                }
+                _ => out.push("AI> ERR uso: cheats [get|on|off|toggle]".to_string()),
+            }
             true
         }
         "dim" => {
@@ -6550,6 +6678,7 @@ pub fn handle_boot_command(
                 "scale+" => menu::MenuAction::ScaleUp,
                 "scale-" => menu::MenuAction::ScaleDown,
                 "graphics" => menu::MenuAction::GraphicsCycle,
+                "cheats_toggle" | "trucos" => menu::MenuAction::CheatsToggle,
                 _ => {
                     out.push(
                         "AI> ERR uso: menu <play|play_creative|play_hardcore|continue|worlds|worlds_back|worlds_load|delete_world|options|multiplayer|disconnect|back|quit|resume|save_now|save_as|confirm_name|cancel_name|save_quit|quit_no_save|sens+|sens-|fov+|fov-|fps+|fps-|scale+|scale-|graphics>"
@@ -6785,6 +6914,7 @@ async fn main() {
                     hardcore: boot.hardcore,
                     world_name: &boot.world_name,
                     game_version: save::GAME_VERSION,
+                    cheats: boot.cheats_enabled,
                     // Fase 10 (wiki Mob): mobs del mundo.
                     mobs: &mut boot.mobs,
                     // Fase 16F: clima (comandos weather/lightning).
@@ -6820,6 +6950,7 @@ async fn main() {
         poll_network(&mut boot);
         boot.net.update_animations(dt);
         pump_net_playing(&mut boot, dt);
+        let chat_was_open = boot.chat_open;
         handle_chat_input(&mut boot);
 
         // --- Cuenta atrás de teclas virtuales (IA) ---
@@ -6923,9 +7054,10 @@ async fn main() {
                 // dispara Taking Inventory (cualquier modo — wiki).
                 boot.achv.on_inventory_open();
             }
-            if !boot.chat_open && is_key_pressed(KeyCode::Escape) {
+            if !chat_was_open && !boot.chat_open && is_key_pressed(KeyCode::Escape) {
                 // Wiki Game Menu: Esc pausa el juego y abre el menú de pausa
                 // (no sale: para salir está "Guardar y salir" / "Salir").
+                // Si el chat estaba abierto, Esc solo lo cierra.
                 boot.screen = menu::Screen::Paused;
                 boot.menu_sel = 0;
             }

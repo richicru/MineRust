@@ -22,7 +22,7 @@ incluye ningún recurso de Mojang/Microsoft.
   jugador (`MC_CHUNK_RADIUS`, 9 por defecto) con **generación automática**:
   al acercarse al borde de la región inicial de 192×192×256, el Overworld
   genera chunks nuevos (terreno, biomas, cuevas, menas, agua, árboles y
-  plantas, con luz propia) y los guarda en el formato v27; caminar más allá
+  plantas, con luz propia) y los guarda en el formato v28; caminar más allá
   de x/z = 0 o 192 ya no choca con un muro. El Nether y el End conservan su
   extensión actual.
 - **Supervivencia y creativo**: vida, hambre, agotamiento, experiencia/niveles,
@@ -178,15 +178,24 @@ incluye ningún recurso de Mojang/Microsoft.
   mundo**, **Guardar como...** (crea o actualiza un mundo con ese nombre en
   `mundos/`) y **Guardar y salir**. Cada guardado nuevo graba en sus metadatos
   el **nombre del mundo** y la **versión del juego** (`v0.7.0`) además del
-  formato (`v27`), y la lista muestra ambos datos en cada fila. El guardado
+  formato (`v28`), y la lista muestra ambos datos en cada fila. El guardado
   clásico `mundo.mcworld` y los guardados antiguos siguen cargando (se marcan
   como «sin versión registrada»).
 - **Altura ampliada a 256 capas**: el mundo pasa de 128 a **256 bloques de
   altura** (Y 0..255, la altura clásica de Minecraft 1.0) para construcciones
   grandes. El terreno del Overworld conserva su relieve (base 24 ± 14, nivel
-  del mar 18); los guardados v26 (128 capas) y v25 y anteriores (64 capas) se
-  migran al cargar expandiendo cada columna con aire arriba, sin perder
-  posiciones ni ediciones; los mapas nuevos se escriben en `MCBS v27`.
+  del mar 18); los guardados v27/v26 (256/128 capas) y v25 y anteriores (64
+  capas) se migran al cargar expandiendo cada columna con aire arriba, sin
+  perder posiciones ni ediciones; los mapas nuevos se escriben en `MCBS v28`.
+- **Trucos y comandos en modo 1 jugador**: al crear un mundo se elige
+  **Trucos: SÍ/NO** (tecla `Tab` o clic) y también se puede activar o
+  desactivar desde el botón **Trucos** del menú de pausa; el ajuste se
+  persiste en el guardado v28. Con trucos activados, `T` o `/` abre el chat
+  local y admite comandos como `/gamemode creative` (o `survival`, `1`, `0`,
+  `toggle`), `/give @s <ítem> [cantidad]`, `/tp <x> <y> <z>` (con `~`),
+  `/time set|add|query`, `/weather clear|rain|storm`,
+  `/difficulty peaceful|easy|normal|hard`, `/seed`, `/clear [ítem]` y
+  `/help`. Sin trucos los comandos se rechazan con un aviso claro.
 - **Interfaz legible**: revisión de tamaños y colores de fuente en menús,
   pantalla Multijugador, HUD, inventario, hornos, cofres y mesas (textos de
   ayuda más grandes y con contraste, bandas oscuras bajo el HUD, avisos de
@@ -194,9 +203,9 @@ incluye ningún recurso de Mojang/Microsoft.
 - **Guardado robusto**: escritura atómica y copia `.bak` por mundo; el formato
   binario `MCBS` es retrocompatible con versiones anteriores.
 
-> Estado de pruebas en el último cierre (22-dic-2026): `cargo test` **761/761**
-> (735 del juego + 26 de red/cripto), `selftest_bugs.py` **24/24**,
-> `MC_AUTOTEST=1` **905/905**, `ai_probe.py` **869/869**, MapForge
+> Estado de pruebas en el último cierre (22-dic-2026): `cargo test` **765/765**
+> (739 del juego + 26 de red/cripto), `selftest_bugs.py` **24/24**,
+> `MC_AUTOTEST=1` **915/915**, `ai_probe.py` **869/869**, MapForge
 > `cargo test` **21/21**, importador Minecraft **6/6** y `test_ai_design.py`
 > **13/13** (ver [Pruebas](#pruebas)). Las cifras pueden variar al añadir tests.
 
@@ -216,7 +225,7 @@ incluye ningún recurso de Mojang/Microsoft.
 | `1`–`9` o rueda | Elegir ranura de la hotbar |
 | `Q` / `Ctrl+Q` | Soltar 1 objeto / la pila completa de la ranura seleccionada delante del jugador |
 | `E` | Inventario (en creativo: catálogo con buscador y categorías) / cerrar GUI |
-| `T` | Abrir el chat multijugador (Enter envía · Esc cierra · ↑/↓ historial) |
+| `T` o `/` | Abrir el chat (multijugador o comandos locales con trucos) · Enter envía · Esc cierra · ↑/↓ historial |
 | `Ctrl+V` / `Cmd+V` / `Shift+Insert` | Pegar en los campos de texto (IP:puerto, nombre de jugador y nombre de mundo) |
 | `[` `]` | Bajar / subir sensibilidad del ratón |
 | `Esc` | Pausa / volver |
@@ -227,8 +236,11 @@ incluye ningún recurso de Mojang/Microsoft.
 ## Mundos guardados
 
 - **Jugar · nuevo mundo / creativo / hardcore** abre una pantalla para escribir
-  el nombre (máx. 32 caracteres; se sugiere uno libre). Si el nombre ya existe,
-  se pide confirmación antes de reemplazarlo.
+  el nombre (máx. 32 caracteres; se sugiere uno libre) y elegir **Trucos:
+  SÍ/NO** (`Tab` o clic) para permitir comandos en ese mundo. Si el nombre ya
+  existe, se pide confirmación antes de reemplazarlo. En partida, el botón
+  **Trucos** de la pausa permite activarlos o desactivarlos en cualquier
+  mundo de un jugador (el estado se guarda con la partida).
 - **Mundos guardados** (menú principal) lista todos los `.mcworld` de `mundos/`
   más el `mundo.mcworld` clásico, con el nombre, la **versión del juego** con la
   que se guardó cada uno, el formato, el modo y la dificultad. `W/S` o el ratón
@@ -582,8 +594,9 @@ python3 mapforge/ai_design.py --text "granero rojo con silo" \
 ```
 
 Los mapas generados se abren directamente con **Continuar** / **Mundos
-guardados** en MineRust (formato `MCBS v27`, altura 256; también lee y migra
-v26 de 128 capas y v25 de 64). La guía completa de opciones y formatos está en
+guardados** en MineRust (formato `MCBS v28`, altura 256 con flag de trucos;
+también lee y migra v27 de 256 sin trucos, v26 de 128 capas y v25 de 64). La
+guía completa de opciones y formatos está en
 [`mapforge/README.md`](mapforge/README.md). El formato `.mcstruct` permite
 guardar y reutilizar construcciones; si una construcción no cabe en
 192×192×256, MapForge devuelve un error claro en vez de recortarla.
@@ -630,7 +643,8 @@ src/
   player.rs        física, cámara, vida, armadura, inventario del jugador
   mobs.rs          IA, física, combate, spawn y jefes
   redstone.rs      redstone, puertas, trampillas, repetidores
-  save.rs          guardado/carga MCBS v27 (altura 256, migración v26/v25→256, mundos con nombre, chunks dinámicos y .bak)
+  save.rs          guardado/carga MCBS v28 (altura 256, trucos, migración v27/v26/v25→256, mundos con nombre, chunks dinámicos y .bak)
+  commands.rs      comandos del modo 1 jugador con trucos (/gamemode, /give, /tp, /time, /weather…)
   menu.rs          menús, lista de mundos guardados, entrada de nombre y Multijugador
   net.rs           protocolo TCP v7 (verificación de versión cliente/servidor), identidades, chat, configuración, contenedores, drops, instantáneas, PvP, servidor dedicado y cliente
   crypto.rs        SHA-256/HMAC/HKDF/PBKDF2, ChaCha20-Poly1305 y X25519 en Rust puro
@@ -651,7 +665,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ## Pruebas
 
 ```bash
-cargo test                 # tests unitarios (761 en el último cierre: 735 juego + 26 red)
+cargo test                 # tests unitarios (765 en el último cierre: 739 juego + 26 red)
 cargo test --manifest-path mapforge/Cargo.toml   # MapForge (21 tests: diseño 3D, JSON, render, editor)
 python3 mapforge/test_mc_import.py               # importador Minecraft (6 tests)
 python3 mapforge/test_ai_design.py               # IA diseño 3D: offline, mocks Ollama/OpenAI y salidas MapForge (13 tests)

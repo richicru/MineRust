@@ -234,6 +234,9 @@ pub enum MenuAction {
     GraphicsCycle,
     /// Mejora 2 (wiki Difficulty): ciclar Pacífico → Fácil → Normal → Difícil.
     DifficultyCycle,
+    /// Modo 1 jugador (v28): activar/desactivar trucos/comandos en la
+    /// partida actual (botón «Trucos: SÍ/NO» del menú de pausa).
+    CheatsToggle,
     /// Corrección A1: el jugador confirmó en `Screen::ConfirmOverwrite`
     /// que quiere empezar un mundo nuevo aunque exista una partida
     /// guardada. Crea el mundo (normal o hardcore según
@@ -339,6 +342,13 @@ fn buttons_for_impl(screen: Screen, save_exists: bool) -> Vec<MenuButton> {
             MenuButton {
                 label: "Logros",
                 action: MenuAction::OpenAchievements,
+            },
+            // Modo 1 jugador (v28): activar/desactivar trucos y comandos.
+            // El dibujo sustituye la etiqueta por «Trucos: SÍ/NO» según
+            // el estado (mismo patrón que Dificultad/Gráficos).
+            MenuButton {
+                label: "Trucos: NO",
+                action: MenuAction::CheatsToggle,
             },
             // Varios mundos con nombre: guardar sin salir y guardar una
             // copia bajo otro nombre.
@@ -565,7 +575,7 @@ pub fn menu_hint(screen: Screen) -> &'static str {
         Screen::GameOver => "Haz clic en «Borrar el mundo» para eliminar la partida y volver al menú",
         Screen::ConfirmOverwrite => "W/S o ratón: seleccionar · Enter o clic: activar · Esc: cancelar",
         Screen::Worlds => "W/S o ratón: seleccionar · Enter o clic: cargar · Esc: volver",
-        Screen::WorldName => "Escribe el nombre · Ctrl+V/Cmd+V: pegar · Ctrl+A: borrar · Enter: confirmar · Esc: cancelar",
+        Screen::WorldName => "Escribe el nombre · Tab o clic en Trucos: SÍ/NO · Ctrl+V/Cmd+V: pegar · Enter: confirmar · Esc: cancelar",
         Screen::Multiplayer => "Tab: cambiar campo · Ctrl+V/Cmd+V o Shift+Insert: pegar · Ctrl+A: borrar · Enter: conectar · Esc: volver",
         _ => "W/S o ratón: seleccionar · Enter o clic: activar · Esc: volver",
     }
@@ -656,6 +666,7 @@ pub fn open_world_name_screen(boot: &mut crate::Boot, purpose: NamePurpose) {
     boot.menu_sel = 0;
     boot.menu_error = None;
     boot.menu_notice = None;
+    boot.pending_cheats = false;
 }
 
 fn worlds_max_rows(sh: f32) -> usize {
@@ -678,11 +689,25 @@ fn name_button_rects(sw: f32, sh: f32) -> (Rect, Rect) {
     let gap = 24.0f32;
     let total = bw * 2.0 + gap;
     let x0 = (sw - total) / 2.0;
-    let y = (sh * 0.62).clamp(250.0, (sh - 160.0).max(250.0));
+    let y = (sh * 0.70).clamp(360.0, (sh - 160.0).max(360.0));
     (
         Rect { x: x0, y, w: bw, h: bh },
         Rect { x: x0 + bw + gap, y, w: bw, h: bh },
     )
+}
+
+/// Rectángulo clicable del interruptor «Trucos: SÍ/NO» de la pantalla de
+/// nombre de mundo nuevo (oculto en «Guardar como...»).
+fn name_cheats_rect(sw: f32, sh: f32) -> Rect {
+    let bw = 360.0f32;
+    let bh = 38.0f32;
+    let by = (sh * 0.32).clamp(180.0, (sh - 280.0).max(180.0)) + 56.0 + 88.0;
+    Rect {
+        x: (sw - bw) / 2.0,
+        y: by,
+        w: bw,
+        h: bh,
+    }
 }
 
 fn ensure_world_selection_visible(boot: &mut crate::Boot, sw: f32, sh: f32) {
@@ -799,9 +824,23 @@ pub fn handle_world_name_input(boot: &mut crate::Boot) -> MenuAction {
         action = MenuAction::CancelWorldName;
     }
     let (ok_r, cancel_r) = name_button_rects(sw, sh);
+    let cheats_r = name_cheats_rect(sw, sh);
+    let editable_cheats = !boot.name_purpose.is_save_as();
+    if editable_cheats && is_key_pressed(KeyCode::Tab) {
+        boot.pending_cheats = !boot.pending_cheats;
+        boot.audio.play_cue(crate::audio::AudioCue::MenuClick);
+    }
     let (mx, my) = mouse_position();
     if is_mouse_button_pressed(MouseButton::Left) {
-        if mx >= ok_r.x && mx <= ok_r.x + ok_r.w && my >= ok_r.y && my <= ok_r.y + ok_r.h {
+        if editable_cheats
+            && mx >= cheats_r.x
+            && mx <= cheats_r.x + cheats_r.w
+            && my >= cheats_r.y
+            && my <= cheats_r.y + cheats_r.h
+        {
+            boot.pending_cheats = !boot.pending_cheats;
+            boot.audio.play_cue(crate::audio::AudioCue::MenuClick);
+        } else if mx >= ok_r.x && mx <= ok_r.x + ok_r.w && my >= ok_r.y && my <= ok_r.y + ok_r.h {
             action = MenuAction::ConfirmWorldName;
         } else if mx >= cancel_r.x
             && mx <= cancel_r.x + cancel_r.w
@@ -1708,10 +1747,40 @@ fn draw_world_name_screen(boot: &crate::Boot) {
     draw_text(&preview, (sw - pw) / 2.0, by + bh + 52.0, 17.0,
         Color::new(0.88, 0.92, 0.98, 1.0));
 
+    if !purpose.is_save_as() {
+        let r = name_cheats_rect(sw, sh);
+        let on = boot.pending_cheats;
+        let (mx, my) = mouse_position();
+        let hovered = mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
+        let bg = if on {
+            Color::new(0.10, 0.28, 0.18, 0.98)
+        } else {
+            Color::new(0.16, 0.17, 0.22, 0.98)
+        };
+        let border = if hovered {
+            WHITE
+        } else if on {
+            Color::new(0.45, 0.95, 0.62, 0.95)
+        } else {
+            Color::new(0.55, 0.60, 0.70, 0.9)
+        };
+        draw_rectangle(r.x, r.y, r.w, r.h, bg);
+        draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, border);
+        let label = format!("Trucos: {} (clic o Tab)", if on { "SÍ" } else { "NO" });
+        let lw = measure_text(&label, None, 21, 1.0).width;
+        draw_text(
+            &label,
+            r.x + (r.w - lw) / 2.0,
+            r.y + r.h / 2.0 + 7.0,
+            21.0,
+            if on { Color::new(0.82, 1.0, 0.88, 1.0) } else { Color::new(0.95, 0.97, 1.0, 1.0) },
+        );
+    }
+
     if let Some(msg) = &boot.menu_error {
         let lines = wrap_text(msg, bw.max(420.0), 18);
         let col = Color::new(1.0, 0.84, 0.80, 1.0);
-        let mut y = by + bh + 86.0;
+        let mut y = by + bh + 146.0;
         for line in lines {
             let lw = measure_text(&line, None, 18, 1.0).width;
             draw_text(&line, (sw - lw) / 2.0, y, 18.0, col);
@@ -1846,9 +1915,10 @@ pub fn draw_menu(boot: &crate::Boot) {
     let (sub, sub_size, sub_col): (Option<String>, u16, Color) = match boot.screen {
         Screen::Paused => (
             Some(format!(
-                "Mundo: «{}»  ·  Versión del juego: v{}",
+                "Mundo: «{}»  ·  Versión: v{}  ·  Trucos: {}",
                 boot.world_name,
-                save::GAME_VERSION
+                save::GAME_VERSION,
+                if boot.cheats_enabled { "SÍ" } else { "NO" }
             )),
             20,
             Color::new(0.94, 0.96, 1.0, 1.0),
@@ -1916,6 +1986,10 @@ pub fn draw_menu(boot: &crate::Boot) {
             MenuAction::GraphicsCycle => {
                 format!("Gráficos: {}", boot.graphics_quality.label())
             }
+            MenuAction::CheatsToggle => format!(
+                "Trucos: {}",
+                if boot.cheats_enabled { "SÍ" } else { "NO" }
+            ),
             _ => b.label.to_string(),
         };
         let tw = measure_text(&dyn_label, None, 22, 1.0).width;
@@ -2210,7 +2284,8 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
             } else {
                 Some(boot.pending_world_name.clone())
             };
-            crate::start_new_world_named(
+            let cheats = boot.pending_cheats;
+            crate::start_new_world_named_cheats(
                 boot,
                 hc,
                 if creative {
@@ -2219,6 +2294,7 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
                     crate::player::GameMode::Survival
                 },
                 pending_name.as_deref(),
+                cheats,
             );
         }
         // Corrección A1: cancelar la confirmación: vuelta al menú principal
@@ -2228,6 +2304,7 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
             boot.menu_sel = 0;
             boot.pending_hardcore = false;
             boot.pending_creative = false;
+            boot.pending_cheats = false;
             boot.pending_world_name.clear();
         }
         // Fase 17A (wiki Hardcore): botón único del fin de juego —
@@ -2485,7 +2562,8 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
                 boot.menu_error = None;
             } else {
                 boot.menu_error = None;
-                crate::start_new_world_named(boot, hardcore, mode, Some(&name));
+                let cheats = boot.pending_cheats;
+                crate::start_new_world_named_cheats(boot, hardcore, mode, Some(&name), cheats);
             }
         }
         MenuAction::CancelWorldName => {
@@ -2497,6 +2575,7 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
             boot.menu_sel = 0;
             boot.menu_error = None;
             boot.name_input.clear();
+            boot.pending_cheats = false;
         }
         MenuAction::BackFromOptions => {
             boot.screen = boot.options_return;
@@ -2582,6 +2661,17 @@ pub fn apply_action(boot: &mut crate::Boot, action: MenuAction, quit: &mut bool)
         MenuAction::DifficultyCycle => {
             boot.player.difficulty = boot.player.difficulty.next();
         }
+        MenuAction::CheatsToggle => {
+            if !boot.net.is_connected() {
+                boot.cheats_enabled = !boot.cheats_enabled;
+                boot.menu_error = None;
+                boot.menu_notice = Some(if boot.cheats_enabled {
+                    "Trucos activados: pulsa T o / en el juego (/gamemode creative, /give, /tp…)".to_string()
+                } else {
+                    "Trucos desactivados.".to_string()
+                });
+            }
+        }
     }
 }
 
@@ -2632,16 +2722,18 @@ mod tests {
         // Fase 17D: se inserta «Logros» tras Opciones (fiel al menú de
         // pausa vanilla Beta 1.9 / 1.0; ROADMAP 17D §5).
         let p = buttons_for(Screen::Paused, false);
-        assert_eq!(p.len(), 7);
+        assert_eq!(p.len(), 8);
         assert_eq!(p[0].action, MenuAction::Resume);
         assert_eq!(p[1].action, MenuAction::OpenOptions);
         assert_eq!(p[2].action, MenuAction::OpenAchievements);
-        assert_eq!(p[3].action, MenuAction::SaveNow);
-        assert_eq!(p[3].label, "Guardar mundo");
-        assert_eq!(p[4].action, MenuAction::OpenSaveAs);
-        assert_eq!(p[4].label, "Guardar como...");
-        assert_eq!(p[5].action, MenuAction::SaveAndQuit);
-        assert_eq!(p[6].action, MenuAction::QuitNoSave);
+        assert_eq!(p[3].action, MenuAction::CheatsToggle);
+        assert_eq!(p[3].label, "Trucos: NO");
+        assert_eq!(p[4].action, MenuAction::SaveNow);
+        assert_eq!(p[4].label, "Guardar mundo");
+        assert_eq!(p[5].action, MenuAction::OpenSaveAs);
+        assert_eq!(p[5].label, "Guardar como...");
+        assert_eq!(p[6].action, MenuAction::SaveAndQuit);
+        assert_eq!(p[7].action, MenuAction::QuitNoSave);
     }
 
     #[test]
@@ -2732,7 +2824,7 @@ mod tests {
         for (screen, n, save) in [
             (Screen::MainMenu, 7usize, false),
             (Screen::MainMenu, 8, true),
-            (Screen::Paused, 7, true),
+            (Screen::Paused, 8, true),
             (Screen::Options, 11, true),
             (Screen::ConfirmOverwrite, 2, true),
             (Screen::GameOver, 1, true),
@@ -2932,6 +3024,9 @@ mod tests {
         assert!(buttons_for(Screen::WorldName, true).is_empty());
         assert!(menu_hint(Screen::Worlds).contains("cargar"));
         assert!(menu_hint(Screen::WorldName).contains("Enter: confirmar"));
+        assert!(menu_hint(Screen::WorldName).contains("Tab"));
+        let r = name_cheats_rect(1280.0, 720.0);
+        assert!(r.x >= 0.0 && r.x + r.w <= 1280.0 && r.y > 0.0);
         let main: Vec<MenuAction> = buttons_for(Screen::MainMenu, false)
             .iter()
             .map(|b| b.action)

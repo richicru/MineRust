@@ -402,7 +402,7 @@ class BinarioIntegracionTests(unittest.TestCase):
         self.assertEqual((plan['width'], plan['depth'], plan['height']), (32, 32, 40))
         raw_world = out_world.read_bytes()
         self.assertEqual(raw_world[:4], b'MCBS')
-        self.assertEqual(struct.unpack_from('<I', raw_world, 4)[0], 27)
+        self.assertEqual(struct.unpack_from('<I', raw_world, 4)[0], 28)
         self.assertEqual(ai.read_mcstruct_dims(out_struct), (32, 40, 32))
         obj = out_obj.read_text(encoding='utf-8')
         self.assertIn('mtllib castillo.mtl', obj)
@@ -419,7 +419,7 @@ class BinarioIntegracionTests(unittest.TestCase):
         # El mapa generado es válido para MapForge.
         proc = subprocess.run([self.binp, 'info', str(out_world)], text=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn('Formato MCBS v27', proc.stdout)
+        self.assertIn('Formato MCBS v28', proc.stdout)
 
     def test_imagen_sin_texto_usa_relieve_3d(self):
         self._require_bin()

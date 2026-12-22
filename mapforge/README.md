@@ -40,10 +40,10 @@ construcciones grandes y coherentes:
   `.mcworld` a `.obj` + `.mtl` (caras visibles fusionadas greedy);
   `image-info` devuelve dimensiones y paleta de bloques en JSON;
   `image-resize` normaliza fotos grandes a PNG.
-- **Compatibilidad**: lee y migra mapas v25 (64 capas) y v26 (128 capas) a
-  v27 (256 capas), conserva la cola completa del guardado (jugador,
-  inventario, ajustes, chunks dinámicos) al editar y escribe checksum/backups
-  `.bak` como el juego.
+- **Compatibilidad**: lee y migra mapas v25 (64 capas), v26 (128 capas) y
+  v27 (256 capas sin trucos) a v28 (256 capas con flag de trucos), conserva
+  la cola completa del guardado (jugador, inventario, ajustes, chunks
+  dinámicos) al editar y escribe checksum/backups `.bak` como el juego.
 
 ## Compilar
 
@@ -210,7 +210,7 @@ mano y consumible con `mapforge design plano.json ...`):
   `espada`, `baston`, `corona`, `andamio`, `casa_arbol`, `techo_plano`,
   `heno`; negativos como `sin_bandera`, `sin_cupula`, `sin_chimenea`,
   `sin_arma`.
-- `--out mapa.mcworld` crea un mapa plano MCBS v27 y coloca la construcción
+- `--out mapa.mcworld` crea un mapa plano MCBS v28 y coloca la construcción
   centrada en `y=5` (con spawn exterior). Si el diseño no cabe en
   192×192×256, MapForge devuelve un error claro.
 - `--obj` exporta una malla 3D real con materiales por bloque (`Kd`, `d`) y
@@ -298,7 +298,7 @@ Opciones útiles:
 
 - `--out archivo.mcstruct` guarda la estructura; `--out archivo.mcworld` crea
   el mapa con `mapforge blank`, coloca la construcción con `place`, fija un
-  spawn exterior con `spawn` y conserva el formato MCBS v27.
+  spawn exterior con `spawn` y conserva el formato MCBS v28.
 - `--map mapa.mcworld` inserta la construcción en un mapa existente (con
   `--at x,y,z` o centrada por defecto). MapForge omite las celdas AIR para no
   destruir el terreno existente.
@@ -401,13 +401,15 @@ por defecto 60, 24..96). Se genera con suelo en `y=4`, construcción desde
 
 ## Notas de formato y fiabilidad
 
-- Los mapas nuevos son **MCBS v27**: 192×192×256 (12×12 chunks de 16×16×256).
-  El suelo plano ocupa `y=0..4` (bedrock, piedra, tierra, hierba); las
-  construcciones se colocan desde `y=5` con hasta 251 capas de altura
-  (Y hasta 255).
-- Al cargar un mapa **v26** (128 capas) o **v25** (64 capas) se expanden sus
-  chunks (también los dinámicos) añadiendo capas de aire arriba hasta 256,
-  conservando todas las ediciones y la cola original.
+- Los mapas nuevos son **MCBS v28**: 192×192×256 (12×12 chunks de 16×16×256)
+  con el byte de trucos del modo 1 jugador (0 = desactivados por defecto; se
+  activan en MineRust desde la pausa o al crear mundo). El suelo plano ocupa
+  `y=0..4` (bedrock, piedra, tierra, hierba); las construcciones se colocan
+  desde `y=5` con hasta 251 capas de altura (Y hasta 255).
+- Al cargar un mapa **v27** (256 capas sin trucos), **v26** (128 capas) o
+  **v25** (64 capas) se inserta el byte de trucos desactivado y se expanden
+  sus chunks (también los dinámicos) añadiendo capas de aire arriba hasta
+  256, conservando todas las ediciones y la cola original.
 - `--into`, `place`, `set`, `fill` y `extract` conservan el resto del guardado
   (posición del jugador, inventario, logros, clima, chunks dinámicos...) y
   escriben de forma atómica con copia `.bak`.
