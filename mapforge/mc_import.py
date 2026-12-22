@@ -260,7 +260,17 @@ class _NBTReader:
         try:
             return raw.decode("utf-8")
         except UnicodeDecodeError as e:
-            raise NBTError(f"cadena NBT UTF-8 inválida: {e}") from e
+            # NBT/Java usa Modified UTF-8: los pares surrogados (emojis en
+            # carteles, nombres de entidades…) o NUL como C0 80 no son UTF-8
+            # estricto. Decodificarlos evita rechazar archivos válidos.
+            try:
+                fixed = raw.replace(b"\xc0\x80", b"\x00")
+                text = fixed.decode("utf-8", errors="surrogatepass")
+                return text.encode("utf-16-le", "surrogatepass").decode(
+                    "utf-16-le", errors="replace"
+                )
+            except UnicodeError:
+                raise NBTError(f"cadena NBT UTF-8 inválida: {e}") from e
 
     def length(self, *, max_len: int = 256 * 1024 * 1024) -> int:
         n = self.i32()
@@ -623,6 +633,7 @@ MODERN_BASE: dict[str, tuple[int, int]] = {
     "lily_pad": (LEAVES, 1), "waterlily": (LEAVES, 1),
     "seagrass": (TALL_GRASS, 1), "tall_seagrass": (TALL_GRASS, 1),
     "kelp": (TALL_GRASS, 1), "kelp_plant": (TALL_GRASS, 1),
+    "obsidian": (OBSIDIAN, 0),
     "snow": (SNOW_LAYER, 0), "snow_block": (SNOW_BLOCK, 0), "powder_snow": (SNOW_BLOCK, 1),
     "ice": (ICE, 0), "packed_ice": (ICE, 1), "blue_ice": (ICE, 1), "frosted_ice": (ICE, 1),
     "clay": (CLAY, 0), "terracotta": (CLAY, 1), "hardened_clay": (CLAY, 1),
@@ -820,6 +831,20 @@ MODERN_BASE.update({
     "dried_kelp_block": (178, 1), "hay_block": (170, 1),
     "sea_pickle": (TORCH, 1), "petrified_oak_slab": (WOOD_SLAB, 1),
     "petrified_oak_double_slab": (WOOD_DOUBLE_SLAB, 1),
+    # Alias 1.12 y bloques técnicos/nuevos.
+    "melon_block": (MELON, 0), "lit_pumpkin": (JACK_O_LANTERN, 0),
+    "stone_slab2": (SANDSTONE_SLAB, 1), "double_stone_slab2": (SANDSTONE_DOUBLE_SLAB, 1),
+    "slime": (171, 1), "web": (AIR, 1), "skull": (AIR, 1),
+    "piston_extension": (AIR, 1), "test_block": (AIR, 1),
+    "test_instance_block": (AIR, 1), "dried_ghast": (WHITE_WOOL, 1),
+    "sign": (PLANKS, 1), "standing_sign": (PLANKS, 1),
+    "wall_sign": (PLANKS, 1), "hanging_sign": (PLANKS, 1),
+    "wall_hanging_sign": (PLANKS, 1), "ceiling_hanging_sign": (PLANKS, 1),
+    "exposed_lightning_rod": (IRON_BARS, 1), "weathered_lightning_rod": (IRON_BARS, 1),
+    "oxidized_lightning_rod": (IRON_BARS, 1), "waxed_lightning_rod": (IRON_BARS, 1),
+    "waxed_exposed_lightning_rod": (IRON_BARS, 1),
+    "waxed_weathered_lightning_rod": (IRON_BARS, 1),
+    "waxed_oxidized_lightning_rod": (IRON_BARS, 1),
     "torchflower_crop": (WHEAT_BASE, 1), "pitcher_crop": (WHEAT_BASE, 1),
     "frogspawn": (WATER, 1), "bush": (TALL_GRASS, 1),
     "firefly_bush": (TALL_GRASS, 1),
@@ -1055,6 +1080,8 @@ def _keyword_fallback(name: str) -> tuple[int, int]:
         return 175, 1
     if "purpur" in name:
         return END_STONE, 1
+    if "cinnabar" in name:
+        return (BRICKS if "brick" in name else 180), 1
     if "quartz" in name or "sandstone" in name:
         return SANDSTONE, 1
     if "end_stone" in name or name.startswith("end_brick"):
@@ -1294,6 +1321,10 @@ def map_state(name: str, props: dict[str, str] | None = None) -> tuple[int, int]
         return 64, 1
     if name in ("redstone_torch",):
         return (REDSTONE_TORCH_ON if _is_true(props.get("lit", "false")) else REDSTONE_TORCH_OFF), 0
+    if name in ("lit_redstone_torch", "lit_redstone_wall_torch"):
+        return REDSTONE_TORCH_ON, (0 if name == "lit_redstone_torch" else 1)
+    if name in ("unlit_redstone_torch", "unlit_redstone_wall_torch"):
+        return REDSTONE_TORCH_OFF, (0 if name == "unlit_redstone_torch" else 1)
     if name == "end_portal_frame":
         return (END_PORTAL_FRAME_EYE if _is_true(props.get("eye", "false")) else END_PORTAL_FRAME), 0
     if name in ("stone", "granite", "diorite", "andesite") and props.get("variant"):
@@ -1329,7 +1360,8 @@ def map_state(name: str, props: dict[str, str] | None = None) -> tuple[int, int]
         v = str(props.get("variant", props.get("wood", "oak"))).lower()
         return PLANKS, (0 if v == "oak" else 1)
     if name in ("log", "log2", "wood", "wooden_log"):
-        return LOG, 1
+        v = str(props.get("variant", props.get("wood", "oak"))).lower().replace("minecraft:", "")
+        return LOG, (0 if v in ("oak", "oak_wood", "oak_log") else 1)
     if name in ("leaves", "leaves2", "leaves_2"):
         return LEAVES, 1
     if name in ("sapling",):
@@ -1426,9 +1458,11 @@ def map_state(name: str, props: dict[str, str] | None = None) -> tuple[int, int]
     if name.endswith("_pressure_plate"):
         return _pressure_plate_target(name, name[:-len("_pressure_plate")])
     if name.endswith("_sign"):
-        if name in ("oak_sign",):
-            return PLANKS, 1
         return PLANKS, 1
+    if name.endswith("_shelf"):
+        return PLANKS, 1
+    if name.endswith("_lightning_rod"):
+        return IRON_BARS, 1
     if name.endswith("_bed"):
         return BED, (0 if name == "bed" else 1)
     if name.endswith("_glass_pane"):
@@ -1848,6 +1882,9 @@ def _record_palette_stats(stats: Stats, entries: list[tuple[int, str, int] | Non
 
 
 def _parse_sponge(root: dict, stats: Stats, fallback: int, strict: bool) -> tuple[Volume, str]:
+    # Sponge Schematic v3 envuelve todo en un compuesto "Schematic".
+    if isinstance(root.get("Schematic"), dict):
+        root = root["Schematic"]
     try:
         version = int(root.get("Version", 1))
     except (TypeError, ValueError):
@@ -1988,9 +2025,14 @@ def _parse_vanilla_structure(root: dict, stats: Stats, fallback: int, strict: bo
     w, h, l = _triple_ints(root.get("size"), "estructura NBT (size)")
     _check_dims(w, h, l, "estructura NBT")
     palette = root.get("palette")
+    if palette is None and isinstance(root.get("palettes"), list):
+        # Estructuras con variantes aleatorias (p. ej. naufragios): se usa
+        # la primera paleta; todas comparten el índice state de cada bloque.
+        palettes = root["palettes"]
+        palette = palettes[0] if palettes else None
     blocks_list = root.get("blocks")
     if not isinstance(palette, list) or not isinstance(blocks_list, list):
-        raise NBTError("estructura NBT sin palette/blocks")
+        raise NBTError("estructura NBT sin palette(s)/blocks")
     palette_entries: list[tuple[int, str, int] | None] = []
     for entry in palette:
         if isinstance(entry, dict):
@@ -2302,6 +2344,8 @@ def _parse_minecraft_file_inner(path: str, stats: Stats, fallback: int,
         # Detección por estructura del NBT Java (big-endian).
         if isinstance(root.get("Regions"), dict):
             return _parse_litematic(root, stats, fallback, strict)
+        if isinstance(root.get("Schematic"), dict) and "Blocks" in root["Schematic"]:
+            return _parse_sponge(root, stats, fallback, strict)
         if "Palette" in root and ("BlockData" in root or isinstance(root.get("Blocks"), dict)):
             return _parse_sponge(root, stats, fallback, strict)
         if isinstance(root.get("Blocks"), dict) and "Palette" in root["Blocks"] and (
@@ -2310,7 +2354,7 @@ def _parse_minecraft_file_inner(path: str, stats: Stats, fallback: int,
             return _parse_sponge(root, stats, fallback, strict)
         if isinstance(root.get("Blocks"), (bytes, bytearray)) and "Width" in root and "Height" in root:
             return _parse_classic(root, stats, fallback, strict)
-        if "palette" in root and "blocks" in root and "size" in root:
+        if ("palette" in root or "palettes" in root) and "blocks" in root and "size" in root:
             return _parse_vanilla_structure(root, stats, fallback, strict)
         if "structure" in root and "size" in root:
             # Un .mcstructure Bedrock renombrado a .nbt (big-endian no

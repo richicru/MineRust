@@ -377,6 +377,29 @@ class ImportTests(unittest.TestCase):
             "minecraft:polished_blackstone_pressure_plate": (mi.STONE_PLATE, 1),
             "minecraft:spruce_pressure_plate": (mi.WOOD_PLATE, 1),
             "minecraft:stone_slab[variant=quartz,half=top]": (mi.SANDSTONE_SLAB, 1),
+            "minecraft:sign[rotation=4]": (mi.PLANKS, 1),
+            "minecraft:standing_sign": (mi.PLANKS, 1),
+            "minecraft:wall_sign": (mi.PLANKS, 1),
+            "minecraft:oxidized_lightning_rod[facing=down]": (mi.IRON_BARS, 1),
+            "minecraft:waxed_oxidized_lightning_rod": (mi.IRON_BARS, 1),
+            "minecraft:oak_shelf": (mi.PLANKS, 1),
+            "minecraft:pale_oak_shelf": (mi.PLANKS, 1),
+            "minecraft:dried_ghast": (mi.WHITE_WOOL, 1),
+            "minecraft:test_block": (mi.AIR, 1),
+            "minecraft:test_instance_block": (mi.AIR, 1),
+            "minecraft:polished_cinnabar": (180, 1),
+            "minecraft:melon_block": (mi.MELON, 0),
+            "minecraft:lit_pumpkin": (mi.JACK_O_LANTERN, 0),
+            "minecraft:stone_slab2[variant=red_sandstone]": (mi.SANDSTONE_SLAB, 1),
+            "minecraft:double_stone_slab2": (mi.SANDSTONE_DOUBLE_SLAB, 1),
+            "minecraft:slime": (171, 1),
+            "minecraft:web": (mi.AIR, 1),
+            "minecraft:skull": (mi.AIR, 1),
+            "minecraft:lit_redstone_torch": (53, 0),
+            "minecraft:unlit_redstone_torch": (52, 0),
+            "minecraft:redstone_torch[lit=true]": (53, 0),
+            "minecraft:redstone_wall_torch[lit=true]": (53, 1),
+            "minecraft:lit_redstone_wall_torch": (53, 1),
         }
         for state, expected in cases.items():
             self.assertEqual(mi.map_state_string(state), expected, state)
@@ -386,6 +409,9 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(mi.map_state_string("minecraft:wool[color=silver]"), (174, 0))
         self.assertEqual(mi.map_state_string("minecraft:stonebrick[variant=mossy]"), (mi.MOSSY_STONE_BRICK, 0))
         self.assertEqual(mi.map_state_string("minecraft:log[variant=spruce]"), (mi.LOG, 1))
+        self.assertEqual(mi.map_state_string("minecraft:log[variant=oak]"), (mi.LOG, 0))
+        self.assertEqual(mi.map_state_string("minecraft:planks[variant=oak]"), (mi.PLANKS, 0))
+        self.assertEqual(mi.map_state_string("minecraft:planks[variant=dark_oak]"), (mi.PLANKS, 1))
 
     def test_ids_legacy_1_12_y_variantes(self):
         expected = {
@@ -588,6 +614,122 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(vol.get(1, 1, 0), mi.WOOD_STAIRS)
         self.assertEqual(vol.get(1, 1, 1), mi.AIR)  # índice -1 = void
         self.assertEqual(stats.totals()[2], 0)
+
+    def test_sponge_v3_envuelto_en_schematic(self):
+        # WorldEdit 7.4+ / Sponge v3 puede envolver todo en "Schematic".
+        schem = {
+            "Version": nbt_i32(3), "DataVersion": nbt_i32(3955),
+            "Width": nbt_i16(3), "Height": nbt_i16(1), "Length": nbt_i16(1),
+            "Blocks": nbt_compound({
+                "Palette": nbt_compound({
+                    "minecraft:air": nbt_i32(0),
+                    "minecraft:oak_planks": nbt_i32(1),
+                    "minecraft:sign[rotation=4]": nbt_i32(2),
+                }),
+                "Data": nbt_bytearray(bytes([1, 2, 0])),
+            }),
+        }
+        path = self.write("v3_envuelto.schem", nbt_root({
+            "Schematic": nbt_compound(schem),
+        }))
+        stats = mi.Stats()
+        vol, desc = mi.parse_minecraft_file(path, stats, mi.STONE, True)
+        self.assertIn("v3", desc)
+        self.assertEqual((vol.sx, vol.sy, vol.sz), (3, 1, 1))
+        self.assertEqual([vol.get(x, 0, 0) for x in range(3)],
+                         [mi.PLANKS, mi.PLANKS, mi.AIR])
+        self.assertEqual(stats.totals()[2], 0)
+
+    def test_vanilla_palettes_multiples(self):
+        # Naufragios y otras estructuras usan "palettes" (lista de paletas);
+        # se elige la primera y se indexa con el state de cada bloque.
+        pal_a = nbt_list(10, [
+            _compound_body({"Name": nbt_str("minecraft:spruce_planks")}),
+            _compound_body({"Name": nbt_str("minecraft:oak_planks")}),
+            _compound_body({"Name": nbt_str("minecraft:air")}),
+        ])
+        pal_b = nbt_list(10, [
+            _compound_body({"Name": nbt_str("minecraft:cobblestone")}),
+            _compound_body({"Name": nbt_str("minecraft:stone")}),
+            _compound_body({"Name": nbt_str("minecraft:air")}),
+        ])
+        root = {
+            "DataVersion": nbt_i32(1976),
+            "size": nbt_list(3, [struct.pack(">i", 3), struct.pack(">i", 1), struct.pack(">i", 1)]),
+            "palettes": nbt_list(9, [pal_a[1], pal_b[1]]),
+            "blocks": nbt_list(10, [
+                _compound_body({"pos": nbt_intarray([0, 0, 0]), "state": nbt_i32(0)}),
+                _compound_body({"pos": nbt_intarray([1, 0, 0]), "state": nbt_i32(1)}),
+                _compound_body({"pos": nbt_intarray([2, 0, 0]), "state": nbt_i32(2)}),
+            ]),
+        }
+        path = self.write("palettes.nbt", nbt_root(root))
+        vol, desc = mi.parse_minecraft_file(path, mi.Stats(), mi.STONE, True)
+        self.assertIn("DataVersion 1976", desc)
+        self.assertEqual([vol.get(x, 0, 0) for x in range(3)],
+                         [mi.PLANKS, mi.PLANKS, mi.AIR])
+
+    def test_nbt_mutf8_emojis_y_nul(self):
+        # Java NBT escribe cadenas en Modified UTF-8: los emojis van como
+        # pares surrogados CESU-8 y NUL como C0 80. No debe fallar el lector.
+        emoji = "🤭".encode("utf-16-be")
+        # Codificar el par surrogado como dos secuencias UTF-8 de 3 bytes.
+        units = struct.unpack(">HH", emoji)
+        raw = bytearray()
+        for u in units:
+            raw += bytes([
+                0xE0 | (u >> 12),
+                0x80 | ((u >> 6) & 0x3F),
+                0x80 | (u & 0x3F),
+            ])
+        raw += b"\xc0\x80"  # NUL en Modified UTF-8
+        root = {
+            "Version": nbt_i32(5),
+            "Metadata": nbt_compound({
+                "Name": (8, struct.pack(">H", len(raw)) + bytes(raw)),
+            }),
+            "Regions": nbt_compound({"R": nbt_compound({
+                "Position": nbt_compound({"x": nbt_i32(0), "y": nbt_i32(0), "z": nbt_i32(0)}),
+                "Size": nbt_compound({"x": nbt_i32(1), "y": nbt_i32(1), "z": nbt_i32(1)}),
+                "BlockStatePalette": nbt_list(10, [
+                    _compound_body({"Name": nbt_str("minecraft:stone")}),
+                ]),
+                "BlockStates": nbt_longarray([]),
+            })}),
+        }
+        path = self.write("mutf8.litematic", nbt_root(root))
+        parsed = mi.read_nbt_file(path)
+        self.assertEqual(parsed["Metadata"]["Name"], "🤭\x00")
+        vol, _ = mi.parse_minecraft_file(path, mi.Stats(), mi.STONE, True)
+        self.assertEqual(vol.get(0, 0, 0), mi.STONE)
+
+    def test_mcstructure_v2_intarrays(self):
+        # Formato v2 de Bedrock: block_indices como IntArray (sin segunda capa).
+        structure = {
+            "block_indices": nbt_list_le(11, [
+                nbt_intarray_le([0, 1, 1, 0])[1],
+            ]),
+            "palette": nbt_compound_le({
+                "default": nbt_compound_le({
+                    "block_palette": nbt_list_le(10, [
+                        _compound_body_le({"name": nbt_str_le("minecraft:stone")}),
+                        _compound_body_le({"name": nbt_str_le("minecraft:oak_planks")}),
+                    ]),
+                }),
+            }),
+        }
+        root = {
+            "format_version": nbt_i32_le(2),
+            "size": nbt_list_le(3, [struct.pack("<i", 2), struct.pack("<i", 1), struct.pack("<i", 2)]),
+            "structure": nbt_compound_le(structure),
+        }
+        path = os.path.join(self.tmp.name, "v2.mcstructure")
+        with open(path, "wb") as f:
+            f.write(nbt_root_le(root))
+        vol, desc = mi.parse_minecraft_file(path, mi.Stats(), mi.STONE, True)
+        self.assertIn("v2", desc)
+        self.assertEqual([vol.get(x, 0, z) for z in range(2) for x in range(2)],
+                         [mi.STONE, mi.PLANKS, mi.PLANKS, mi.STONE])
 
     def test_strict_falla_con_desconocido(self):
         root = {

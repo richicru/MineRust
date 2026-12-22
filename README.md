@@ -206,7 +206,7 @@ incluye ningún recurso de Mojang/Microsoft.
 > Estado de pruebas en el último cierre (22-dic-2026): `cargo test` **765/765**
 > (739 del juego + 26 de red/cripto), `selftest_bugs.py` **24/24**,
 > `MC_AUTOTEST=1` **915/915**, `ai_probe.py` **869/869**, MapForge
-> `cargo test` **21/21**, importador Minecraft **11/11** y `test_ai_design.py`
+> `cargo test` **21/21**, importador Minecraft **15/15** y `test_ai_design.py`
 > **13/13** (ver [Pruebas](#pruebas)). Las cifras pueden variar al añadir tests.
 
 ## Controles
@@ -671,7 +671,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ```bash
 cargo test                 # tests unitarios (765 en el último cierre: 739 juego + 26 red)
 cargo test --manifest-path mapforge/Cargo.toml   # MapForge (21 tests: diseño 3D, JSON, render, editor)
-python3 mapforge/test_mc_import.py               # importador Minecraft (11 tests)
+python3 mapforge/test_mc_import.py               # importador Minecraft (15 tests)
 python3 mapforge/test_ai_design.py               # IA diseño 3D: offline, mocks Ollama/OpenAI y salidas MapForge (13 tests)
 cargo build --release      # binario optimizado del juego
 cargo build --release --manifest-path mapforge/Cargo.toml   # binario MapForge
