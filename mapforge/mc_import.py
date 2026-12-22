@@ -3,10 +3,16 @@
 """MapForge mc_import — importa construcciones y mapas de Minecraft a MineRust.
 
 Formatos de entrada soportados (solo biblioteca estándar de Python):
-  * .schematic  MCEdit / WorldEdit clásico (IDs numéricos + Data + AddBlocks)
-  * .schem      Sponge Schematic v1, v2 y v3 (WorldEdit moderno)
-  * .nbt        Estructura vanilla (structure block / data pack / /structure)
-  * .litematic  Litematica (regiones, paleta y BlockStates empaquetados)
+  * .schematic    MCEdit / WorldEdit clásico (IDs 0..255 + Data + AddBlocks)
+  * .schem        Sponge Schematic v1, v2 y v3 (WorldEdit moderno)
+  * .nbt          Estructura vanilla (structure block / data pack / /structure)
+  * .litematic    Litematica (regiones, paleta y BlockStates empaquetados)
+  * .mcstructure  Estructura de Bedrock Edition (NBT little-endian)
+
+Los bloques modernos sin equivalente directo en MineRust (deepslate, tuff,
+blackstone, cobre, madera de mangrove/cherry/bamboo/pale oak, sculk,
+amatista, bloques coloreados, etc.) se sustituyen por el bloque más parecido
+y se informa de todos los mapeos aproximados.
 
 Salidas:
   * .mcstruct   estructura reutilizable de MapForge
@@ -17,6 +23,7 @@ Ejemplos:
   python3 mapforge/mc_import.py castillo.schem --out castillo.mcstruct
   python3 mapforge/mc_import.py castillo.schem --out castillo.mcworld --name "Castillo"
   python3 mapforge/mc_import.py torre.schematic --map mundo.mcworld --at 20,5,30
+  python3 mapforge/mc_import.py casa.mcstructure --out casa.mcstruct
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -162,8 +170,15 @@ COLOR_ORDER = [
 ]
 COLOR_ALIASES = {
     "silver": "light_gray", "grey": "gray", "lightgrey": "light_gray",
-    "dark_gray": "gray", "dark_grey": "gray",
+    "lightgray": "light_gray", "lightblue": "light_blue",
+    "darkgray": "gray", "dark_grey": "gray", "dark_gray": "gray",
 }
+
+# Límites de seguridad para archivos y volúmenes (evitan OOM ante NBT
+# corruptos o maliciosos; las construcciones normales quedan muy lejos).
+MAX_NBT_BYTES = 512 * 1024 * 1024
+MAX_DIM = 2048
+MAX_VOLUME = 128 * 1024 * 1024
 
 # Nombres de MineRust aceptados para --fallback (subconjunto habitual).
 MINERUST_NAMES = {
@@ -190,9 +205,10 @@ class NBTError(ValueError):
 
 
 class _NBTReader:
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, endian: str = ">"):
         self.data = data
         self.pos = 0
+        self.endian = endian
 
     def need(self, n: int) -> None:
         if n < 0 or self.pos + n > len(self.data):
@@ -200,6 +216,8 @@ class _NBTReader:
 
     def unpack(self, fmt: str, size: int):
         self.need(size)
+        if self.endian == "<" and fmt.startswith(">"):
+            fmt = "<" + fmt[1:]
         v = struct.unpack_from(fmt, self.data, self.pos)
         self.pos += size
         return v[0]
@@ -224,7 +242,7 @@ class _NBTReader:
 
     def u64(self) -> int:
         self.need(8)
-        v = struct.unpack_from(">Q", self.data, self.pos)[0]
+        v = struct.unpack_from(f"{self.endian}Q", self.data, self.pos)[0]
         self.pos += 8
         return v
 
@@ -303,42 +321,55 @@ class _NBTReader:
             n = self.length()
             if n * 4 > len(self.data) - self.pos:
                 raise NBTError("IntArray NBT truncado")
-            vals = struct.unpack_from(f">{n}i", self.data, self.pos)
+            vals = struct.unpack_from(f"{self.endian}{n}i", self.data, self.pos)
             self.pos += 4 * n
             return list(vals)
         if tag == 12:
             n = self.length()
             if n * 8 > len(self.data) - self.pos:
                 raise NBTError("LongArray NBT truncado")
-            vals = struct.unpack_from(f">{n}Q", self.data, self.pos)
+            vals = struct.unpack_from(f"{self.endian}{n}Q", self.data, self.pos)
             self.pos += 8 * n
             return list(vals)
         raise NBTError(f"etiqueta NBT desconocida: {tag}")
 
 
-def read_nbt_file(path: str) -> dict:
+def read_nbt_raw(path: str) -> bytes:
+    """Lee un archivo NBT y descomprime gzip/zlib con límites de seguridad."""
+    import io
     try:
         raw = Path(path).read_bytes()
     except OSError as e:
         raise NBTError(f"no se pudo leer '{path}': {e}") from e
     if raw[:2] == b"\x1f\x8b":
         try:
-            raw = gzip.decompress(raw)
-        except OSError as e:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+                raw = gz.read(MAX_NBT_BYTES + 1)
+        except (OSError, EOFError, zlib.error) as e:
             raise NBTError(f"gzip corrupto en '{path}': {e}") from e
-    elif raw[:2] == b"\x78\x9c" or raw[:2] == b"\x78\xda":
-        import zlib
+    elif raw[:2] in (b"\x78\x9c", b"\x78\xda", b"\x78\x01"):
         try:
-            raw = zlib.decompress(raw)
+            obj = zlib.decompressobj()
+            raw = obj.decompress(raw, MAX_NBT_BYTES + 1)
         except zlib.error as e:
             raise NBTError(f"zlib corrupto en '{path}': {e}") from e
-    r = _NBTReader(raw)
-    root_tag = r.u8()
+    if len(raw) > MAX_NBT_BYTES:
+        raise NBTError(f"NBT demasiado grande (>{MAX_NBT_BYTES} bytes): '{path}'")
+    return raw
+
+
+def _decode_nbt_root(raw: bytes, endian: str, path: str = "") -> dict:
+    r = _NBTReader(raw, endian)
+    try:
+        root_tag = r.u8()
+    except NBTError as e:
+        raise NBTError(f"archivo NBT vacío o truncado: {path or e}") from e
     if root_tag != 10:
-        # Los .schematic/.schem van envueltos en un TAG_Compound raíz.
+        where = f" en '{path}'" if path else ""
+        order = "little-endian (Bedrock)" if endian == "<" else "big-endian (Java)"
         raise NBTError(
-            f"el NBT raíz no es un compuesto (tag {root_tag}); "
-            "¿es un archivo Bedrock little-endian o un formato no soportado?"
+            f"el NBT raíz no es un compuesto (tag {root_tag}, {order}){where}; "
+            "¿es un formato no soportado?"
         )
     _root_name = r.string()
     root = r.payload(10)
@@ -346,9 +377,39 @@ def read_nbt_file(path: str) -> dict:
         raise NBTError("raíz NBT inválida")
     return root
 
+
+def read_nbt_file(path: str) -> dict:
+    raw = read_nbt_raw(path)
+    return _decode_nbt_root(raw, ">", path)
+
+
+def read_nbt_file_le(path: str) -> dict:
+    raw = read_nbt_raw(path)
+    # Los .mcstructure de Bedrock suelen tener raíz compuesta con nombre vacío.
+    return _decode_nbt_root(raw, "<", path)
+
+
 # ---------------------------------------------------------------------------
 # Volumen y estadísticas
 # ---------------------------------------------------------------------------
+
+def _check_dims(w: int, h: int, l: int, what: str) -> None:
+    if w <= 0 or h <= 0 or l <= 0:
+        raise NBTError(f"dimensiones {what} inválidas: {w}×{h}×{l}")
+    if w > MAX_DIM or h > MAX_DIM or l > MAX_DIM:
+        raise NBTError(f"dimensiones {what} demasiado grandes: {w}×{h}×{l} (máx {MAX_DIM})")
+    if w * h * l > MAX_VOLUME:
+        raise NBTError(f"volumen {what} demasiado grande: {w}×{h}×{l} (> {MAX_VOLUME} celdas)")
+
+
+def _triple_ints(value, what: str) -> tuple[int, int, int]:
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        try:
+            return int(value[0]), int(value[1]), int(value[2])
+        except (TypeError, ValueError):
+            pass
+    raise NBTError(f"{what}: se esperaba una terna de enteros")
+
 
 class Volume:
     """Volumen con índice idx = x + sx * (z + sz * y)."""
@@ -405,7 +466,8 @@ class Stats:
         lines = [
             f"Mapeo: {exact} exactos · {approx} aproximados · {unknown} desconocidos",
         ]
-        for kind, title in ((2, "Desconocidos (usaron fallback)"), (1, "Aproximados (variante/color perdido)")):
+        for kind, title in ((2, "Desconocidos (usaron fallback)"),
+                            (1, "Aproximados (sustituidos por bloques similares)")):
             rows = sorted(
                 [(s, t, n) for (s, t, k), n in self.counts.items() if k == kind],
                 key=lambda x: (-x[2], x[0]),
@@ -608,6 +670,163 @@ MODERN_BASE: dict[str, tuple[int, int]] = {
     "flower_pot": (AIR, 1), "structure_void": (AIR, 1),
 }
 
+# Ampliación para Minecraft moderno (1.13–1.21+): bloques sin equivalente
+# exacto en MineRust que se sustituyen por el bloque más parecido.
+MODERN_BASE.update({
+    # Nombres legacy/raros que deben seguir siendo exactos o cuasi-exactos
+    "stonebrick": (STONE_BRICK, 0), "stone_bricks": (STONE_BRICK, 0),
+    "snow_layer": (SNOW_LAYER, 0), "snow_block": (SNOW_BLOCK, 0),
+    "brick_block": (BRICKS, 0), "end_bricks": (END_STONE, 1),
+    "monster_egg": (STONE, 1), "mob_spawner": (MONSTER_SPAWNER, 0),
+    "deadbush": (TALL_GRASS, 1), "waterlily": (LEAVES, 1),
+    "tallgrass": (TALL_GRASS, 1), "double_plant": (TALL_GRASS, 1),
+    "red_flower": (ROSE, 1), "yellow_flower": (DANDELION, 0),
+    "stone_slab": (STONE_SLAB, 0), "double_stone_slab": (STONE_DOUBLE_SLAB, 1),
+    "wooden_slab": (WOOD_SLAB, 0), "double_wooden_slab": (WOOD_DOUBLE_SLAB, 1),
+    "hardened_clay": (CLAY, 1), "stained_hardened_clay": (CLAY, 1),
+    # Deepslate / tuff / blackstone / calcite
+    "deepslate": (STONE, 1), "cobbled_deepslate": (COBBLE, 1),
+    "polished_deepslate": (STONE, 1), "deepslate_bricks": (STONE_BRICK, 1),
+    "cracked_deepslate_bricks": (CRACKED_STONE_BRICK, 1),
+    "deepslate_tiles": (STONE_BRICK, 1), "cracked_deepslate_tiles": (CRACKED_STONE_BRICK, 1),
+    "chiseled_deepslate": (STONE_BRICK, 1), "reinforced_deepslate": (STONE_BRICK, 1),
+    "tuff": (STONE, 1), "polished_tuff": (STONE, 1),
+    "tuff_bricks": (STONE_BRICK, 1), "chiseled_tuff": (STONE_BRICK, 1),
+    "chiseled_tuff_bricks": (STONE_BRICK, 1),
+    "blackstone": (STONE, 1), "polished_blackstone": (STONE, 1),
+    "chiseled_polished_blackstone": (STONE_BRICK, 1),
+    "polished_blackstone_bricks": (STONE_BRICK, 1),
+    "cracked_polished_blackstone_bricks": (CRACKED_STONE_BRICK, 1),
+    "gilded_blackstone": (GOLD_ORE, 1), "calcite": (STONE, 1),
+    "dripstone_block": (STONE, 1), "pointed_dripstone": (STONE, 1),
+    # Madera / plantas modernas (las familias de especie se resuelven aparte)
+    "azalea": (LEAVES, 1), "flowering_azalea": (LEAVES, 1),
+    "azalea_leaves": (LEAVES, 1), "flowering_azalea_leaves": (LEAVES, 1),
+    "mangrove_roots": (LOG, 1), "muddy_mangrove_roots": (DIRT, 1),
+    "mangrove_propagule": (LEAVES, 1),
+    "bamboo_block": (LOG, 1), "stripped_bamboo_block": (LOG, 1),
+    "bamboo_planks": (PLANKS, 1), "bamboo_mosaic": (PLANKS, 1),
+    "bamboo_sapling": (SUGAR_CANE, 1), "bamboo": (SUGAR_CANE, 1),
+    "pale_moss_block": (LEAVES, 1), "pale_moss_carpet": (TALL_GRASS, 1),
+    "pale_hanging_moss": (LEAVES, 1), "leaf_litter": (TALL_GRASS, 1),
+    "moss_block": (LEAVES, 1), "moss_carpet": (TALL_GRASS, 1),
+    # Nether / crimson / warped
+    "nether_sprouts": (TALL_GRASS, 1), "crimson_nylium": (NETHERRACK, 1),
+    "warped_nylium": (175, 1), "warped_wart_block": (175, 1),
+    "crimson_fungus": (MUSHROOM_RED, 1), "warped_fungus": (MUSHROOM_BROWN, 1),
+    "twisting_vines": (LEAVES, 1), "twisting_vines_plant": (LEAVES, 1),
+    "weeping_vines": (LEAVES, 1), "weeping_vines_plant": (LEAVES, 1),
+    "nether_wart_block": (180, 1), "shroomlight": (GLOWSTONE, 1),
+    "soul_fire": (FIRE, 1), "soul_soil": (SOUL_SAND, 1),
+    "magma_block": (NETHERRACK, 1), "bone_block": (SANDSTONE, 1),
+    "crying_obsidian": (OBSIDIAN, 1), "respawn_anchor": (OBSIDIAN, 1),
+    "lodestone": (174, 1), "netherite_block": (181, 1),
+    "ancient_debris": (OBSIDIAN, 1), "basalt": (STONE, 1),
+    "polished_basalt": (STONE, 1), "smooth_basalt": (STONE, 1),
+    # Océano / cuevas / amatista / sculk / luces
+    "prismarine": (175, 1), "prismarine_bricks": (175, 1),
+    "dark_prismarine": (175, 1),
+    "amethyst_block": (176, 1), "budding_amethyst": (176, 1),
+    "amethyst_cluster": (176, 1), "large_amethyst_bud": (176, 1),
+    "medium_amethyst_bud": (176, 1), "small_amethyst_bud": (176, 1),
+    "sculk": (OBSIDIAN, 1), "sculk_catalyst": (OBSIDIAN, 1),
+    "sculk_sensor": (OBSIDIAN, 1), "calibrated_sculk_sensor": (OBSIDIAN, 1),
+    "sculk_shrieker": (OBSIDIAN, 1), "sculk_vein": (LEAVES, 1),
+    "ochre_froglight": (GLOWSTONE, 1), "verdant_froglight": (GLOWSTONE, 1),
+    "pearlescent_froglight": (GLOWSTONE, 1),
+    "glow_lichen": (LEAVES, 1), "hanging_roots": (TALL_GRASS, 1),
+    "spore_blossom": (ROSE, 1), "big_dripleaf": (TALL_GRASS, 1),
+    "big_dripleaf_stem": (TALL_GRASS, 1), "small_dripleaf": (TALL_GRASS, 1),
+    "cave_vines": (LEAVES, 1), "cave_vines_plant": (LEAVES, 1),
+    "sweet_berry_bush": (LEAVES, 1), "cocoa": (TALL_GRASS, 1),
+    # End
+    "chorus_plant": (END_STONE, 1), "chorus_flower": (END_STONE, 1),
+    "end_rod": (TORCH, 1), "end_gateway": (END_PORTAL, 1),
+    "end_stone_bricks": (END_STONE, 1),
+    "turtle_egg": (DRAGON_EGG, 1), "sniffer_egg": (DRAGON_EGG, 1),
+    # Cobre y aleaciones
+    "raw_copper_block": (167, 1), "copper_block": (167, 1),
+    "exposed_copper": (167, 1), "weathered_copper": (167, 1),
+    "oxidized_copper": (171, 1), "cut_copper": (167, 1),
+    "exposed_cut_copper": (167, 1), "weathered_cut_copper": (167, 1),
+    "oxidized_cut_copper": (171, 1), "chiseled_copper": (167, 1),
+    "exposed_chiseled_copper": (167, 1), "weathered_chiseled_copper": (167, 1),
+    "oxidized_chiseled_copper": (171, 1), "copper_grate": (IRON_BARS, 1),
+    "exposed_copper_grate": (IRON_BARS, 1), "weathered_copper_grate": (IRON_BARS, 1),
+    "oxidized_copper_grate": (IRON_BARS, 1), "copper_bulb": (GLOWSTONE, 1),
+    "exposed_copper_bulb": (GLOWSTONE, 1), "weathered_copper_bulb": (GLOWSTONE, 1),
+    "oxidized_copper_bulb": (GLOWSTONE, 1), "lightning_rod": (IRON_BARS, 1),
+    "raw_iron_block": (174, 1), "raw_gold_block": (170, 1),
+    "iron_block": (174, 1), "gold_block": (170, 1),
+    "diamond_block": (169, 1), "emerald_block": (171, 1),
+    "lapis_block": (LAPIS_BLOCK, 0), "lapis_lazuli_block": (LAPIS_BLOCK, 1),
+    "coal_block": (181, 1), "redstone_block": (REDSTONE_ORE, 1),
+    # Bloques funcionales / decoración / muebles
+    "crafter": (CRAFTING_TABLE, 1), "trial_spawner": (MONSTER_SPAWNER, 1),
+    "vault": (CHEST, 1), "decorated_pot": (CLAY, 1),
+    "chiseled_bookshelf": (BOOKSHELF, 1), "lectern": (BOOKSHELF, 1),
+    "composter": (PLANKS, 1), "barrel": (CHEST, 1),
+    "cartography_table": (CRAFTING_TABLE, 1), "fletching_table": (CRAFTING_TABLE, 1),
+    "smithing_table": (CRAFTING_TABLE, 1), "loom": (CRAFTING_TABLE, 1),
+    "stonecutter": (STONE_SLAB, 1), "grindstone": (STONE_SLAB, 1),
+    "anvil": (174, 1), "chipped_anvil": (174, 1), "damaged_anvil": (174, 1),
+    "bell": (170, 1), "beehive": (PLANKS, 1), "bee_nest": (PLANKS, 1),
+    "blast_furnace": (FURNACE, 1), "smoker": (FURNACE, 1),
+    "dispenser": (FURNACE, 1), "dropper": (FURNACE, 1),
+    "hopper": (FURNACE, 1), "observer": (FURNACE, 1),
+    "piston": (STONE_BRICK, 1), "sticky_piston": (STONE_BRICK, 1),
+    "piston_head": (STONE_BRICK, 1), "moving_piston": (AIR, 1),
+    "redstone_lamp": (GLOWSTONE, 1), "lit_redstone_lamp": (GLOWSTONE, 1),
+    "daylight_detector": (STONE_SLAB, 1), "daylight_detector_inverted": (STONE_SLAB, 1),
+    "tripwire_hook": (LEVER_OFF, 1), "tripwire": (WIRE_BASE, 1),
+    "target": (TNT, 1), "note_block": (PLANKS, 1),
+    "soul_campfire": (FIRE, 1), "campfire": (FIRE, 1),
+    "soul_lantern": (TORCH, 1), "lantern": (TORCH, 1),
+    "soul_torch": (TORCH, 1), "soul_wall_torch": (TORCH, 1),
+    "chain": (IRON_BARS, 1), "scaffolding": (LADDER, 1),
+    "conduit": (LAPIS_BLOCK, 1), "beacon": (GLASS, 1),
+    "heavy_core": (174, 1), "creaking_heart": (LOG, 1),
+    "resin_block": (167, 1), "resin_bricks": (BRICKS, 1),
+    "chiseled_resin_bricks": (BRICKS, 1), "resin_clump": (TALL_GRASS, 1),
+    # Hojas / flores / cultivos / huevos
+    "poppy": (ROSE, 0), "rose": (ROSE, 0), "dandelion": (DANDELION, 0),
+    "blue_orchid": (ROSE, 1), "allium": (ROSE, 1), "azure_bluet": (ROSE, 1),
+    "red_tulip": (ROSE, 1), "orange_tulip": (ROSE, 1),
+    "white_tulip": (ROSE, 1), "pink_tulip": (ROSE, 1),
+    "oxeye_daisy": (ROSE, 1), "cornflower": (ROSE, 1),
+    "lily_of_the_valley": (ROSE, 1), "wither_rose": (ROSE, 1),
+    "torchflower": (DANDELION, 1), "pitcher_plant": (ROSE, 1),
+    "closed_eyeblossom": (ROSE, 1), "open_eyeblossom": (DANDELION, 1),
+    "pink_petals": (ROSE, 1), "wildflowers": (ROSE, 1),
+    "sunflower": (DANDELION, 1), "lilac": (ROSE, 1),
+    "rose_bush": (ROSE, 1), "peony": (ROSE, 1),
+    "cactus_flower": (ROSE, 1), "short_dry_grass": (TALL_GRASS, 1),
+    "tall_dry_grass": (TALL_GRASS, 1),
+    "wheat": (WHEAT_BASE, 0), "carrots": (WHEAT_BASE, 1),
+    "potatoes": (WHEAT_BASE, 1), "beetroots": (WHEAT_BASE, 1),
+    # Cabezas / calaveras / macetas / bloques técnicos
+    "creeper_head": (AIR, 1), "creeper_wall_head": (AIR, 1),
+    "dragon_head": (AIR, 1), "dragon_wall_head": (AIR, 1),
+    "player_head": (AIR, 1), "player_wall_head": (AIR, 1),
+    "skeleton_skull": (AIR, 1), "skeleton_wall_skull": (AIR, 1),
+    "wither_skeleton_skull": (AIR, 1), "wither_skeleton_wall_skull": (AIR, 1),
+    "zombie_head": (AIR, 1), "zombie_wall_head": (AIR, 1),
+    "piglin_head": (AIR, 1), "piglin_wall_head": (AIR, 1),
+    "flower_pot": (AIR, 1), "structure_void": (AIR, 1),
+    "barrier": (AIR, 1), "light": (AIR, 1),
+    "command_block": (AIR, 1), "chain_command_block": (AIR, 1),
+    "repeating_command_block": (AIR, 1), "jigsaw": (AIR, 1),
+    "structure_block": (AIR, 1),
+    "dried_kelp_block": (178, 1), "hay_block": (170, 1),
+    "sea_pickle": (TORCH, 1), "petrified_oak_slab": (WOOD_SLAB, 1),
+    "petrified_oak_double_slab": (WOOD_DOUBLE_SLAB, 1),
+    "torchflower_crop": (WHEAT_BASE, 1), "pitcher_crop": (WHEAT_BASE, 1),
+    "frogspawn": (WATER, 1), "bush": (TALL_GRASS, 1),
+    "firefly_bush": (TALL_GRASS, 1),
+    "slime_block": (171, 1), "honey_block": (170, 1),
+    "honeycomb_block": (170, 1),
+})
+
 EXACT_SLABS = {
     "stone": (STONE_SLAB, STONE_DOUBLE_SLAB),
     "smooth_stone": (STONE_SLAB, STONE_DOUBLE_SLAB),
@@ -621,6 +840,290 @@ EXACT_SLABS = {
     "brick": (BRICK_SLAB, BRICK_DOUBLE_SLAB),
 }
 
+WOOD_SPECIES = (
+    "oak", "spruce", "birch", "jungle", "acacia", "dark_oak",
+    "mangrove", "cherry", "bamboo", "crimson", "warped", "pale_oak",
+)
+WOOD_SPECIES_SET = set(WOOD_SPECIES)
+
+STONE_BRICK_MATS = {
+    "stone_brick", "stone_bricks", "mossy_stone_brick", "mossy_stone_bricks",
+    "cracked_stone_brick", "cracked_stone_bricks", "chiseled_stone_brick",
+    "chiseled_stone_bricks", "deepslate_brick", "deepslate_bricks",
+    "deepslate_tile", "deepslate_tiles", "cracked_deepslate_brick",
+    "cracked_deepslate_bricks", "cracked_deepslate_tile",
+    "cracked_deepslate_tiles", "tuff_brick", "tuff_bricks",
+    "chiseled_tuff", "chiseled_tuff_bricks", "polished_blackstone_brick",
+    "polished_blackstone_bricks", "cracked_polished_blackstone_bricks",
+    "chiseled_polished_blackstone", "end_stone_brick", "end_stone_bricks",
+}
+SANDSTONE_MATS = {
+    "sandstone", "smooth_sandstone", "cut_sandstone", "chiseled_sandstone",
+    "red_sandstone", "smooth_red_sandstone", "cut_red_sandstone",
+    "chiseled_red_sandstone", "quartz", "quartz_block", "smooth_quartz",
+    "quartz_bricks", "chiseled_quartz_block", "quartz_pillar",
+    "purpur", "purpur_block", "purpur_pillar",
+}
+BRICK_MATS = {
+    "brick", "bricks", "mud_brick", "mud_bricks", "resin_brick",
+    "resin_bricks", "chiseled_resin_bricks",
+}
+NETHER_MATS = {
+    "nether_brick", "nether_bricks", "red_nether_brick",
+    "red_nether_bricks",
+}
+
+def endswith_any(s: str, suffixes: tuple[str, ...]) -> bool:
+    return any(s.endswith(x) for x in suffixes)
+
+
+def _wood_species_of(mat: str) -> str | None:
+    mat = mat.strip()
+    if mat.startswith("stripped_"):
+        mat = mat[len("stripped_"):]
+    if mat in WOOD_SPECIES_SET:
+        return mat
+    for sp in WOOD_SPECIES:
+        if mat == sp + "_block" and sp == "bamboo":
+            return sp
+        if mat.startswith(sp + "_"):
+            return sp
+    if mat in ("wooden", "wood"):
+        return "oak"
+    if mat == "bamboo_mosaic":
+        return "bamboo"
+    if mat == "petrified_oak":
+        return "oak"
+    return None
+
+
+def _is_wood_material(mat: str) -> bool:
+    return _wood_species_of(mat) is not None
+
+
+def _stairs_target(material: str) -> tuple[int, int]:
+    m = material
+    if m.startswith("waxed_"):
+        t, k = _stairs_target(m[len("waxed_"):])
+        return t, max(k, 1)
+    if m.startswith("stripped_"):
+        m = m[len("stripped_"):]
+    sp = _wood_species_of(m)
+    if sp is not None:
+        return WOOD_STAIRS, (0 if sp == "oak" and m in ("oak", "wooden", "wood") else 1)
+    if m in ("cobblestone", "mossy_cobblestone"):
+        return COBBLE_STAIRS, (0 if m == "cobblestone" else 1)
+    if m in ("brick", "bricks"):
+        return BRICK_STAIRS, 0
+    if m in BRICK_MATS:
+        return BRICK_STAIRS, 1
+    if m in NETHER_MATS:
+        return NETHER_BRICK_STAIRS, (0 if m in ("nether_brick", "nether_bricks") else 1)
+    if m in ("stone_brick", "stone_bricks"):
+        return STONE_BRICK_STAIRS, 0
+    return STONE_BRICK_STAIRS, 1
+
+
+def _slab_target(material: str, props: dict[str, str]) -> tuple[int, int]:
+    m = material
+    if m.startswith("waxed_"):
+        t, k = _slab_target(m[len("waxed_"):], props)
+        return t, max(k, 1)
+    is_double = props.get("type", "").lower() == "double"
+    sp = _wood_species_of(m)
+    if sp is not None:
+        single, double = WOOD_SLAB, WOOD_DOUBLE_SLAB
+        kind = 0 if sp == "oak" and m in ("oak", "wooden", "wood") else 1
+    elif m in ("stone", "smooth_stone"):
+        single, double, kind = STONE_SLAB, STONE_DOUBLE_SLAB, 0
+    elif m in ("cobblestone", "mossy_cobblestone"):
+        single, double = COBBLE_SLAB, COBBLE_DOUBLE_SLAB
+        kind = 0 if m == "cobblestone" else 1
+    elif m in ("cobbled_deepslate", "deepslate"):
+        single, double, kind = COBBLE_SLAB, COBBLE_DOUBLE_SLAB, 1
+    elif m in STONE_BRICK_MATS:
+        single, double = STONE_BRICK_SLAB, STONE_BRICK_DOUBLE_SLAB
+        kind = 0 if m in ("stone_brick", "stone_bricks") else 1
+    elif m in BRICK_MATS:
+        single, double = BRICK_SLAB, BRICK_DOUBLE_SLAB
+        kind = 0 if m in ("brick", "bricks") else 1
+    elif m in SANDSTONE_MATS:
+        single, double = SANDSTONE_SLAB, SANDSTONE_DOUBLE_SLAB
+        kind = 0 if m == "sandstone" else 1
+    elif m in NETHER_MATS:
+        single, double, kind = STONE_SLAB, STONE_DOUBLE_SLAB, 1
+    elif m in ("blaze",):
+        single, double, kind = STONE_SLAB, STONE_DOUBLE_SLAB, 1
+    else:
+        single, double, kind = STONE_SLAB, STONE_DOUBLE_SLAB, 1
+    return (double if is_double else single), kind
+
+
+def _wall_target(material: str) -> tuple[int, int]:
+    if material in NETHER_MATS or "nether" in material:
+        return NETHER_BRICK_FENCE, 1
+    return FENCE, 1
+
+
+def _fence_target(name: str, material: str) -> tuple[int, int]:
+    if material in NETHER_MATS or "nether" in material:
+        return NETHER_BRICK_FENCE, (0 if material in ("nether_brick", "nether_bricks") else 1)
+    sp = _wood_species_of(material)
+    if sp is not None:
+        return FENCE, (0 if sp == "oak" and material in ("oak", "wooden", "wood") else 1)
+    return FENCE, 1
+
+
+def _door_target(name: str, props: dict[str, str], material: str) -> tuple[int, int]:
+    half = props.get("half", "lower").lower()
+    is_open = _is_true(props.get("open", "false"))
+    top = half == "upper"
+    if top:
+        target = 63 if is_open else 61
+    else:
+        target = 62 if is_open else 60
+    sp = _wood_species_of(material)
+    exact = (sp == "oak" and material in ("oak", "wooden", "wood")) or name in (
+        "oak_door", "wooden_door", "wood_door"
+    )
+    return target, (0 if exact else 1)
+
+
+def _pressure_plate_target(name: str, material: str) -> tuple[int, int]:
+    if "weighted" in name or "stone" in material or "blackstone" in material or "copper" in material:
+        return STONE_PLATE, (0 if name == "stone_pressure_plate" and not "weighted" in name else 1)
+    sp = _wood_species_of(material)
+    if sp is not None:
+        return WOOD_PLATE, (0 if sp == "oak" and material in ("oak", "wooden", "wood") else 1)
+    return WOOD_PLATE, 1
+
+
+def _ore_target(name: str) -> tuple[int, int]:
+    material = name[:-4] if name.endswith("_ore") else name
+    kind = 1 if material.startswith(("deepslate_", "nether_", "raw_")) else 0
+    base = material
+    for prefix in ("deepslate_", "nether_", "raw_"):
+        if base.startswith(prefix):
+            base = base[len(prefix):]
+    if base in ("coal",):
+        return COAL_ORE, kind
+    if base in ("iron", "copper"):
+        return IRON_ORE, (0 if base == "iron" and kind == 0 else 1)
+    if base in ("gold",):
+        return GOLD_ORE, kind
+    if base in ("diamond", "emerald"):
+        return DIAMOND_ORE, (0 if base == "diamond" and kind == 0 else 1)
+    if base in ("redstone",):
+        return REDSTONE_ORE, kind
+    if base in ("lapis", "lapis_lazuli"):
+        return LAPIS_ORE, kind
+    if base in ("quartz",):
+        return IRON_ORE, 1
+    return IRON_ORE, 1
+
+
+def _keyword_fallback(name: str) -> tuple[int, int]:
+    """Sustituye bloques modernos desconocidos por el material y la forma
+    más parecidos de MineRust. Devuelve (-1, 2) si no hay pista alguna."""
+    if "deepslate" in name:
+        if "cracked" in name:
+            return CRACKED_STONE_BRICK, 1
+        if "cobbled" in name:
+            return COBBLE, 1
+        if "brick" in name or "tile" in name or "chiseled" in name:
+            return STONE_BRICK, 1
+        return STONE, 1
+    if "blackstone" in name:
+        if "gilded" in name:
+            return GOLD_ORE, 1
+        if "cracked" in name:
+            return CRACKED_STONE_BRICK, 1
+        if "brick" in name or "chiseled" in name:
+            return STONE_BRICK, 1
+        return STONE, 1
+    if "tuff" in name:
+        return (STONE_BRICK if "brick" in name else STONE), 1
+    if "amethyst" in name:
+        return 176, 1
+    if "sculk" in name:
+        return (LEAVES if "vein" in name else OBSIDIAN), 1
+    if "froglight" in name:
+        return GLOWSTONE, 1
+    if "copper" in name:
+        return (171 if "oxidized" in name else 167), 1
+    if "prismarine" in name:
+        return 175, 1
+    if "purpur" in name:
+        return END_STONE, 1
+    if "quartz" in name or "sandstone" in name:
+        return SANDSTONE, 1
+    if "end_stone" in name or name.startswith("end_brick"):
+        return END_STONE, 1
+    if "nether" in name and "brick" in name:
+        return NETHER_BRICK, 1
+    if "netherrack" in name or "magma" in name:
+        return NETHERRACK, 1
+    if "mud" in name:
+        return (CLAY if "brick" in name else DIRT), 1
+    if "resin" in name:
+        return (BRICKS if "brick" in name else 167), 1
+    if "crying_obsidian" in name or "respawn_anchor" in name or "obsidian" in name:
+        return OBSIDIAN, 1
+    if "iron" in name:
+        return 174, 1
+    if "gold" in name:
+        return 170, 1
+    if "diamond" in name:
+        return 169, 1
+    if "emerald" in name:
+        return 171, 1
+    if "lapis" in name:
+        return LAPIS_BLOCK, 1
+    if "coal" in name:
+        return 181, 1
+    if "redstone" in name:
+        return REDSTONE_ORE, 1
+    if "coral" in name:
+        if "block" in name:
+            if "dead" in name:
+                return 174, 1
+            for key, cid in (("tube", 168), ("brain", 172), ("bubble", 176),
+                             ("fire", 180), ("horn", 170)):
+                if key in name:
+                    return cid, 1
+            return 172, 1
+        return TALL_GRASS, 1
+    if "sea_pickle" in name or "glow" in name or "lantern" in name or "torch" in name or "candle" in name:
+        return (GLOWSTONE if "glow" in name or "frog" in name else TORCH), 1
+    if "wood" in name or "log" in name or "stem" in name or "hyphae" in name:
+        return LOG, 1
+    if "plank" in name or "mosaic" in name:
+        return PLANKS, 1
+    if "leaf" in name or "leaves" in name or "vine" in name:
+        return LEAVES, 1
+    if "flower" in name or "blossom" in name or "tulip" in name or "rose" in name \
+            or "poppy" in name or "daisy" in name or "orchid" in name or "lily" in name \
+            or "allium" in name or "cornflower" in name or "petal" in name \
+            or "eyeblossom" in name or "wildflower" in name:
+        return (DANDELION if "yellow" in name or "sun" in name or "torch" in name else ROSE), 1
+    if "moss" in name or "lichen" in name:
+        return (TALL_GRASS if "carpet" in name else LEAVES), 1
+    if "root" in name or "grass" in name or "fern" in name or "bush" in name or "dripleaf" in name:
+        return TALL_GRASS, 1
+    if "mushroom" in name or "fungus" in name:
+        return (MUSHROOM_RED if "red" in name or "crimson" in name else MUSHROOM_BROWN), 1
+    if "glass" in name or "pane" in name:
+        return (GLASS_PANE if "pane" in name else GLASS), 1
+    if "brick" in name:
+        if "cracked" in name:
+            return CRACKED_STONE_BRICK, 1
+        if "nether" in name:
+            return NETHER_BRICK, 1
+        return STONE_BRICK, 1
+    if "tile" in name:
+        return (CRACKED_STONE_BRICK if "cracked" in name else STONE_BRICK), 1
+    return -1, 2
+
 
 def map_state_string(state: str) -> tuple[int, int]:
     """Mapea una cadena de estado ('minecraft:oak_stairs[half=top]') o un
@@ -632,217 +1135,208 @@ def map_state_string(state: str) -> tuple[int, int]:
 
 
 def map_state(name: str, props: dict[str, str] | None = None) -> tuple[int, int]:
+    """Devuelve (id MineRust, tipo): 0 exacto, 1 aproximado, 2 desconocido."""
     props = props or {}
     name = _strip_ns(name)
-    # Propiedades de estados modernos/legacy.
+    if not name:
+        return AIR, 0
+
+    # Prefijos modernos que no cambian la forma/material salvo textura.
+    for prefix in ("waxed_", "infested_"):
+        if name.startswith(prefix):
+            t, k = map_state(name[len(prefix):], props)
+            if t >= 0 and k != 2:
+                return t, max(k, 1)
+            return t, k
+    if name.startswith("potted_"):
+        return AIR, 1
+    if name.startswith("stripped_"):
+        t, k = map_state(name[len("stripped_"):], props)
+        if t >= 0 and k != 2:
+            return t, max(k, 1)
+        return t, k
+
+    # Colores por propiedad (1.12 y anteriores) y por prefijo (1.13+).
     color_prop = _norm_color(props.get("color", ""))
     if color_prop in WOOL_COLORS:
-        if name in ("wool", "carpet", "concrete", "concrete_powder", "terracotta",
-                    "stained_hardened_clay", "glazed_terracotta"):
-            # wool es exacto; el resto se aproxima a lana del mismo color.
-            return WOOL_COLORS[color_prop], (0 if name == "wool" else 1)
+        cid = WOOL_COLORS[color_prop]
+        if name == "wool":
+            return cid, 0
+        if name in ("carpet", "concrete", "concrete_powder", "terracotta",
+                    "hardened_clay", "stained_hardened_clay", "glazed_terracotta",
+                    "shulker_box", "banner", "wall_banner"):
+            return cid, 1
         if name in ("stained_glass",):
             return GLASS, 1
         if name in ("stained_glass_pane",):
             return GLASS_PANE, 1
-        if name == "shulker_box":
-            return WOOL_COLORS[color_prop], 1
-    # Colores por prefijo (1.13+).
+        if name == "bed":
+            return BED, 1
+        if name == "candle":
+            return TORCH, 1
+        if name == "candle_cake":
+            return CAKE, 1
+    # Bloques 1.12 con propiedad color opcional (por defecto blanco).
+    if name in ("bed", "banner", "wall_banner", "shulker_box",
+                "glazed_terracotta", "candle", "candle_cake",
+                "stained_glass", "stained_glass_pane", "terracotta",
+                "hardened_clay", "stained_hardened_clay", "concrete",
+                "concrete_powder", "carpet", "wool"):
+        c = color_prop if color_prop in WOOL_COLORS else "white"
+        if name == "wool":
+            return WOOL_COLORS[c], 0
+        if name in ("terracotta", "hardened_clay", "stained_hardened_clay"):
+            return CLAY, 1
+        if name in ("bed",):
+            return BED, 1
+        if name in ("candle",):
+            return TORCH, 1
+        if name == "candle_cake":
+            return CAKE, 1
+        if name == "stained_glass":
+            return GLASS, 1
+        if name == "stained_glass_pane":
+            return GLASS_PANE, 1
+        return WOOL_COLORS[c], 1
     cprefix, rest = _split_color_prefix(name)
     if cprefix:
+        cid = WOOL_COLORS[cprefix]
         if rest == "wool":
-            return WOOL_COLORS[cprefix], 0
-        if rest in ("carpet", "concrete", "concrete_powder", "terracotta", "glazed_terracotta"):
-            return WOOL_COLORS[cprefix], 1
+            return cid, 0
+        if rest in ("carpet", "concrete", "concrete_powder", "terracotta",
+                    "glazed_terracotta", "shulker_box", "banner", "wall_banner"):
+            return cid, 1
         if rest == "stained_glass":
             return GLASS, 1
         if rest == "stained_glass_pane":
             return GLASS_PANE, 1
         if rest == "bed":
             return BED, 1
-        if rest == "shulker_box":
-            return WOOL_COLORS[cprefix], 1
         if rest == "candle":
             return TORCH, 1
-    # Familias de madera por sufijo (variantes de color de madera → roble).
-    if name == "mushroom_stem":
-        return MUSHROOM_STALK, 0
-    if (name.startswith("stripped_") or name.endswith("_wood") or name.endswith("_log")
-            or name.endswith("_hyphae") or name in ("crimson_stem", "warped_stem")):
-        # Tallos del Nether (crimson/warped) se aproximan a tronco de roble.
-        return LOG, (0 if name in ("oak_log", "oak_wood") else 1)
-    if name.endswith("_planks") or name.endswith("_mosaic"):
-        return PLANKS, (0 if name == "oak_planks" else 1)
-    if name.endswith("_leaves"):
-        return LEAVES, (0 if name == "oak_leaves" else 1)
-    if name.endswith("_sapling") or name.endswith("_propagule") or name.endswith("_fungus") or name.endswith("_roots") and not name.startswith("mangrove"):
-        return LEAVES, 1
-    if name.endswith("_stairs"):
-        material = name[:-len("_stairs")]
-        if material in ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak",
-                         "mangrove", "cherry", "bamboo", "crimson", "warped"):
-            return WOOD_STAIRS, (0 if material == "oak" else 1)
-        if material in ("cobblestone", "mossy_cobblestone"):
-            return COBBLE_STAIRS, (0 if material == "cobblestone" else 1)
-        if material in ("stone_brick", "mossy_stone_brick", "cracked_stone_brick",
-                        "smooth_stone", "stone", "granite", "diorite", "andesite",
-                        "deepslate", "cobbled_deepslate", "blackstone", "polished_blackstone"):
-            return STONE_BRICK_STAIRS, (0 if material == "stone_brick" else 1)
-        if material in ("nether_brick", "red_nether_brick"):
-            return NETHER_BRICK_STAIRS, (0 if material == "nether_brick" else 1)
-        if material in ("brick",):
-            return BRICK_STAIRS, 0
-        # sandstone/quartz/end_stone/otros: sin escalera equivalente, aprox.
-        return STONE_BRICK_STAIRS, 1
-    if name.startswith("double_") and name.endswith("_slab"):
-        if name in ("double_stone_slab", "double_smooth_stone_slab"):
-            return STONE_DOUBLE_SLAB, (0 if name == "double_stone_slab" else 1)
-        if name in ("double_woodslab", "double_wooden_slab", "double_oak_slab"):
-            return WOOD_DOUBLE_SLAB, (0 if name in ("double_woodslab", "double_wooden_slab") else 1)
-        if name == "double_cobblestone_slab":
-            return COBBLE_DOUBLE_SLAB, 0
-        if name in ("double_stone_brick_slab", "double_stone_bricks_slab"):
-            return STONE_BRICK_DOUBLE_SLAB, 0
-        if name in ("double_sandstone_slab",):
-            return SANDSTONE_DOUBLE_SLAB, 0
-        if name in ("double_brick_slab", "double_bricks_slab"):
-            return BRICK_DOUBLE_SLAB, 0
-        return STONE_DOUBLE_SLAB, 1
-    if name.endswith("_slab"):
-        material = name[:-len("_slab")]
-        # Variantes de color de madera -> roble.
-        if material in ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak",
-                         "mangrove", "cherry", "bamboo", "crimson", "warped", "wooden"):
-            base_m = "oak"
-        else:
-            base_m = material
-        exact = base_m in EXACT_SLABS
-        single, double = EXACT_SLABS.get(base_m, (STONE_SLAB, STONE_DOUBLE_SLAB))
-        # El estado "type=double" de las paletas modernas pliega dos losas.
-        if props.get("type", "").lower() == "double":
-            return double, (0 if exact else 1)
-        return single, (0 if exact else 1)
-    if name.endswith("_wall"):
-        return FENCE, 1
-    if endswith_any(name, ("_fence_gate",)):
-        if name in ("oak_fence_gate", "fence_gate"):
-            return FENCE_GATE, 0
-        return FENCE_GATE, 1
-    if endswith_any(name, ("_fence",)):
-        if name == "nether_brick_fence":
-            return NETHER_BRICK_FENCE, 0
-        if name in ("oak_fence", "fence"):
-            return FENCE, 0
-        return FENCE, 1
-    if endswith_any(name, ("_door",)):
-        half = props.get("half", "").lower()
-        is_open = _is_true(props.get("open", "false"))
-        top = half == "upper"
-        if top:
-            return (63 if is_open else 61), (0 if name in ("oak_door", "wooden_door") else 1)
-        return (62 if is_open else 60), (0 if name in ("oak_door", "wooden_door") else 1)
-    if endswith_any(name, ("_trapdoor",)):
-        return TRAPDOOR, (0 if name in ("oak_trapdoor", "trapdoor") else 1)
-    if endswith_any(name, ("_button",)):
-        return STONE_BUTTON_UP, (0 if name == "stone_button" else 1)
-    if endswith_any(name, ("_pressure_plate",)):
-        if name == "stone_pressure_plate":
-            return STONE_PLATE, 0
-        return WOOD_PLATE, (0 if name in ("oak_pressure_plate", "wooden_pressure_plate") else 1)
-    if endswith_any(name, ("_sign", "_hanging_sign")):
-        return PLANKS, 1
-    if endswith_any(name, ("_bed",)):
-        return BED, (0 if name == "bed" else 1)
-    if endswith_any(name, ("_glass_pane",)):
-        return GLASS_PANE, (0 if name == "glass_pane" else 1)
-    if endswith_any(name, ("_furnace",)):
-        return FURNACE, (0 if name in ("furnace", "lit_furnace") else 1)
-    if endswith_any(name, ("_chest",)):
-        return CHEST, (0 if name == "chest" else 1)
-    if endswith_any(name, ("_torch",)):
-        if "redstone" in name:
-            lit = _is_true(props.get("lit", "false"))
-            return (REDSTONE_TORCH_ON if lit else REDSTONE_TORCH_OFF), (0 if "redstone" in name else 1)
-        return TORCH, (0 if name in ("torch", "wall_torch") else 1)
-    if endswith_any(name, ("_glass",)):
-        return GLASS, (0 if name == "glass" else 1)
-    if endswith_any(name, ("_wall_sign",)):
-        return PLANKS, 1
+        if rest == "candle_cake":
+            return CAKE, 1
 
-    # Casos con estado/propiedades específicas.
-    if name in ("oak_stairs", "wood_stairs"):
-        return WOOD_STAIRS, 0
-    if name == "stone_brick_slab":
-        return STONE_BRICK_SLAB, 0
-    if name == "stone_slab":
-        return STONE_SLAB, 0
-    if name == "double_stone_slab":
-        return STONE_DOUBLE_SLAB, 1
-    if name == "double_wooden_slab":
-        return WOOD_DOUBLE_SLAB, 1
-    if name == "double_brick_slab":
-        return BRICK_DOUBLE_SLAB, 1
-    if name == "double_sandstone_slab":
-        return SANDSTONE_DOUBLE_SLAB, 1
-    if name == "stone_slab2" or name == "red_sandstone_slab":
-        return STONE_SLAB, 1
-    if name == "cobblestone_wall":
-        return FENCE, 1
+    # Familias de madera (incluye todas las especies modernas → roble).
+    for sp in sorted(WOOD_SPECIES, key=len, reverse=True):
+        prefix = sp + "_"
+        if not name.startswith(prefix):
+            continue
+        rest = name[len(prefix):]
+        exact_sp = sp == "oak"
+        if rest == "planks":
+            return PLANKS, (0 if exact_sp else 1)
+        if rest == "mosaic":
+            return PLANKS, 1
+        if rest == "block" and sp == "bamboo":
+            return LOG, 1
+        if rest in ("log", "wood", "stem", "hyphae"):
+            return LOG, (0 if exact_sp and rest in ("log", "wood") else 1)
+        if rest == "leaves":
+            return LEAVES, (0 if exact_sp else 1)
+        if rest in ("sapling", "propagule"):
+            return LEAVES, 1
+        if rest == "roots" and sp == "mangrove":
+            return LOG, 1
+        if rest == "fungus":
+            return (MUSHROOM_RED if sp == "crimson" else MUSHROOM_BROWN), 1
+        if rest == "nylium":
+            return (NETHERRACK if sp == "crimson" else 175), 1
+        if rest == "stairs":
+            return WOOD_STAIRS, (0 if exact_sp else 1)
+        if rest == "slab":
+            return _slab_target(sp, props)
+        if rest == "fence":
+            return FENCE, (0 if exact_sp else 1)
+        if rest == "fence_gate":
+            return FENCE_GATE, (0 if exact_sp else 1)
+        if rest == "door":
+            return _door_target(name, props, sp)
+        if rest == "trapdoor":
+            return TRAPDOOR, (0 if exact_sp or (sp == "oak" and name == "trapdoor") else 1)
+        if rest == "pressure_plate":
+            return WOOD_PLATE, (0 if exact_sp else 1)
+        if rest == "button":
+            return STONE_BUTTON_UP, 1
+        if rest in ("sign", "wall_sign", "hanging_sign", "wall_hanging_sign", "ceiling_hanging_sign"):
+            return PLANKS, 1
+        if rest in ("boat", "chest_boat", "raft", "chest_raft"):
+            return AIR, 1
+        if rest == "wall":
+            return FENCE, 1
+        if rest == "mosaic_stairs":
+            return WOOD_STAIRS, 1
+        if rest == "mosaic_slab":
+            return _slab_target("bamboo_mosaic", props)
+
+    # Casos con propiedades específicas (antes de los atajos por sufijo).
+    if name == "farmland":
+        try:
+            moisture = int(props.get("moisture", "0"))
+        except ValueError:
+            moisture = 0
+        return (FARMLAND_WET if moisture >= 7 else FARMLAND_DRY), 0
+    if name in ("wheat", "crops", "carrots", "potatoes", "beetroots"):
+        try:
+            age = int(props.get("age", "0"))
+        except ValueError:
+            age = 0
+        return WHEAT_BASE + max(0, min(7, age)), (0 if name in ("wheat", "crops") else 1)
     if name in ("redstone_wire",):
         try:
             p = max(0, min(15, int(props.get("power", "0"))))
         except ValueError:
             p = 0
         return WIRE_BASE + p, 0
-    if name in ("repeater", "unpowered_repeater", "powered_repeater", "comparator", "unpowered_comparator", "powered_comparator"):
+    if name in ("repeater", "unpowered_repeater", "powered_repeater"):
         return 64, (0 if name in ("unpowered_repeater", "powered_repeater") else 1)
+    if name in ("comparator", "unpowered_comparator", "powered_comparator"):
+        return 64, 1
     if name in ("redstone_torch",):
         return (REDSTONE_TORCH_ON if _is_true(props.get("lit", "false")) else REDSTONE_TORCH_OFF), 0
-    if name in ("farmland",):
-        try:
-            moisture = int(props.get("moisture", "0"))
-        except ValueError:
-            moisture = 0
-        return (FARMLAND_WET if moisture >= 7 else FARMLAND_DRY), 0
-    if name in ("wheat", "crops", "carrots", "potatoes"):
-        try:
-            age = int(props.get("age", "0"))
-        except ValueError:
-            age = 0
-        return WHEAT_BASE + max(0, min(7, age)), (0 if name in ("wheat", "crops") else 1)
     if name == "end_portal_frame":
         return (END_PORTAL_FRAME_EYE if _is_true(props.get("eye", "false")) else END_PORTAL_FRAME), 0
-    if name == "nether_wart":
-        return NETHER_WART, 0
-    if name in ("tall_grass", "short_grass", "grass", "fern", "large_fern", "double_plant"):
-        return TALL_GRASS, (0 if name in ("tall_grass", "short_grass", "grass") else 1)
     if name in ("stone", "granite", "diorite", "andesite") and props.get("variant"):
         v = props["variant"]
-        if v in ("stone",):
-            return STONE, 0
-        return STONE, 1
-    if name in ("stonebrick", "stone_bricks") and props.get("variant"):
-        v = props["variant"]
-        if v == "default":
+        return (STONE, 0) if v == "stone" else (STONE, 1)
+    if name in ("stonebrick", "stone_bricks"):
+        v = str(props.get("variant", "default")).lower()
+        if v in ("default", "stone", "normal"):
             return STONE_BRICK, 0
         if "mossy" in v:
             return MOSSY_STONE_BRICK, 0
         if "cracked" in v:
             return CRACKED_STONE_BRICK, 0
         return STONE_BRICK, 1
+    if name in ("monster_egg", "infested_stone") and props.get("variant"):
+        v = props["variant"]
+        if "mossy" in v:
+            return MOSSY_STONE_BRICK, 1
+        if "cracked" in v:
+            return CRACKED_STONE_BRICK, 1
+        if "cobble" in v:
+            return COBBLE, 1
+        if "stone_brick" in v:
+            return STONE_BRICK, 1
+        return STONE, 1
+    if name in ("sandstone", "red_sandstone") and props.get("type"):
+        return SANDSTONE, (0 if props.get("type") == "default" else 1)
+    if name in ("quartz_block",) and props.get("variant"):
+        return SANDSTONE, 1
+    if name in ("prismarine",) and props.get("variant"):
+        return 175, 1
+    if name in ("planks",):
+        v = str(props.get("variant", props.get("wood", "oak"))).lower()
+        return PLANKS, (0 if v == "oak" else 1)
     if name in ("log", "log2", "wood", "wooden_log"):
         return LOG, 1
     if name in ("leaves", "leaves2", "leaves_2"):
         return LEAVES, 1
     if name in ("sapling",):
         return LEAVES, 1
-    if name in ("sandstone", "red_sandstone") and props.get("type"):
-        return SANDSTONE, 1
     if name in ("wool",):
         c = _norm_color(props.get("color", "white"))
-        if c in WOOL_COLORS:
-            return WOOL_COLORS[c], 0
-        return WHITE_WOOL, 1
+        return WOOL_COLORS.get(c, WHITE_WOOL), (0 if c in WOOL_COLORS else 1)
     if name in ("stained_glass",):
         return GLASS, 1
     if name in ("stained_glass_pane",):
@@ -860,93 +1354,150 @@ def map_state(name: str, props: dict[str, str] | None = None) -> tuple[int, int]
     if name in ("tallgrass",):
         return TALL_GRASS, 1
     if name in ("red_flower", "flower"):
-        return ROSE, 1
+        return ROSE, (0 if name == "yellow_flower" else 1)
     if name in ("yellow_flower",):
-        return DANDELION, 1
+        return DANDELION, 0
     if name in ("waterlily",):
         return LEAVES, 1
-    if name in ("fence",):
-        return FENCE, 1
-    if name in ("fence_gate",):
-        return FENCE_GATE, 1
-    if name in ("trapdoor",):
-        return TRAPDOOR, 0
-    if name in ("wooden_door", "wood_door"):
-        half = props.get("half", "").lower()
-        return (61 if half == "upper" else 60), 0
+    if name in ("stone_slab", "double_stone_slab"):
+        variant = props.get("variant", props.get("type", "stone"))
+        variant = _strip_ns(variant)
+        mapping = {
+            "stone": "stone", "sandstone": "sandstone",
+            "petrified_oak": "oak", "cobblestone": "cobblestone",
+            "brick": "brick", "stone_brick": "stone_brick",
+            "nether_brick": "nether_brick", "quartz": "quartz",
+            "smooth_stone": "smooth_stone", "smooth_sandstone": "sandstone",
+        }
+        if variant == "petrified_oak":
+            is_double = name.startswith("double_") or props.get("type") == "double"
+            return (WOOD_DOUBLE_SLAB if is_double else WOOD_SLAB), 1
+        mat = mapping.get(variant, variant)
+        p2 = dict(props)
+        if name.startswith("double_") or props.get("type") == "double":
+            p2["type"] = "double"
+        return _slab_target(mat, p2)
+    if name in ("wooden_slab", "double_wooden_slab"):
+        variant = props.get("variant", props.get("type", "oak"))
+        sp = _strip_ns(variant)
+        p2 = dict(props)
+        if name.startswith("double_") or props.get("type") == "double":
+            p2["type"] = "double"
+        return _slab_target(sp if sp in WOOD_SPECIES_SET else "oak", p2)
+    if name in ("oak_slab", "spruce_slab", "birch_slab", "jungle_slab",
+                "acacia_slab", "dark_oak_slab", "mangrove_slab", "cherry_slab",
+                "bamboo_slab", "crimson_slab", "warped_slab", "pale_oak_slab"):
+        sp = name[:-len("_slab")]
+        return _slab_target(sp, props)
+    if name in ("petrified_oak_slab", "petrified_oak_double_slab"):
+        return (WOOD_DOUBLE_SLAB if "double" in name else WOOD_SLAB), 1
+    if name in ("oak_door", "wooden_door", "wood_door"):
+        return _door_target(name, props, "oak")
     if name == "iron_door":
-        half = props.get("half", "").lower()
-        return (61 if half == "upper" else 60), 1
-    if name in ("wooden_button", "button"):
-        return STONE_BUTTON_UP, 1
-    if name in ("wooden_pressure_plate",):
-        return WOOD_PLATE, 1
-    if name in ("powered_repeater", "unpowered_repeater"):
-        return 64, 0
-    if name in ("unlit_redstone_torch",):
-        return REDSTONE_TORCH_OFF, 0
-    if name in ("lit_redstone_torch",):
-        return REDSTONE_TORCH_ON, 0
-    if name in ("mob_spawner",):
-        return MONSTER_SPAWNER, 0
-    if name in ("stonebrick",):
-        return STONE_BRICK, 0
-    if name in ("snow_layer",):
-        return SNOW_LAYER, 0
-    if name in ("snow_block",):
-        return SNOW_BLOCK, 0
-    if name in ("clay", "stained_clay"):
-        return CLAY, 0
-    if name in ("brick_block",):
-        return BRICKS, 0
-    if name in ("end_stone",):
-        return END_STONE, 0
-    if name in ("end_bricks",):
-        return END_STONE, 1
-    if name in ("end_portal",):
-        return END_PORTAL, 0
-    if name in ("end_portal_frame",):
-        return END_PORTAL_FRAME, 0
-    if name in ("dragon_egg",):
-        return DRAGON_EGG, 0
-    if name in ("emerald_block",):
-        return 171, 1
-    if name in ("coal_block",):
-        return 181, 1
-    if name in ("iron_block",):
-        return 174, 1
-    if name in ("gold_block",):
-        return 170, 1
-    if name in ("diamond_block",):
-        return 169, 1
-    if name in ("lapis_block",):
-        return LAPIS_BLOCK, 0
-    if name in ("redstone_block",):
-        return REDSTONE_ORE, 1
-    if name in ("hardened_clay",):
-        return CLAY, 1
-    if name in ("quartz_block",):
-        return SANDSTONE, 1
-    if name in ("prismarine",):
-        return 175, 1
-    if name in ("sea_lantern",):
-        return GLOWSTONE, 0
-    if name in ("slime",):
-        return 171, 1
-    if name in ("hay_block",):
-        return 170, 1
-    if name in ("bone_block",):
-        return 182, 1
-    if name in ("nether_quartz_ore", "quartz_ore"):
-        return IRON_ORE, 1
+        return _door_target(name, props, "iron")
+    if name in ("oak_trapdoor", "trapdoor"):
+        return TRAPDOOR, 0
 
+    # Formas genéricas con material (escaleras, losas, muros, puertas…).
+    if name.endswith("_stairs"):
+        return _stairs_target(name[:-len("_stairs")])
+    if name.startswith("double_") and name.endswith("_slab"):
+        return _slab_target(name[len("double_"):-len("_slab")], {"type": "double"})
+    if name.endswith("_slab"):
+        return _slab_target(name[:-len("_slab")], props)
+    if name.endswith("_wall"):
+        return _wall_target(name[:-len("_wall")])
+    if name.endswith("_fence_gate"):
+        mat = name[:-len("_fence_gate")]
+        sp = _wood_species_of(mat)
+        return FENCE_GATE, (0 if sp == "oak" and mat in ("oak", "wooden", "wood") else 1)
+    if name.endswith("_fence"):
+        mat = name[:-len("_fence")]
+        return _fence_target(name, mat)
+    if name.endswith("_door"):
+        mat = name[:-len("_door")]
+        return _door_target(name, props, mat)
+    if name.endswith("_trapdoor"):
+        mat = name[:-len("_trapdoor")]
+        sp = _wood_species_of(mat)
+        return TRAPDOOR, (0 if sp == "oak" and mat in ("oak", "wooden", "wood") else 1)
+    if name.endswith("_button"):
+        return STONE_BUTTON_UP, (0 if name == "stone_button" else 1)
+    if name.endswith("_pressure_plate"):
+        return _pressure_plate_target(name, name[:-len("_pressure_plate")])
+    if name.endswith("_sign"):
+        if name in ("oak_sign",):
+            return PLANKS, 1
+        return PLANKS, 1
+    if name.endswith("_bed"):
+        return BED, (0 if name == "bed" else 1)
+    if name.endswith("_glass_pane"):
+        return GLASS_PANE, (0 if name == "glass_pane" else 1)
+    if name.endswith("_furnace"):
+        return FURNACE, (0 if name in ("furnace", "lit_furnace") else 1)
+    if name.endswith("_chest"):
+        return CHEST, (0 if name in ("chest", "trapped_chest") else 1)
+    if name.endswith("_torch"):
+        if "redstone" in name:
+            return (REDSTONE_TORCH_ON if _is_true(props.get("lit", "false")) else REDSTONE_TORCH_OFF), (0 if name == "redstone_torch" else 1)
+        return TORCH, (0 if name in ("torch", "wall_torch") else 1)
+    # Casos exactos y especiales modernos: tienen prioridad sobre los
+    # atajos genéricos de sufijo (p. ej. mossy_stone_bricks, quartz_bricks,
+    # tinted_glass, azalea_leaves o cualquier entrada ampliada).
     if name in MODERN_BASE:
         return MODERN_BASE[name]
+
+    if name.endswith("_glass"):
+        return GLASS, (0 if name == "glass" else 1)
+    if name.endswith("_ore"):
+        return _ore_target(name)
+    if name.endswith("_bricks") or name.endswith("_brick"):
+        base = name[:-7] if name.endswith("_bricks") else name[:-6]
+        if "cracked" in name:
+            return CRACKED_STONE_BRICK, 1
+        if "nether" in name:
+            return NETHER_BRICK, 1
+        if "mud" in name:
+            return CLAY, 1
+        if "resin" in name:
+            return BRICKS, 1
+        if "quartz" in name or "sandstone" in name:
+            return SANDSTONE, 1
+        if "end_stone" in name or base.startswith("end"):
+            return END_STONE, 1
+        if "mossy" in name:
+            return MOSSY_STONE_BRICK, 1
+        return STONE_BRICK, 1
+    if name.endswith("_tiles"):
+        return (CRACKED_STONE_BRICK if "cracked" in name else STONE_BRICK), 1
+    if name.endswith("_planks") or name.endswith("_mosaic"):
+        return PLANKS, (0 if name == "oak_planks" else 1)
+    if name.endswith("_leaves"):
+        return LEAVES, (0 if name == "oak_leaves" else 1)
+    if name.endswith("_sapling") or name.endswith("_propagule"):
+        return LEAVES, 1
+    if name.endswith("_fungus"):
+        return (MUSHROOM_RED if "crimson" in name or "red" in name else MUSHROOM_BROWN), 1
+    if name.endswith("_roots"):
+        if name.startswith("mangrove"):
+            return LOG, 1
+        return TALL_GRASS, 1
+    if name.endswith("_vines") or name.endswith("_vines_plant"):
+        return LEAVES, 1
+    if name.endswith("_log") or name.endswith("_wood") or name.endswith("_stem") or name.endswith("_hyphae"):
+        return LOG, (0 if name in ("oak_log", "oak_wood") else 1)
+    if name.endswith("_carpet"):
+        return WHITE_WOOL, 1
+    if name.endswith("_banner"):
+        return WHITE_WOOL, 1
+    if name.endswith("_head") or name.endswith("_skull"):
+        return AIR, 1
+
     # Alias legacy con nombres sin separador.
     alias = {
         "oakwoodstairs": WOOD_STAIRS, "stonestairs": STONE_BRICK_STAIRS,
-        "stonestairs": STONE_BRICK_STAIRS, "brickstairs": BRICK_STAIRS,
-        "stonestairs": STONE_BRICK_STAIRS, "mossycobblestone": MOSSY_STONE_BRICK,
+        "brickstairs": BRICK_STAIRS,
+        "mossycobblestone": MOSSY_STONE_BRICK,
         "stonebricks": STONE_BRICK, "cobblestone": COBBLE,
         "snowlayer": SNOW_LAYER, "snowblock": SNOW_BLOCK,
         "craftingtable": CRAFTING_TABLE, "enchantmenttable": ENCHANTING_TABLE,
@@ -964,8 +1515,8 @@ def map_state(name: str, props: dict[str, str] | None = None) -> tuple[int, int]
         "pumpkin": PUMPKIN, "pumpkinstem": PUMPKIN_STEM, "melonstem": MELON_STEM,
         "melon": MELON, "sugarcane": SUGAR_CANE, "reeds": SUGAR_CANE,
         "mobspawner": MONSTER_SPAWNER, "monsterspawner": MONSTER_SPAWNER,
-        "waterlily": LEAVES, "lilypad": LEAVES, "cobweb": AIR,
-        "noteblock": PLANKS, "note_block": PLANKS, "music": JUKEBOX,
+        "lilypad": LEAVES, "cobweb": AIR,
+        "noteblock": PLANKS, "music": JUKEBOX,
         "deadbush": TALL_GRASS, "vine": LEAVES, "vines": LEAVES,
         "ironbars": IRON_BARS, "glasspane": GLASS_PANE,
         "netherbrickfence": NETHER_BRICK_FENCE, "netherbrick": NETHER_BRICK,
@@ -974,7 +1525,7 @@ def map_state(name: str, props: dict[str, str] | None = None) -> tuple[int, int]
         "stoneslab": STONE_SLAB, "woodenslab": WOOD_SLAB,
         "cobblestoneslab": COBBLE_SLAB, "stonebrickslab": STONE_BRICK_SLAB,
         "sandstoneslab": SANDSTONE_SLAB, "double_stoneslab": STONE_DOUBLE_SLAB,
-        "doublestoneslab": STONE_DOUBLE_SLAB, "doublestoneslab": STONE_DOUBLE_SLAB,
+        "doublestoneslab": STONE_DOUBLE_SLAB,
         "doublewoodenslab": WOOD_DOUBLE_SLAB, "doublewoodslab": WOOD_DOUBLE_SLAB,
         "doublebrickslab": BRICK_DOUBLE_SLAB, "doublesandstoneslab": SANDSTONE_DOUBLE_SLAB,
         "ironblock": 174, "goldblock": 170, "diamondblock": 169,
@@ -994,175 +1545,274 @@ def map_state(name: str, props: dict[str, str] | None = None) -> tuple[int, int]
         "endstonebricks": END_STONE, "sealantern": GLOWSTONE,
         "seagrass": TALL_GRASS, "tallseagrass": TALL_GRASS, "kelp": TALL_GRASS,
         "packedice": ICE, "blueice": ICE, "frostedice": ICE,
-        "snowblock": SNOW_BLOCK, "snowlayer": SNOW_LAYER,
         "powdersnow": SNOW_BLOCK, "mudbricks": CLAY,
         "mossblock": LEAVES, "mosscarpet": TALL_GRASS,
         "cryingobsidian": OBSIDIAN, "respawnanchor": OBSIDIAN,
         "target": TNT, "drykelpblock": 178, "dried_kelp_block": 178,
-        "bamboo_block": PLANKS, "bamboo_planks": PLANKS,
+        "bamboo_block": LOG, "bamboo_planks": PLANKS,
         "mangrove_planks": PLANKS, "cherry_planks": PLANKS,
         "crimson_planks": PLANKS, "warped_planks": PLANKS,
     }
     if name in alias:
-        return alias[name], (0 if alias[name] in (WATER, LAVA) and False else 1)
-    # Último recurso: nombres sin guiones bajos pueden ser alias legacy.
+        return alias[name], (0 if name in ("water", "lava") else 1)
     compact = name.replace("_", "")
-    # Reintentar sin guiones bajos (p.ej. 'oakplanks', 'stonebrickslab').
     if compact != name:
-        return map_state(compact, props)
+        if compact in alias:
+            return alias[compact], 1
+        t, k = map_state(compact, props)
+        return t, k
+
+    # Último recurso razonado: materiales/formas modernos desconocidos.
+    t, k = _keyword_fallback(name)
+    if t >= 0:
+        return t, k
     return -1, 2
-
-
-def endswith_any(s: str, suffixes: tuple[str, ...]) -> bool:
-    return any(s.endswith(x) for x in suffixes)
 
 
 # ---------------------------------------------------------------------------
 # Mapeo de IDs numéricos clásicos (.schematic)
 # ---------------------------------------------------------------------------
 
-# IDs clásicos 0..255 → MineRust (sin contar Data; ver map_legacy_id_data).
-LEGACY_BASE = {
+# IDs clásicos 0..255 (Java <=1.12) → MineRust. El metadata (Data) se
+# interpreta en map_legacy (colores, especies de madera, mitades de puerta,
+# variantes de losa, bloques de 1.8–1.12, etc.).
+LEGACY_BASE: dict[int, int] = {
     0: AIR, 1: STONE, 2: GRASS, 3: DIRT, 4: COBBLE, 5: PLANKS, 6: LEAVES,
     7: BEDROCK, 8: WATER, 9: WATER, 10: LAVA, 11: LAVA, 12: SAND, 13: GRAVEL,
     14: GOLD_ORE, 15: IRON_ORE, 16: COAL_ORE, 17: LOG, 18: LEAVES, 19: SPONGE,
     20: GLASS, 21: LAPIS_ORE, 22: LAPIS_BLOCK, 23: FURNACE, 24: SANDSTONE,
     25: PLANKS, 26: BED, 27: POWERED_RAIL, 28: DETECTOR_RAIL,
-    29: STONE, 30: AIR, 31: TALL_GRASS, 32: TALL_GRASS, 33: STONE,
-    34: STONE, 35: 20, 36: AIR, 37: DANDELION, 38: ROSE, 39: MUSHROOM_BROWN,
-    40: MUSHROOM_RED, 41: 170, 42: 174, 43: STONE_DOUBLE_SLAB, 44: STONE_SLAB,
+    29: STONE, 30: AIR, 31: TALL_GRASS, 32: TALL_GRASS, 33: STONE, 34: STONE,
+    35: WOOL_COLORS["white"], 36: AIR, 37: DANDELION, 38: ROSE,
+    39: MUSHROOM_BROWN, 40: MUSHROOM_RED, 41: WOOL_COLORS["yellow"],
+    42: WOOL_COLORS["light_gray"], 43: STONE_DOUBLE_SLAB, 44: STONE_SLAB,
     45: BRICKS, 46: TNT, 47: BOOKSHELF, 48: MOSSY_STONE_BRICK, 49: OBSIDIAN,
     50: TORCH, 51: FIRE, 52: MONSTER_SPAWNER, 53: WOOD_STAIRS, 54: CHEST,
-    55: WIRE_BASE, 56: DIAMOND_ORE, 57: 169, 58: CRAFTING_TABLE, 59: WHEAT_BASE,
-    60: FARMLAND_DRY, 61: FURNACE, 62: FURNACE, 63: PLANKS,
-    64: 60, 65: LADDER, 66: RAIL, 67: COBBLE_STAIRS, 68: PLANKS,
-    69: LEVER_OFF, 70: STONE_PLATE, 71: 60, 72: WOOD_PLATE,
+    55: WIRE_BASE, 56: DIAMOND_ORE, 57: WOOL_COLORS["light_blue"],
+    58: CRAFTING_TABLE, 59: WHEAT_BASE, 60: FARMLAND_DRY, 61: FURNACE,
+    62: FURNACE, 63: PLANKS, 64: 60, 65: LADDER, 66: RAIL, 67: COBBLE_STAIRS,
+    68: PLANKS, 69: LEVER_OFF, 70: STONE_PLATE, 71: 60, 72: WOOD_PLATE,
     73: REDSTONE_ORE, 74: GLOWING_REDSTONE_ORE, 75: REDSTONE_TORCH_OFF,
     76: REDSTONE_TORCH_ON, 77: STONE_BUTTON_UP, 78: SNOW_LAYER, 79: ICE,
     80: SNOW_BLOCK, 81: CACTUS, 82: CLAY, 83: SUGAR_CANE, 84: JUKEBOX,
     85: FENCE, 86: PUMPKIN, 87: NETHERRACK, 88: SOUL_SAND, 89: GLOWSTONE,
     90: NETHER_PORTAL, 91: JACK_O_LANTERN, 92: CAKE, 93: 64, 94: 64,
-    95: GLASS, 96: TRAPDOOR, 97: STONE_BRICK, 98: STONE_BRICK,
+    95: GLASS, 96: TRAPDOOR, 97: STONE, 98: STONE_BRICK,
     99: MUSHROOM_BROWN_CAP, 100: MUSHROOM_RED_CAP, 101: IRON_BARS,
     102: GLASS_PANE, 103: MELON, 104: PUMPKIN_STEM, 105: MELON_STEM,
     106: LEAVES, 107: FENCE_GATE, 108: BRICK_STAIRS, 109: STONE_BRICK_STAIRS,
     110: MYCELIUM, 111: LEAVES, 112: NETHER_BRICK, 113: NETHER_BRICK_FENCE,
-    114: NETHER_WART, 115: ENCHANTING_TABLE, 116: BREWING_STAND, 117: CAULDRON,
-    118: END_PORTAL, 119: END_PORTAL_FRAME, 120: END_STONE, 121: DRAGON_EGG,
-    125: WOOD_DOUBLE_SLAB, 126: WOOD_SLAB, 127: LEAVES,
+    114: NETHER_BRICK_STAIRS, 115: NETHER_WART, 116: ENCHANTING_TABLE,
+    117: BREWING_STAND, 118: CAULDRON, 119: END_PORTAL, 120: END_PORTAL_FRAME,
+    121: END_STONE, 122: DRAGON_EGG, 123: GLOWSTONE, 124: GLOWSTONE,
+    125: WOOD_DOUBLE_SLAB, 126: WOOD_SLAB, 127: TALL_GRASS,
     128: STONE_BRICK_STAIRS, 129: DIAMOND_ORE, 130: CHEST, 131: LEVER_OFF,
-    132: WIRE_BASE, 133: 171, 134: WOOD_STAIRS, 135: WOOD_STAIRS,
-    136: WOOD_STAIRS, 137: 142, 138: GLASS, 139: FENCE,
+    132: WIRE_BASE, 133: WOOL_COLORS["lime"], 134: WOOD_STAIRS,
+    135: WOOD_STAIRS, 136: WOOD_STAIRS, 137: AIR, 138: GLASS, 139: FENCE,
     140: AIR, 141: WHEAT_BASE, 142: WHEAT_BASE, 143: STONE_BUTTON_UP,
-    144: AIR, 145: STONE_BRICK, 146: CHEST, 147: STONE_PLATE,
-    148: STONE_PLATE, 149: 64, 150: 64, 151: STONE_PLATE,
-    152: REDSTONE_ORE, 153: IRON_ORE, 154: FURNACE, 155: END_STONE,
-    156: STONE_BRICK_STAIRS, 157: STONE_SLAB, 158: 174, 159: WOOL_COLORS["white"],
-    160: GLASS, 161: LEAVES, 162: LOG, 163: WOOD_STAIRS, 164: WOOD_STAIRS,
-    165: 171, 166: AIR, 167: TRAPDOOR, 168: 175, 169: GLOWSTONE,
-    170: 170, 171: WOOL_COLORS["white"], 172: CLAY, 173: 181, 174: ICE,
-    175: TALL_GRASS, 176: AIR,
+    144: AIR, 145: WOOL_COLORS["light_gray"], 146: CHEST, 147: STONE_PLATE,
+    148: STONE_PLATE, 149: 64, 150: 64, 151: STONE_SLAB,
+    152: REDSTONE_ORE, 153: IRON_ORE, 154: FURNACE, 155: SANDSTONE,
+    156: STONE_BRICK_STAIRS, 157: POWERED_RAIL, 158: FURNACE,
+    159: WOOL_COLORS["white"], 160: GLASS, 161: LEAVES, 162: LOG,
+    163: WOOD_STAIRS, 164: WOOD_STAIRS, 165: WOOL_COLORS["lime"],
+    166: AIR, 167: TRAPDOOR, 168: 175, 169: GLOWSTONE,
+    170: WOOL_COLORS["yellow"], 171: WOOL_COLORS["white"], 172: CLAY,
+    173: WOOL_COLORS["black"], 174: ICE, 175: TALL_GRASS,
+    176: WOOL_COLORS["white"], 177: WOOL_COLORS["white"], 178: STONE_SLAB,
+    179: SANDSTONE, 180: STONE_BRICK_STAIRS, 181: SANDSTONE_DOUBLE_SLAB,
+    182: SANDSTONE_SLAB,
+    183: FENCE_GATE, 184: FENCE_GATE, 185: FENCE_GATE, 186: FENCE_GATE,
+    187: FENCE_GATE, 188: FENCE, 189: FENCE, 190: FENCE, 191: FENCE,
+    192: FENCE, 193: 60, 194: 60, 195: 60, 196: 60, 197: 60,
+    198: TORCH, 199: END_STONE, 200: END_STONE, 201: END_STONE,
+    202: END_STONE, 203: STONE_BRICK_STAIRS, 204: STONE_DOUBLE_SLAB,
+    205: STONE_SLAB, 206: END_STONE, 207: WHEAT_BASE, 208: DIRT,
+    209: END_PORTAL, 210: AIR, 211: AIR, 212: ICE, 213: NETHERRACK,
+    214: WOOL_COLORS["red"], 215: NETHER_BRICK, 216: SANDSTONE, 217: AIR,
+    218: FURNACE,
+    219: WOOL_COLORS["white"], 220: WOOL_COLORS["orange"],
+    221: WOOL_COLORS["magenta"], 222: WOOL_COLORS["light_blue"],
+    223: WOOL_COLORS["yellow"], 224: WOOL_COLORS["lime"],
+    225: WOOL_COLORS["pink"], 226: WOOL_COLORS["gray"],
+    227: WOOL_COLORS["light_gray"], 228: WOOL_COLORS["cyan"],
+    229: WOOL_COLORS["purple"], 230: WOOL_COLORS["blue"],
+    231: WOOL_COLORS["brown"], 232: WOOL_COLORS["green"],
+    233: WOOL_COLORS["red"], 234: WOOL_COLORS["black"],
+    235: WOOL_COLORS["white"], 236: WOOL_COLORS["orange"],
+    237: WOOL_COLORS["magenta"], 238: WOOL_COLORS["light_blue"],
+    239: WOOL_COLORS["yellow"], 240: WOOL_COLORS["lime"],
+    241: WOOL_COLORS["pink"], 242: WOOL_COLORS["gray"],
+    243: WOOL_COLORS["light_gray"], 244: WOOL_COLORS["cyan"],
+    245: WOOL_COLORS["purple"], 246: WOOL_COLORS["blue"],
+    247: WOOL_COLORS["brown"], 248: WOOL_COLORS["green"],
+    249: WOOL_COLORS["red"], 250: WOOL_COLORS["black"],
+    251: WOOL_COLORS["white"], 252: WOOL_COLORS["white"],
+    255: AIR,
+}
+
+# IDs cuyo bloque destino es equivalente directo (kind 0). El resto de
+# LEGACY_BASE son aproximaciones (kind 1).
+LEGACY_EXACT = {
+    0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22, 24,
+    26, 27, 28, 37, 38, 39, 40, 45, 46, 47, 49, 50, 51, 52, 53, 54, 56, 58,
+    59, 60, 61, 62, 64, 65, 66, 67, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
+    79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 96, 98, 99, 100,
+    101, 102, 103, 104, 105, 107, 108, 109, 110, 112, 113, 114, 115, 116,
+    117, 118, 119, 120, 121, 122,
+}
+
+_LEGACY_DOUBLE_SLABS = {
+    0: (STONE_DOUBLE_SLAB, 0), 1: (SANDSTONE_DOUBLE_SLAB, 0),
+    2: (WOOD_DOUBLE_SLAB, 1), 3: (COBBLE_DOUBLE_SLAB, 0),
+    4: (BRICK_DOUBLE_SLAB, 0), 5: (STONE_BRICK_DOUBLE_SLAB, 0),
+    6: (STONE_DOUBLE_SLAB, 1), 7: (SANDSTONE_DOUBLE_SLAB, 1),
+}
+_LEGACY_SLABS = {
+    0: (STONE_SLAB, 0), 1: (SANDSTONE_SLAB, 0),
+    2: (WOOD_SLAB, 1), 3: (COBBLE_SLAB, 0),
+    4: (BRICK_SLAB, 0), 5: (STONE_BRICK_SLAB, 0),
+    6: (STONE_SLAB, 1), 7: (SANDSTONE_SLAB, 1),
 }
 
 
 def map_legacy(id_: int, data: int) -> tuple[int, int]:
-    """Mapea bloque clásico (ID + metadata) a (id MineRust, kind)."""
+    """Mapea un bloque clásico (ID + metadata 0..15) a (id MineRust, kind)."""
     d = data & 0x0F
-    if id_ in (35,):  # lana
-        return WOOL_COLORS[COLOR_ORDER[d]], 0
-    if id_ == 95:  # cristal tintado
-        return GLASS, 1
-    if id_ == 159:  # arcilla endurecida tintada
-        return WOOL_COLORS[COLOR_ORDER[d]], 1
-    if id_ == 171:  # moqueta
-        return WOOL_COLORS[COLOR_ORDER[d]], 1
-    if id_ == 35:
-        return WOOL_COLORS[COLOR_ORDER[d]], 0
-    if id_ in (251, 252):  # hormigón / hormigón en polvo (moderno legacy)
-        return WOOL_COLORS[COLOR_ORDER[d]], 1
-    if id_ == 44:  # losa de piedra
-        if d & 0x8:
-            return STONE_DOUBLE_SLAB, 1
-        return STONE_SLAB, 0
-    if id_ == 43:
-        return STONE_DOUBLE_SLAB, 1
-    if id_ == 125:
-        return WOOD_DOUBLE_SLAB, 1
-    if id_ == 126:
-        if d & 0x8:
-            return WOOD_DOUBLE_SLAB, 1
-        return WOOD_SLAB, 0
-    if id_ == 64:
-        return (61 if d & 0x8 else 60), 0
-    if id_ == 71:
-        if d & 0x8:
-            return 61, 1
-        return 60, 1
-    if id_ == 59:  # trigo
-        return WHEAT_BASE + min(d, 7), 0
-    if id_ == 60:  # tierra de cultivo
-        return (FARMLAND_WET if d >= 7 else FARMLAND_DRY), 0
-    if id_ == 78:
-        return SNOW_LAYER, 0
-    if id_ == 119:
-        return (END_PORTAL_FRAME_EYE if d & 0x4 else END_PORTAL_FRAME), 0
-    if id_ == 17:  # troncos (roble por defecto)
-        return LOG, (0 if d == 0 else 1)
-    if id_ == 162:
-        return LOG, 1
-    if id_ == 18:
-        return LEAVES, (0 if d == 0 else 1)
-    if id_ == 161:
-        return LEAVES, 1
-    if id_ == 5:
+    if id_ == 5:  # planks (especies)
         return PLANKS, (0 if d == 0 else 1)
     if id_ == 6:
         return LEAVES, 1
-    if id_ == 31 or id_ == 175:
-        return TALL_GRASS, (0 if id_ == 31 else 1)
-    if id_ == 38:
-        return ROSE, 0
-    if id_ == 37:
-        return DANDELION, 0
-    if id_ == 97:
-        return STONE_BRICK, 1
-    if id_ == 99 or id_ == 100:
-        return MUSHROOM_BROWN_CAP if id_ == 99 else MUSHROOM_RED_CAP, 0
-    if id_ == 107:
-        return FENCE_GATE, 0
-    if id_ == 112:
-        return NETHER_BRICK, 0
-    if id_ == 113:
-        return NETHER_BRICK_FENCE, 0
-    if id_ == 115:
-        return ENCHANTING_TABLE, 0
-    if id_ == 116:
-        return BREWING_STAND, 0
-    if id_ == 117:
-        return CAULDRON, 0
-    if id_ == 118:
-        return END_PORTAL, 0
-    if id_ == 120:
-        return END_STONE, 0
-    if id_ == 121:
-        return DRAGON_EGG, 0
+    if id_ == 17:  # log (roble/spruce/abedul/jungla)
+        return LOG, (0 if (d & 3) == 0 else 1)
+    if id_ == 18:  # leaves
+        return LEAVES, (0 if (d & 3) == 0 else 1)
+    if id_ == 24:  # sandstone (normal/chiseled/smooth)
+        return SANDSTONE, (0 if (d & 3) == 0 else 1)
+    if id_ == 31:  # tallgrass (tall grass/fern/matorral)
+        return TALL_GRASS, (0 if d == 1 else 1)
+    if id_ == 35:  # lana
+        return WOOL_COLORS[COLOR_ORDER[d]], 0
+    if id_ == 43:  # double_stone_slab
+        return _LEGACY_DOUBLE_SLABS.get(d & 7, (STONE_DOUBLE_SLAB, 1))
+    if id_ == 44:  # stone_slab (bit 8 = mitad superior, no doble)
+        return _LEGACY_SLABS.get(d & 7, (STONE_SLAB, 1))
+    if id_ == 55:  # redstone wire con potencia
+        return WIRE_BASE + max(0, min(15, d)), 0
+    if id_ == 59:  # trigo
+        return WHEAT_BASE + min(d, 7), 0
+    if id_ == 60:  # farmland
+        return (FARMLAND_WET if d >= 7 else FARMLAND_DRY), 0
+    if id_ in (64, 71):  # puertas de madera / hierro
+        upper = bool(d & 0x8)
+        is_open = bool(d & 0x4)
+        target = (63 if is_open else 61) if upper else (62 if is_open else 60)
+        return target, (0 if id_ == 64 else 1)
+    if id_ in (193, 194, 195, 196, 197):  # puertas de madera modernas (1.8)
+        upper = bool(d & 0x8)
+        is_open = bool(d & 0x4)
+        target = (63 if is_open else 61) if upper else (62 if is_open else 60)
+        return target, 1
+    if id_ == 93 or id_ == 94:
+        return 64, 1
+    if id_ == 120:  # end_portal_frame con ojo en bit 0x4
+        return (END_PORTAL_FRAME_EYE if d & 0x4 else END_PORTAL_FRAME), 0
+    if id_ == 95:  # stained glass
+        return GLASS, 1
+    if id_ == 97:  # monster egg (variantes de piedra)
+        variants = {
+            0: (STONE, 1), 1: (COBBLE, 1), 2: (STONE_BRICK, 1),
+            3: (MOSSY_STONE_BRICK, 1), 4: (CRACKED_STONE_BRICK, 1),
+            5: (STONE_BRICK, 1),
+        }
+        return variants.get(d & 7, (STONE, 1))
+    if id_ == 98:  # stone bricks
+        variants = {0: (STONE_BRICK, 0), 1: (MOSSY_STONE_BRICK, 0),
+                    2: (CRACKED_STONE_BRICK, 0)}
+        return variants.get(d & 3, (STONE_BRICK, 1))
+    if id_ == 125:  # double_wooden_slab (variante en bits bajos)
+        return WOOD_DOUBLE_SLAB, (0 if (d & 7) == 0 else 1)
+    if id_ == 126:  # wooden_slab (bit 8 = mitad superior, no doble)
+        return WOOD_SLAB, (0 if (d & 7) == 0 else 1)
+    if id_ == 127:
+        return TALL_GRASS, 1
+    if id_ == 139:
+        return FENCE, 1
+    if id_ == 144:  # cabezas
+        return AIR, 1
+    if id_ == 151 or id_ == 178:
+        return STONE_SLAB, 1
+    if id_ == 155:  # quartz block
+        return SANDSTONE, 1
+    if id_ == 159:  # stained hardened clay
+        return WOOL_COLORS[COLOR_ORDER[d]], 1
+    if id_ == 160:
+        return GLASS, 1
+    if id_ == 161:
+        return LEAVES, 1
+    if id_ == 162:
+        return LOG, 1
+    if id_ == 171:  # carpet
+        return WOOL_COLORS[COLOR_ORDER[d]], 1
+    if id_ == 172:
+        return CLAY, 1
+    if id_ == 175:
+        return TALL_GRASS, 1
+    if id_ in (176, 177):  # banners (color en tile entity)
+        return WHITE_WOOL, 1
+    if id_ in (198,):
+        return TORCH, 1
+    if id_ in (199, 200):
+        return END_STONE, 1
+    if id_ in (201, 202, 206):
+        return END_STONE, 1
+    if id_ == 203:
+        return STONE_BRICK_STAIRS, 1
+    if id_ == 204:
+        return STONE_DOUBLE_SLAB, 1
+    if id_ == 205:
+        return STONE_SLAB, 1
+    if id_ == 207:
+        return WHEAT_BASE, 1
+    if id_ == 208:
+        return DIRT, 1
+    if id_ == 209:
+        return END_PORTAL, 1
+    if id_ == 210 or id_ == 211:
+        return AIR, 1
+    if id_ == 212:
+        return ICE, 1
+    if id_ == 213:
+        return NETHERRACK, 1
+    if id_ == 214:
+        return WOOL_COLORS["red"], 1
+    if id_ == 215:
+        return NETHER_BRICK, 1
+    if id_ == 216:
+        return SANDSTONE, 1
+    if id_ == 217:
+        return AIR, 1
+    if id_ == 218:
+        return FURNACE, 1
+    if 219 <= id_ <= 234:  # shulker boxes
+        return WOOL_COLORS[COLOR_ORDER[id_ - 219]], 1
+    if 235 <= id_ <= 250:  # glazed terracotta
+        return WOOL_COLORS[COLOR_ORDER[id_ - 235]], 1
+    if id_ == 251 or id_ == 252:  # concrete / concrete powder
+        return WOOL_COLORS[COLOR_ORDER[d]], 1
+    if id_ == 255:
+        return AIR, 1
     if id_ in LEGACY_BASE:
-        target = LEGACY_BASE[id_]
-        exact = id_ in (0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-                        18, 19, 20, 21, 22, 24, 27, 28, 35, 37, 38, 39, 40, 45,
-                        46, 47, 49, 50, 51, 52, 54, 56, 58, 61, 62, 65, 66, 67,
-                        69, 70, 72, 73, 75, 76, 77, 79, 80, 81, 82, 83, 84, 85,
-                        86, 87, 88, 89, 90, 91, 92, 102, 103, 108, 109, 114,
-                        118, 120, 121, 96)
-        return target, (0 if exact else 1)
+        return LEGACY_BASE[id_], (0 if id_ in LEGACY_EXACT else 1)
     return -1, 2
 
 # ---------------------------------------------------------------------------
 # Parseadores de formatos
 # ---------------------------------------------------------------------------
 
-def _palette_block(name: str, props: dict[str, str] | None, stats: Stats,
-                   fallback: int, strict: bool) -> int:
+def _map_palette_entry(name: str, props: dict[str, str] | None, fallback: int,
+                       strict: bool) -> tuple[int, str, int]:
+    """Devuelve (bloque MineRust, etiqueta de origen, kind) sin tocar Stats."""
     target, kind = map_state(name, props)
     src = name
     if props:
@@ -1173,52 +1823,91 @@ def _palette_block(name: str, props: dict[str, str] | None, stats: Stats,
                 f"bloque sin equivalencia en MineRust: '{src}' "
                 f"(usa --fallback o quita --strict)"
             )
-        stats.add(src, fallback, 2)
-        return fallback
+        return fallback, src, 2
+    return target, src, kind
+
+
+def _palette_block(name: str, props: dict[str, str] | None, stats: Stats,
+                   fallback: int, strict: bool) -> int:
+    """Compatibilidad: mapea una entrada de paleta y anota 1 uso."""
+    target, src, kind = _map_palette_entry(name, props, fallback, strict)
     stats.add(src, target, kind)
     return target
 
 
+def _record_palette_stats(stats: Stats, entries: list[tuple[int, str, int] | None],
+                          usage: list[int]) -> None:
+    """Anota en Stats los bloques REALES usados (no entradas de paleta)."""
+    for entry, n in zip(entries, usage):
+        if n <= 0 or entry is None:
+            continue
+        target, src, kind = entry
+        if target == AIR and kind == 0:
+            continue
+        stats.add(src, target, kind, n)
+
+
 def _parse_sponge(root: dict, stats: Stats, fallback: int, strict: bool) -> tuple[Volume, str]:
-    version = int(root.get("Version", 1))
+    try:
+        version = int(root.get("Version", 1))
+    except (TypeError, ValueError):
+        version = 1
     palette_src = root
-    if isinstance(root.get("Blocks"), dict):
-        blocks_obj = root["Blocks"]
+    blocks_obj = root.get("Blocks")
+    if isinstance(blocks_obj, dict):
         palette_src = blocks_obj
-        # En Sponge v3 las dimensiones siguen en la raíz.
-        data = blocks_obj.get("Data") or blocks_obj.get("BlockData")
-    elif isinstance(root.get("Blocks"), (bytes, bytearray)):
+        data = blocks_obj.get("Data")
+        if data is None:
+            data = blocks_obj.get("BlockData")
+        if data is None:
+            data = root.get("BlockData")
+    elif isinstance(blocks_obj, (bytes, bytearray)):
         # Variante rara: .schem con campos de bloque clásicos + Palette.
         return _parse_classic(root, stats, fallback, strict)
     else:
         data = root.get("BlockData")
-    if data is None:
-        palette_src = root if "Palette" in root else root.get("Blocks", {})
-        data = palette_src.get("Data") if isinstance(palette_src, dict) else None
+    if data is None and isinstance(root.get("Blocks"), dict):
+        data = root["Blocks"].get("Data")
     if data is None:
         raise NBTError("Schematic Sponge sin BlockData/Data")
     palette = palette_src.get("Palette")
     if not isinstance(palette, dict) or not palette:
         raise NBTError("Schematic Sponge sin Palette")
-    w = int(root.get("Width", 0)); h = int(root.get("Height", 0)); l = int(root.get("Length", 0))
-    if w <= 0 or h <= 0 or l <= 0:
-        raise NBTError(f"dimensiones Sponge inválidas: {w}×{h}×{l}")
-    # Ordenar paleta por índice para decodificar directo a bloque.
-    by_idx: list[int] = [0] * (max(int(v) for v in palette.values()) + 1)
+    w, h, l = _triple_ints([root.get("Width", 0), root.get("Height", 0), root.get("Length", 0)],
+                           "Sponge")
+    _check_dims(w, h, l, "Sponge")
+    try:
+        max_idx = max(int(v) for v in palette.values())
+    except (TypeError, ValueError) as e:
+        raise NBTError("paleta Sponge con índices no enteros") from e
+    if max_idx < 0 or max_idx >= MAX_VOLUME:
+        raise NBTError("índice de paleta Sponge fuera de rango")
+    by_idx: list[tuple[int, str, int] | None] = [None] * (max_idx + 1)
     seen_idx = set()
     for name, idx in palette.items():
-        idx = int(idx)
+        try:
+            idx = int(idx)
+        except (TypeError, ValueError) as e:
+            raise NBTError("índice de paleta Sponge no entero") from e
         if idx < 0 or idx >= len(by_idx):
             raise NBTError("índice de paleta Sponge fuera de rango")
-        if idx not in seen_idx:
-            seen_idx.add(idx)
-            # El nombre en la paleta puede ser una cadena con propiedades.
-            base, props = _parse_state_string(str(name))
-            by_idx[idx] = _palette_block(base, props, stats, fallback, strict)
+        if idx in seen_idx:
+            continue
+        seen_idx.add(idx)
+        base, props = _parse_state_string(str(name))
+        by_idx[idx] = _map_palette_entry(base, props, fallback, strict)
     total = w * h * l
     # Decodificar VarInts (LEB128 sin signo, 7 bits).
-    raw = bytes(data)
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        raw = bytes(data)
+    elif isinstance(data, list):
+        if any(not isinstance(b, int) or b < 0 or b > 255 for b in data):
+            raise NBTError("BlockData Sponge contiene valores fuera de rango")
+        raw = bytes(data)
+    else:
+        raise NBTError("BlockData Sponge con tipo inválido")
     blocks = bytearray(total)
+    usage = [0] * len(by_idx)
     pos = 0
     for i in range(total):
         value = 0
@@ -1233,19 +1922,26 @@ def _parse_sponge(root: dict, stats: Stats, fallback: int, strict: bool) -> tupl
             shift += 7
             if shift > 35:
                 raise NBTError("VarInt Sponge inválido")
-        if value >= len(by_idx):
-            raise NBTError(f"índice de paleta Sponge fuera de rango: {value}")
-        blocks[i] = by_idx[value]
-    if pos < len(raw) and any(b != 0 for b in raw[pos:]):
-        # Algunos exportadores añaden bytes de relleno; avisamos solo si hay datos.
-        pass
-    return Volume(w, h, l, blocks), f"Sponge Schematic v{version}"
+        if value >= len(by_idx) or by_idx[value] is None:
+            raise NBTError(f"índice de paleta Sponge fuera de rango o ausente: {value}")
+        entry = by_idx[value]
+        blocks[i] = entry[0]
+        usage[value] += 1
+    _record_palette_stats(stats, by_idx, usage)
+    desc = f"Sponge Schematic v{version}"
+    dv = root.get("DataVersion")
+    if dv is not None:
+        try:
+            desc += f" (DataVersion {int(dv)})"
+        except (TypeError, ValueError):
+            pass
+    return Volume(w, h, l, blocks), desc
 
 
 def _parse_classic(root: dict, stats: Stats, fallback: int, strict: bool) -> tuple[Volume, str]:
-    w = int(root.get("Width", 0)); h = int(root.get("Height", 0)); l = int(root.get("Length", 0))
-    if w <= 0 or h <= 0 or l <= 0:
-        raise NBTError(f"dimensiones .schematic inválidas: {w}×{h}×{l}")
+    w, h, l = _triple_ints([root.get("Width", 0), root.get("Height", 0), root.get("Length", 0)],
+                           ".schematic")
+    _check_dims(w, h, l, ".schematic")
     total = w * h * l
     raw = bytes(root.get("Blocks", b""))
     if len(raw) != total:
@@ -1257,77 +1953,111 @@ def _parse_classic(root: dict, stats: Stats, fallback: int, strict: bool) -> tup
     add_raw = root.get("AddBlocks")
     add = bytes(add_raw) if add_raw is not None else None
     blocks = bytearray(total)
-    cache: dict[tuple[int, int], int] = {}
+    cache: dict[tuple[int, int], tuple[int, str, int]] = {}
+    usage: dict[tuple[int, int], int] = defaultdict(int)
     for i in range(total):
         bid = raw[i]
         if add is not None:
             nib = add[i // 2] if i // 2 < len(add) else 0
             high = (nib & 0x0F) if (i % 2 == 0) else ((nib >> 4) & 0x0F)
             bid |= (high & 0x0F) << 8
-        d = data[i]
-        key = (bid, d & 0x0F)
-        if key not in cache:
+        d = data[i] & 0x0F
+        key = (bid, d)
+        entry = cache.get(key)
+        if entry is None:
             target, kind = map_legacy(bid, d)
-            src = f"legacy:{bid}:{d & 0x0F}"
+            src = f"legacy:{bid}:{d}"
             if target < 0 or kind == 2:
                 if strict:
-                    raise NBTError(f"bloque legacy sin equivalencia: id={bid} data={d & 0x0F}")
-                stats.add(src, fallback, 2)
-                cache[key] = fallback
+                    raise NBTError(f"bloque legacy sin equivalencia: id={bid} data={d}")
+                entry = (fallback, src, 2)
             else:
-                stats.add(src, target, kind)
-                cache[key] = target
-        blocks[i] = cache[key]
+                entry = (target, src, kind)
+            cache[key] = entry
+        blocks[i] = entry[0]
+        usage[key] += 1
+    for key, entry in cache.items():
+        target, src, kind = entry
+        if target == AIR and kind == 0:
+            continue
+        stats.add(src, target, kind, usage[key])
     return Volume(w, h, l, blocks), "MCEdit/WorldEdit .schematic clásico"
 
 
 def _parse_vanilla_structure(root: dict, stats: Stats, fallback: int, strict: bool) -> tuple[Volume, str]:
-    size = root.get("size")
-    if not isinstance(size, list) or len(size) != 3:
-        raise NBTError("estructura NBT sin campo size[3]")
-    w, h, l = [int(x) for x in size]
-    if w <= 0 or h <= 0 or l <= 0 or w > 2048 or h > 2048 or l > 2048:
-        raise NBTError(f"dimensiones de estructura NBT inválidas: {w}×{h}×{l}")
+    w, h, l = _triple_ints(root.get("size"), "estructura NBT (size)")
+    _check_dims(w, h, l, "estructura NBT")
     palette = root.get("palette")
     blocks_list = root.get("blocks")
     if not isinstance(palette, list) or not isinstance(blocks_list, list):
         raise NBTError("estructura NBT sin palette/blocks")
-    palette_ids: list[int] = []
+    palette_entries: list[tuple[int, str, int] | None] = []
     for entry in palette:
         if isinstance(entry, dict):
             name = str(entry.get("Name", "minecraft:air"))
             props_raw = entry.get("Properties") or {}
             props = {str(k).lower(): str(v).lower() for k, v in props_raw.items()} if isinstance(props_raw, dict) else {}
             base, parsed_props = _parse_state_string(name)
-            if not props:
-                props = parsed_props
-            palette_ids.append(_palette_block(base, props, stats, fallback, strict))
-        elif isinstance(entry, str):
-            t, kind = map_state_string(entry)
-            src = entry
-            if t < 0 or kind == 2:
-                if strict:
-                    raise NBTError(f"bloque sin equivalencia: '{src}'")
-                stats.add(src, fallback, 2)
-                palette_ids.append(fallback)
+            if props:
+                merged = dict(parsed_props)
+                merged.update(props)
+                props = merged
             else:
-                stats.add(src, t, kind)
-                palette_ids.append(t)
+                props = parsed_props
+            palette_entries.append(_map_palette_entry(base, props, fallback, strict))
+        elif isinstance(entry, str):
+            base, props = _parse_state_string(entry)
+            palette_entries.append(_map_palette_entry(base, props, fallback, strict))
         else:
-            palette_ids.append(AIR)
+            palette_entries.append((AIR, "air", 0))
     total = w * h * l
     blocks = bytearray(total)
+    usage = [0] * len(palette_entries)
     for b in blocks_list:
         if not isinstance(b, dict):
             continue
         pos = b.get("pos")
         if not isinstance(pos, list) or len(pos) != 3:
             continue
-        x, y, z = [int(v) for v in pos]
-        state = int(b.get("state", 0))
-        if 0 <= x < w and 0 <= y < h and 0 <= z < l and 0 <= state < len(palette_ids):
-            blocks[x + w * (z + l * y)] = palette_ids[state]
-    return Volume(w, h, l, blocks), "Estructura vanilla (.nbt)"
+        try:
+            x, y, z = [int(v) for v in pos]
+            state = int(b.get("state", 0))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= x < w and 0 <= y < h and 0 <= z < l and 0 <= state < len(palette_entries):
+            entry = palette_entries[state]
+            if entry is None:
+                continue
+            blocks[x + w * (z + l * y)] = entry[0]
+            usage[state] += 1
+    _record_palette_stats(stats, palette_entries, usage)
+    desc = "Estructura vanilla (.nbt)"
+    dv = root.get("DataVersion")
+    if dv is not None:
+        try:
+            desc += f" (DataVersion {int(dv)})"
+        except (TypeError, ValueError):
+            pass
+    return Volume(w, h, l, blocks), desc
+
+
+def _litematic_bits(palette_len: int, count: int, states_len: int) -> int:
+    """Litematica empaqueta con max(2, bits_necesarios), pero algunos
+    exportadores antiguos usan 1 bit para 2 estados: elegimos el mayor
+    ancho que quepa en el array de longs."""
+    if palette_len <= 1:
+        needed = 1
+    else:
+        needed = max(1, (palette_len - 1).bit_length())
+    standard = max(2, needed)
+    candidates = [standard]
+    if needed != standard:
+        candidates.append(needed)
+    for bits in candidates:
+        need_longs = (count * bits + 63) // 64
+        if states_len >= need_longs:
+            return bits
+    return standard
 
 
 def _litematic_unpack(longs: list[int], count: int, bits: int) -> list[int]:
@@ -1358,7 +2088,6 @@ def _parse_litematic(root: dict, stats: Stats, fallback: int, strict: bool) -> t
     regions = root.get("Regions")
     if not isinstance(regions, dict) or not regions:
         raise NBTError("archivo .litematic sin regiones")
-    # Calcular caja global en coordenadas relativas al origen del esquema.
     parsed_regions = []
     min_x = min_y = min_z = 1 << 30
     max_x = max_y = max_z = -(1 << 30)
@@ -1367,54 +2096,67 @@ def _parse_litematic(root: dict, stats: Stats, fallback: int, strict: bool) -> t
             continue
         pos = reg.get("Position") or {}
         size = reg.get("Size") or {}
-        px, py, pz = int(pos.get("x", 0)), int(pos.get("y", 0)), int(pos.get("z", 0))
-        sx, sy, sz = int(size.get("x", 0)), int(size.get("y", 0)), int(size.get("z", 0))
+        try:
+            px, py, pz = int(pos.get("x", 0)), int(pos.get("y", 0)), int(pos.get("z", 0))
+            sx, sy, sz = int(size.get("x", 0)), int(size.get("y", 0)), int(size.get("z", 0))
+        except (TypeError, ValueError, AttributeError) as e:
+            raise NBTError(f"región litematic '{rname}' con posición/tamaño inválido") from e
         if sx == 0 or sy == 0 or sz == 0:
             continue
+        ax, ay, az = abs(sx), abs(sy), abs(sz)
+        _check_dims(ax, ay, az, f"región litematic '{rname}'")
         x0, x1 = (px, px + sx) if sx > 0 else (px + sx, px)
         y0, y1 = (py, py + sy) if sy > 0 else (py + sy, py)
         z0, z1 = (pz, pz + sz) if sz > 0 else (pz + sz, pz)
-        sx, sy, sz = abs(sx), abs(sy), abs(sz)
+        sx, sy, sz = ax, ay, az
         palette = reg.get("BlockStatePalette")
         states_raw = reg.get("BlockStates")
-        if not isinstance(palette, list) or not isinstance(states_raw, list):
-            raise NBTError(f"región litematic '{rname}' sin BlockStatePalette/BlockStates")
-        palette_ids: list[int] = []
+        if not isinstance(palette, list) or not palette:
+            raise NBTError(f"región litematic '{rname}' sin BlockStatePalette")
+        if states_raw is None:
+            states_raw = []
+        if not isinstance(states_raw, list):
+            raise NBTError(f"región litematic '{rname}' con BlockStates inválido")
+        palette_entries: list[tuple[int, str, int] | None] = []
         for entry in palette:
             if isinstance(entry, dict):
                 name = str(entry.get("Name", "minecraft:air"))
                 props_raw = entry.get("Properties") or {}
                 props = {str(k).lower(): str(v).lower() for k, v in props_raw.items()} if isinstance(props_raw, dict) else {}
                 base, parsed_props = _parse_state_string(name)
-                if not props:
-                    props = parsed_props
-                palette_ids.append(_palette_block(base, props, stats, fallback, strict))
-            else:
-                t, kind = map_state_string(str(entry))
-                if t < 0 or kind == 2:
-                    if strict:
-                        raise NBTError(f"bloque sin equivalencia: '{entry}'")
-                    stats.add(str(entry), fallback, 2)
-                    t = fallback
+                if props:
+                    merged = dict(parsed_props)
+                    merged.update(props)
+                    props = merged
                 else:
-                    stats.add(str(entry), t, kind)
-                palette_ids.append(t)
-        bits = max(2, (len(palette_ids) - 1).bit_length()) if len(palette_ids) > 2 else 2
-        # Algunos guardados usan 1 bit para 2 entradas (litematica >=0.12
-        # usa max(2,...) pero aceptamos ambos si el array no alcanza).
-        states_u = _litematic_unpack(states_raw, sx * sy * sz, bits)
-        parsed_regions.append((x0, y0, z0, sx, sy, sz, palette_ids, states_u))
+                    props = parsed_props
+                palette_entries.append(_map_palette_entry(base, props, fallback, strict))
+            elif isinstance(entry, str):
+                base, props = _parse_state_string(entry)
+                palette_entries.append(_map_palette_entry(base, props, fallback, strict))
+            else:
+                palette_entries.append((AIR, "air", 0))
+        count = sx * sy * sz
+        if not states_raw:
+            if len(palette_entries) == 1:
+                states_u = [0] * count
+            else:
+                raise NBTError(f"región litematic '{rname}' sin BlockStates")
+        else:
+            bits = _litematic_bits(len(palette_entries), count, len(states_raw))
+            states_u = _litematic_unpack(states_raw, count, bits)
+        parsed_regions.append((x0, y0, z0, sx, sy, sz, palette_entries, states_u))
         min_x = min(min_x, x0); max_x = max(max_x, x1)
         min_y = min(min_y, y0); max_y = max(max_y, y1)
         min_z = min(min_z, z0); max_z = max(max_z, z1)
     if not parsed_regions:
         raise NBTError("litematic sin regiones válidas")
     w, h, l = max_x - min_x, max_y - min_y, max_z - min_z
-    if w > 2048 or h > 2048 or l > 2048:
-        raise NBTError(f"litematic demasiado grande: {w}×{h}×{l}")
+    _check_dims(w, h, l, "litematic")
     blocks = bytearray(w * h * l)
-    for (rx, ry, rz, sx, sy, sz, palette_ids, states) in parsed_regions:
+    for (rx, ry, rz, sx, sy, sz, palette_entries, states) in parsed_regions:
         ox, oy, oz = rx - min_x, ry - min_y, rz - min_z
+        usage = [0] * len(palette_entries)
         # Orden litematic: x más rápido, luego z, luego y.
         for y in range(sy):
             for z in range(sz):
@@ -1422,34 +2164,184 @@ def _parse_litematic(root: dict, stats: Stats, fallback: int, strict: bool) -> t
                 src_base = y * sz * sx + z * sx
                 for x in range(sx):
                     st = states[src_base + x]
-                    if st < len(palette_ids):
-                        blocks[dst_base + x] = palette_ids[st]
-    return Volume(w, h, l, blocks), "Litematica (.litematic)"
+                    if st < 0 or st >= len(palette_entries):
+                        raise NBTError("índice de BlockStates litematic fuera de rango")
+                    entry = palette_entries[st]
+                    if entry is None:
+                        continue
+                    blocks[dst_base + x] = entry[0]
+                    usage[st] += 1
+        _record_palette_stats(stats, palette_entries, usage)
+    desc = "Litematica (.litematic)"
+    dv = root.get("MinecraftDataVersion")
+    if dv is not None:
+        try:
+            desc += f" (DataVersion {int(dv)})"
+        except (TypeError, ValueError):
+            pass
+    return Volume(w, h, l, blocks), desc
+
+
+def _bedrock_states(raw) -> dict[str, str]:
+    """Normaliza los estados de Bedrock (booleanos, tipos de piedra/madera,
+    color, mitad de puerta…) a las propiedades que entiende map_state."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        ks = str(k).lower()
+        if isinstance(v, bool):
+            val = "true" if v else "false"
+        else:
+            val = str(v).lower()
+        if ks == "color":
+            out["color"] = val
+        elif ks in ("stone_type", "stone_brick_type", "wood_type", "old_log_type",
+                    "new_log_type", "prismarine_block_type",
+                    "monster_egg_stone_type"):
+            out["variant"] = val
+        elif ks == "sand_type":
+            out["type"] = val
+        elif ks == "half":
+            out["half"] = val
+        elif ks in ("open_bit",):
+            out["open"] = val
+        elif ks in ("upper_block_bit",):
+            out["half"] = "upper" if val in ("1", "true") else "lower"
+        elif ks in ("moisture", "age", "power", "lit"):
+            out[ks] = val
+    return out
+
+
+def _parse_mcstructure(root: dict, stats: Stats, fallback: int,
+                       strict: bool) -> tuple[Volume, str]:
+    """Bedrock Edition .mcstructure (NBT little-endian)."""
+    fmt_ver = int(root.get("format_version", 1) or 1)
+    size = root.get("size")
+    if not isinstance(size, list) or len(size) != 3:
+        raise NBTError(".mcstructure sin size[3]")
+    w, h, l = _triple_ints(size, ".mcstructure (size)")
+    _check_dims(w, h, l, ".mcstructure")
+    structure = root.get("structure")
+    compression = int(root.get("compression", 0) or 0)
+    if isinstance(structure, (bytes, bytearray)) or compression == 1:
+        raw = bytes(structure.get("structure") if isinstance(structure, dict) else (structure or b""))
+        try:
+            dec = zlib.decompress(raw)
+        except zlib.error as e:
+            raise NBTError(f".mcstructure con structure comprimido corrupto: {e}") from e
+        if dec[:1] == b"\x0a":
+            structure = _decode_nbt_root(dec, "<")
+        else:
+            r = _NBTReader(dec, "<")
+            structure = r.payload(10)
+    if not isinstance(structure, dict):
+        raise NBTError(".mcstructure sin structure")
+    palette_root = structure.get("palette") or {}
+    default_palette = palette_root.get("default") if isinstance(palette_root, dict) else None
+    if not isinstance(default_palette, dict):
+        raise NBTError(".mcstructure sin palette.default")
+    block_palette = default_palette.get("block_palette")
+    if not isinstance(block_palette, list) or not block_palette:
+        raise NBTError(".mcstructure sin block_palette")
+    entries: list[tuple[int, str, int] | None] = []
+    for entry in block_palette:
+        if not isinstance(entry, dict):
+            entries.append(None)
+            continue
+        name = str(entry.get("name", entry.get("Name", "minecraft:air")))
+        states = _bedrock_states(entry.get("states", entry.get("States")))
+        base, parsed_props = _parse_state_string(name)
+        merged = dict(parsed_props)
+        merged.update(states)
+        entries.append(_map_palette_entry(base, merged, fallback, strict))
+    block_indices = structure.get("block_indices")
+    if not isinstance(block_indices, list) or not block_indices:
+        raise NBTError(".mcstructure sin block_indices")
+    primary = block_indices[0]
+    if not isinstance(primary, list):
+        raise NBTError(".mcstructure con block_indices inválidos")
+    total = w * h * l
+    if len(primary) < total:
+        raise NBTError(f".mcstructure truncado: {len(primary)} < {total} celdas")
+    blocks = bytearray(total)
+    usage = [0] * len(entries)
+    # Orden Bedrock: index = x*(sizeY*sizeZ) + y*sizeZ + z; Volume: x + sx*(z + sz*y).
+    for i in range(total):
+        idx = int(primary[i]) if isinstance(primary[i], int) else 0
+        x = i // (h * l)
+        rem = i % (h * l)
+        y = rem // l
+        z = rem % l
+        if 0 <= x < w and 0 <= y < h and 0 <= z < l:
+            dst = x + w * (z + l * y)
+            if idx < 0 or idx >= len(entries):
+                blocks[dst] = AIR
+            else:
+                entry = entries[idx]
+                if entry is None:
+                    continue
+                blocks[dst] = entry[0]
+                usage[idx] += 1
+    _record_palette_stats(stats, entries, usage)
+    return Volume(w, h, l, blocks), f"Bedrock .mcstructure (formato v{fmt_ver})"
+
+
+def _parse_minecraft_file_inner(path: str, stats: Stats, fallback: int,
+                                strict: bool) -> tuple[Volume, str]:
+    if path.lower().endswith(".mcstructure"):
+        root = read_nbt_file_le(path)
+        return _parse_mcstructure(root, stats, fallback, strict)
+    first_err: NBTError | None = None
+    try:
+        root = read_nbt_file(path)
+    except NBTError as e:
+        first_err = e
+        root = None
+    if root is not None:
+        # Detección por estructura del NBT Java (big-endian).
+        if isinstance(root.get("Regions"), dict):
+            return _parse_litematic(root, stats, fallback, strict)
+        if "Palette" in root and ("BlockData" in root or isinstance(root.get("Blocks"), dict)):
+            return _parse_sponge(root, stats, fallback, strict)
+        if isinstance(root.get("Blocks"), dict) and "Palette" in root["Blocks"] and (
+            "Data" in root["Blocks"] or "BlockData" in root["Blocks"]
+        ):
+            return _parse_sponge(root, stats, fallback, strict)
+        if isinstance(root.get("Blocks"), (bytes, bytearray)) and "Width" in root and "Height" in root:
+            return _parse_classic(root, stats, fallback, strict)
+        if "palette" in root and "blocks" in root and "size" in root:
+            return _parse_vanilla_structure(root, stats, fallback, strict)
+        if "structure" in root and "size" in root:
+            # Un .mcstructure Bedrock renombrado a .nbt (big-endian no
+            # debería tener 'structure' como compuesto de Bedrock, pero
+            # algunos exportadores lo aceptan; se intenta LE abajo).
+            pass
+    # Segundo intento: NBT little-endian de Bedrock (.mcstructure renombrado).
+    try:
+        root_le = read_nbt_file_le(path)
+    except NBTError:
+        if first_err is not None:
+            raise first_err
+        root_le = None
+    if isinstance(root_le, dict) and "structure" in root_le and "size" in root_le:
+        return _parse_mcstructure(root_le, stats, fallback, strict)
+    if first_err is not None:
+        raise first_err
+    raise NBTError(
+        "NBT no reconocido como .schematic, .schem (Sponge v1/v2/v3), "
+        "estructura vanilla .nbt, .litematic o .mcstructure de Bedrock. "
+        "(Los mundos completos .mca/.mcworld aún no están soportados.)"
+    )
 
 
 def parse_minecraft_file(path: str, stats: Stats, fallback: int, strict: bool) -> tuple[Volume, str]:
-    root = read_nbt_file(path)
-    # Detección por estructura del NBT.
-    if isinstance(root.get("Regions"), dict):
-        return _parse_litematic(root, stats, fallback, strict)
-    if "Palette" in root and ("BlockData" in root or isinstance(root.get("Blocks"), dict)):
-        return _parse_sponge(root, stats, fallback, strict)
-    if isinstance(root.get("Blocks"), dict) and "Palette" in root["Blocks"] and (
-        "Data" in root["Blocks"] or "BlockData" in root["Blocks"]
-    ):
-        return _parse_sponge(root, stats, fallback, strict)
-    if isinstance(root.get("Blocks"), (bytes, bytearray)) and "Width" in root and "Height" in root:
-        if "Palette" in root:
-            # .schem raro con Blocks clásico y Palette
-            return _parse_classic(root, stats, fallback, strict)
-        return _parse_classic(root, stats, fallback, strict)
-    if "palette" in root and "blocks" in root and "size" in root:
-        return _parse_vanilla_structure(root, stats, fallback, strict)
-    raise NBTError(
-        "NBT no reconocido como .schematic, .schem (Sponge v1/v2/v3), "
-        "estructura vanilla .nbt o .litematic. "
-        "(Los formatos Bedrock little-endian y mundos completos .mca aún no están soportados.)"
-    )
+    try:
+        return _parse_minecraft_file_inner(path, stats, fallback, strict)
+    except NBTError:
+        raise
+    except (struct.error, IndexError, KeyError, OverflowError, TypeError, UnicodeError) as e:
+        raise NBTError(f"archivo de Minecraft corrupto o no soportado: {e}") from e
 
 # ---------------------------------------------------------------------------
 # Transformaciones, recorte, E/S .mcstruct y llamada a MapForge
@@ -1637,11 +2529,13 @@ def parse_block_arg(s: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="mc_import.py",
-        description="Convierte construcciones de Minecraft (.schematic/.schem/.nbt/.litematic) "
-                    "a MineRust (.mcstruct/.mcworld) mediante MapForge.",
-        epilog="Formatos: .schematic clásico, Sponge .schem v1/v2/v3, estructura vanilla .nbt y .litematic.",
+        description="Convierte construcciones de Minecraft (.schematic/.schem/.nbt/.litematic/"
+                    ".mcstructure) a MineRust (.mcstruct/.mcworld) mediante MapForge, "
+                    "sustituyendo bloques modernos por equivalentes similares.",
+        epilog="Formatos: .schematic clásico, Sponge .schem v1/v2/v3, estructura vanilla .nbt, "
+               ".litematic y .mcstructure de Bedrock.",
     )
-    ap.add_argument("input", help="archivo de Minecraft (.schematic, .schem, .nbt, .litematic)")
+    ap.add_argument("input", help="archivo de Minecraft (.schematic, .schem, .nbt, .litematic, .mcstructure)")
     ap.add_argument("--out", metavar="ARCHIVO",
                     help="salida: .mcstruct (estructura) o .mcworld (mapa plano nuevo con la construcción)")
     ap.add_argument("--map", metavar="MAPA.mcworld",

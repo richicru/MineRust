@@ -45,7 +45,7 @@ Antes de abrir un pull request:
 ```bash
 cargo test                 # tests unitarios (incluye lib net + bin)
 cargo test --manifest-path mapforge/Cargo.toml   # MapForge (21/21)
-python3 mapforge/test_mc_import.py               # importador Minecraft (6/6)
+python3 mapforge/test_mc_import.py               # importador Minecraft (11/11)
 python3 mapforge/test_ai_design.py               # IA diseño 3D y salidas MapForge (13/13)
 cargo build --release      # compila juego y servidor dedicado
 ./jugar.sh --server --help # servidor headless (minerust-servidor)

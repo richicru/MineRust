@@ -276,6 +276,7 @@ Formatos de entrada soportados:
 | `.schem` | WorldEdit moderno (Sponge v1, v2 y v3) | Paleta con nombres/estados (incluye propiedades `[half=…]`) |
 | `.nbt` | Structure Block / data packs / `/structure` | Estructura vanilla con `size`, `palette`, `blocks` |
 | `.litematic` | Litematica | Regiones, paleta y `BlockStates` empaquetados (incluye cruce de longs) |
+| `.mcstructure` | Bedrock Edition (Structure Block) | NBT little-endian, `block_indices` en orden ZYX y paleta `default` |
 
 Ejemplos:
 
@@ -292,6 +293,9 @@ python3 mapforge/mc_import.py torre.schematic --map mundo.mcworld --at 20,5,30
 # Guardar además .mcstruct, girar/espejar y recortar aire sobrante
 python3 mapforge/mc_import.py casa.litematic --out casa.mcworld --structure casa.mcstruct \
     --rotate 90 --mirror x --trim --name "Casa girada"
+
+# Importar una estructura de Bedrock Edition
+python3 mapforge/mc_import.py casa.mcstructure --out casa.mcstruct --trim
 ```
 
 Opciones útiles:
@@ -311,24 +315,33 @@ Opciones útiles:
 - Si la construcción no cabe en 192×192×256, el script da un error claro y
   propone guardarla solo como `.mcstruct` o recortar la región.
 
-Mapeo de bloques: se traduce la paleta de Minecraft a los bloques reales de
-MineRust 1.0 (piedra, ladrillos de piedra con musgo/agrietados, arenisca,
-ladrillos, arcilla, maderas, cristal, lanas de colores, puertas, escaleras,
-losas, raíles, redstone, bloques del Nether/End, etc.). Los bloques que no
-existen en MineRust se aproximan al bloque más parecido (por ejemplo granito →
-piedra, hormigón de color → lana del color, cuarzo → arenisca, piedra del
-End/obsidiana según el caso). Se conservan las mitades inferior/superior de
-puertas y el estado abierto/cerrado; la orientación de escaleras/losas y
-estados complejos no se exportan como variantes de bloque (MapForge guarda
-bloques, no estados).
+Mapeo de bloques: se traduce la paleta de Minecraft (desde 1.0 hasta bloques
+modernos 1.13–1.21, incluidas propiedades 1.12 como `wool[color=…]`,
+`stone[variant=…]` o `stone_slab[variant=…]`) a los bloques reales de MineRust
+1.0. Los bloques que no existen se sustituyen por el más parecido: familias
+modernas de piedra (deepslate, tuff, blackstone, calcite), cobre y sus
+oxidaciones, maderas de mangrove/cherry/bamboo/crimson/warped/pale oak,
+sculk, amatista, corales, bloques coloreados (hormigón, terracota, lana,
+moqueta, cristal tintado, shulker, camas, pancartas), escaleras/losas/muros
+derivados de cualquier material, etc. El ID legacy 0..255 de `.schematic`
+está corregido y cubre también 1.8–1.12 (purpur, end stone bricks, magma,
+nether wart block, shulkers, glazed terracotta, hormigón…). Los bloques
+realmente desconocidos usan `--fallback` (por defecto piedra) y se listan en
+el informe; `--strict` aborta en ese caso. Las estadísticas cuentan bloques
+reales del volumen (no entradas de paleta) y los archivos corruptos/truncados
+dan un error claro sin traza interna. Se conservan las mitades
+inferior/superior y apertura de puertas y el tipo double de las losas; la
+orientación de escaleras y estados complejos no se exportan como variantes de
+bloque (MapForge guarda bloques, no estados).
 
 Para exportar desde Minecraft: con WorldEdit selecciona la región (`//pos1`,
 `//pos2`), cópiala y guárdala con `//schem save nombre` (genera `.schem` o
-`.schematic`); con Litematica guarda un `.litematic`; o con un Structure Block
-guarda un `.nbt` en `saves/<mundo>/generated/<namespace>/structures/`.
-**No se leen directamente mundos completos `.mca` ni `.mcstructure` de
-Bedrock** (little-endian): exporta la zona como esquema con WorldEdit o
-Litematica y luego impórtala.
+`.schematic`); con Litematica guarda un `.litematic`; con un Structure Block
+guarda un `.nbt` en `saves/<mundo>/generated/<namespace>/structures/`; en
+Bedrock Edition usa la Structure Block para guardar un `.mcstructure`.
+**No se leen directamente mundos completos `.mca`/`.mcworld`**: exporta la
+zona como esquema o estructura con WorldEdit, Litematica o Structure Block y
+luego impórtala.
 
 El script busca automáticamente el binario MapForge en
 `mapforge/target/release/mapforge`, `mapforge/target/debug/mapforge`, o en
@@ -424,7 +437,7 @@ por defecto 60, 24..96). Se genera con suelo en `y=4`, construcción desde
 
 ```bash
 cargo test --manifest-path mapforge/Cargo.toml   # 21 tests (incluye diseño 3D, JSON y render)
-python3 mapforge/test_mc_import.py               # 6 tests del importador Minecraft
+python3 mapforge/test_mc_import.py               # 11 tests del importador Minecraft
 python3 mapforge/test_ai_design.py               # 13 tests de IA, mocks HTTP y salidas MapForge
 ```
 

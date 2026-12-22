@@ -206,7 +206,7 @@ incluye ningún recurso de Mojang/Microsoft.
 > Estado de pruebas en el último cierre (22-dic-2026): `cargo test` **765/765**
 > (739 del juego + 26 de red/cripto), `selftest_bugs.py` **24/24**,
 > `MC_AUTOTEST=1` **915/915**, `ai_probe.py` **869/869**, MapForge
-> `cargo test` **21/21**, importador Minecraft **6/6** y `test_ai_design.py`
+> `cargo test` **21/21**, importador Minecraft **11/11** y `test_ai_design.py`
 > **13/13** (ver [Pruebas](#pruebas)). Las cifras pueden variar al añadir tests.
 
 ## Controles
@@ -551,10 +551,14 @@ grandes y coherentes, sin cargar el juego:
   `estructuras/` con `--server-dir estructuras` y muestra el comando exacto.
 - **Importador de Minecraft (`mapforge/mc_import.py`)**: script Python 3 solo
   con biblioteca estándar que convierte construcciones exportadas de Minecraft
-  (`.schematic`, `.schem` Sponge v1/v2/v3, estructuras vanilla `.nbt` y
-  `.litematic`) a `.mcstruct`/`.mcworld`, con mapeo a los bloques de MineRust,
-  informe de bloques aproximados/desconocidos, rotación/espejo/recorte y
-  colocación en mapas nuevos (`--out`) o existentes (`--map`, `--at`).
+  (`.schematic` clásico 1.12 e IDs 0..255, `.schem` Sponge v1/v2/v3,
+  estructuras vanilla `.nbt`, `.litematic` y `.mcstructure` de Bedrock) a
+  `.mcstruct`/`.mcworld`. Sustituye automáticamente bloques modernos que
+  MineRust no tiene por el equivalente más parecido (deepslate, tuff,
+  blackstone, cobre, maderas de mangrove/cherry/bamboo/pale oak, sculk,
+  amatista, bloques coloreados, etc.), informa de los mapeos exactos,
+  aproximados y desconocidos, y permite rotación/espejo/recorte y colocación
+  en mapas nuevos (`--out`) o existentes (`--map`, `--at`).
 - **Editor y render**: `blank`, `set`, `fill`, `place` (estructuras
   `.mcstruct`), `spawn`, `extract`, `info`, `preview` (PNG de planta / alzado
   frontal / lateral), `render` (isométrico 3D sombreado), `obj` (malla
@@ -574,7 +578,7 @@ $BIN set coliseo.mcworld 96 90 96 Air
 $BIN info coliseo.mcworld
 
 # Importar una construcción de Minecraft (WorldEdit .schem/.schematic,
-# estructura vanilla .nbt o Litematica .litematic)
+# estructura vanilla .nbt, Litematica .litematic o Bedrock .mcstructure)
 python3 mapforge/mc_import.py castillo.schem --out castillo.mcworld --name "Castillo"
 python3 mapforge/mc_import.py torre.schematic --map castillo.mcworld --at 20,5,30
 
@@ -667,7 +671,7 @@ Cada módulo de lógica incluye sus propios tests unitarios (`cargo test`).
 ```bash
 cargo test                 # tests unitarios (765 en el último cierre: 739 juego + 26 red)
 cargo test --manifest-path mapforge/Cargo.toml   # MapForge (21 tests: diseño 3D, JSON, render, editor)
-python3 mapforge/test_mc_import.py               # importador Minecraft (6 tests)
+python3 mapforge/test_mc_import.py               # importador Minecraft (11 tests)
 python3 mapforge/test_ai_design.py               # IA diseño 3D: offline, mocks Ollama/OpenAI y salidas MapForge (13 tests)
 cargo build --release      # binario optimizado del juego
 cargo build --release --manifest-path mapforge/Cargo.toml   # binario MapForge
